@@ -314,10 +314,11 @@ class TestDeckyYomiBackend(unittest.TestCase):
             self.assertIn("limit", res.get("error", "").lower())
 
             # Reject archives exceeding entry count cap
+            import main
             many_zip = os.path.join(self.test_dir, "many.zip")
             with zipfile.ZipFile(many_zip, "w") as zf:
                 zf.writestr("index.json", json.dumps({"title": "Many Dict"}))
-                for idx in range(255):
+                for idx in range(main.YOMITAN_MAX_ZIP_ENTRIES + 5):
                     zf.writestr(f"extra_{idx}.txt", "x")
             res_many = await self.plugin.import_yomitan_dict(many_zip)
             self.assertFalse(res_many.get("imported"))
@@ -336,6 +337,28 @@ class TestDeckyYomiBackend(unittest.TestCase):
                 ok = await self.plugin.import_yomitan_dict(good_zip)
             self.assertTrue(ok.get("imported"))
             self.assertEqual(calls, ["_import_yomitan_dict_sync"])
+
+            # Support full-article glossaries (>16 KB) and manage custom dicts
+            full_zip = os.path.join(self.test_dir, "pixiv_full.zip")
+            with zipfile.ZipFile(full_zip, "w") as zf:
+                zf.writestr("index.json", json.dumps({"title": "Pixiv Full"}))
+                zf.writestr("term_bank_1.json", json.dumps([
+                    ["草", "くさ", "n", "", 10, ["A" * 30000], 1, ""]
+                ]))
+            full_ok = await self.plugin.import_yomitan_dict(full_zip)
+            self.assertTrue(full_ok.get("imported"))
+            listed = await self.plugin.get_custom_dicts()
+            self.assertEqual(listed[0]["name"], "pixiv_full")
+            deleted = await self.plugin.delete_custom_dict("dict_pixiv_full")
+            self.assertTrue(deleted.get("deleted"))
+
+            # Select full vs light Pixiv asset
+            assets = [
+                {"name": "PixivLight_2026.zip", "browser_download_url": "https://example.com/light.zip"},
+                {"name": "Pixiv_2026.zip", "browser_download_url": "https://example.com/full.zip"},
+            ]
+            self.assertEqual(self.plugin._select_pixiv_asset(assets, "full")["name"], "Pixiv_2026.zip")
+            self.assertEqual(self.plugin._select_pixiv_asset(assets, "light")["name"], "PixivLight_2026.zip")
         asyncio.run(run())
 
     def test_ocr_text_logging_is_opt_in(self):
@@ -397,21 +420,288 @@ class TestDeckyYomiBackend(unittest.TestCase):
                 self.assertIn("evdev", res_input["error"])
         asyncio.run(run())
 
-    def test_screen_capture_and_display_detection(self):
-        """Test display detection and screen capture execution."""
-        loop = asyncio.new_event_loop()
+    def test_display_detection_and_deterministic_capture_cleanup(self):
+        """Test display detection and deterministic capture fallback without requiring a live display."""
+        from unittest.mock import patch
 
-        # Display detection should return string starting with ':'
         disp = self.plugin._get_x11_display()
         self.assertTrue(disp.startswith(":"))
 
-        # Screen capture via ffmpeg
-        capture_path = loop.run_until_complete(self.plugin.capture_screen())
-        self.assertFalse(capture_path.startswith("ERROR:"), f"Capture returned error: {capture_path}")
-        self.assertTrue(os.path.exists(capture_path))
-        self.assertGreater(os.path.getsize(capture_path), 0)
+        async def fake_pipewire(output_path, region=None):
+            with open(output_path, "wb") as f:
+                f.write(b"partial")
+            return False
 
-        loop.close()
+        async def fake_ffmpeg(output_path, region=None):
+            with open(output_path, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+            return True
+
+        async def run():
+            with patch("main.shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("gst-launch-1.0", "ffmpeg") else None), \
+                 patch.object(self.plugin, "_capture_pipewire", side_effect=fake_pipewire), \
+                 patch.object(self.plugin, "_capture_ffmpeg", side_effect=fake_ffmpeg):
+                capture_path = await self.plugin.capture_screen()
+            self.assertFalse(capture_path.startswith("ERROR:"), f"Capture returned error: {capture_path}")
+            self.assertTrue(os.path.exists(capture_path))
+            self.assertNotEqual(os.path.basename(capture_path), "capture.png")
+            self.assertGreater(os.path.getsize(capture_path), 0)
+
+        asyncio.run(run())
+
+    def test_overlapping_captures_keep_isolated_images_and_clean_up(self):
+        """Overlapping capture_and_analyze requests must each OCR their own image and clean up temp files."""
+        from unittest.mock import patch
+
+        async def run():
+            capture_ready = asyncio.Event()
+            second_captured = asyncio.Event()
+            calls = []
+
+            async def fake_capture(region=None):
+                idx = len(calls) + 1
+                calls.append(idx)
+                path = os.path.join(self.test_dir, f"capture-req-{idx}.png")
+                with open(path, "wb") as f:
+                    f.write(f"PNG_PAYLOAD_{idx}".encode())
+                if idx == 1:
+                    capture_ready.set()
+                    await second_captured.wait()
+                else:
+                    second_captured.set()
+                return path
+
+            async def fake_ocr(image_path):
+                with open(image_path, "rb") as f:
+                    data = f.read().decode()
+                return "猫" if data == "PNG_PAYLOAD_1" else "犬"
+
+            async def fake_analyze(raw_text, image_path=""):
+                return {"raw_text": raw_text, "words": [], "image_path": image_path, "timestamp": "t"}
+
+            with patch.object(self.plugin, "capture_screen", side_effect=fake_capture), \
+                 patch.object(self.plugin, "run_ocr", side_effect=fake_ocr), \
+                 patch.object(self.plugin, "analyze_text", side_effect=fake_analyze):
+                t1 = asyncio.create_task(self.plugin.capture_and_analyze())
+                await capture_ready.wait()
+                t2 = asyncio.create_task(self.plugin.capture_and_analyze())
+                res1, res2 = await asyncio.gather(t1, t2)
+
+            self.assertEqual(res1["raw_text"], "猫")
+            self.assertEqual(res2["raw_text"], "犬")
+            leftovers = [f for f in os.listdir(self.test_dir) if f.startswith("capture-")]
+            self.assertEqual(leftovers, [])
+            latest = os.path.join(self.test_dir, "capture.png")
+            self.assertTrue(os.path.isfile(latest))
+            with open(latest, "rb") as f:
+                self.assertIn(f.read(), (b"PNG_PAYLOAD_1", b"PNG_PAYLOAD_2"))
+
+        asyncio.run(run())
+
+    def test_frozen_worker_exit_clears_readiness_and_reinitializes_replacement(self):
+        """Stopping the frozen worker clears readiness and re-initializes the replacement before its first request."""
+        import sys
+        from unittest.mock import patch
+
+        worker_dir = os.path.join(self.test_dir, "fake_plugin")
+        os.makedirs(os.path.join(worker_dir, "backend"), exist_ok=True)
+        worker_script = os.path.join(worker_dir, "backend", "engine_worker.py")
+        marker_file = os.path.join(self.test_dir, "worker_events.jsonl")
+        with open(worker_script, "w", encoding="utf-8") as f:
+            f.write(f'''import json, os, sys
+marker = {marker_file!r}
+pid = os.getpid()
+gen_file = marker + ".gen"
+with open(gen_file, "a+") as gf:
+    gf.seek(0)
+    gen = len(gf.read().splitlines()) + 1
+    gf.write(f"{{pid}}\\n")
+initialized = False
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req["method"]
+    with open(marker, "a") as mf:
+        mf.write(json.dumps({{"pid": pid, "gen": gen, "method": m, "initialized": initialized}}) + "\\n")
+    if m == "_init_engines":
+        initialized = True
+        res = {{"ocr": True, "meikiocr": gen == 2, "manga_ocr": gen == 1, "segmentation": True, "dictionary": True}}
+    elif not initialized:
+        res = {{"error": "OCR engine not loaded"}}
+    elif m == "analyze_text":
+        res = {{"raw_text": req["args"][0], "words": [{{"word": {{"surface": req["args"][0], "reading": "", "lemma": req["args"][0], "pos": "unknown"}}, "skipped": False, "lookup": None}}], "image_path": "", "timestamp": "t"}}
+    else:
+        res = {{"ok": True}}
+    sys.stdout.write(json.dumps({{"result": res}}) + "\\n")
+    sys.stdout.flush()
+''')
+
+        async def run():
+            with patch("main.PLUGIN_DIR", worker_dir), \
+                 patch.object(sys, "frozen", True, create=True), \
+                 patch.object(self.plugin, "_installer_runtime", return_value=(sys.executable, dict(os.environ))):
+                await self.plugin._init_engines()
+                st1 = await self.plugin.get_engine_status()
+                self.assertTrue(st1["ocr"])
+                self.assertTrue(st1["manga_ocr"])
+                self.assertFalse(st1["meikiocr"])
+
+                r1 = await self.plugin.analyze_text("最初")
+                self.assertEqual(r1["raw_text"], "最初")
+
+                # Kill the worker between lookups and verify readiness clears
+                proc1 = self.plugin.engine_process
+                proc1.kill()
+                await proc1.wait()
+                await asyncio.sleep(0.05)
+
+                st_dead = await self.plugin.get_engine_status()
+                for key in ("ocr", "meikiocr", "manga_ocr", "segmentation", "dictionary"):
+                    self.assertFalse(st_dead[key])
+                self.assertFalse(st_dead["loading"])
+
+                # Next lookup via the same API must init replacement worker BEFORE analyze_text
+                r2 = await self.plugin.analyze_text("再開")
+                self.assertEqual(r2["raw_text"], "再開")
+                st2 = await self.plugin.get_engine_status()
+                self.assertTrue(st2["ocr"])
+                self.assertTrue(st2["meikiocr"])
+                self.assertFalse(st2["manga_ocr"])
+
+                if self.plugin.engine_process and self.plugin.engine_process.returncode is None:
+                    self.plugin.engine_process.kill()
+                    await self.plugin.engine_process.wait()
+
+            with open(marker_file, "r", encoding="utf-8") as mf:
+                events = [json.loads(line) for line in mf]
+            gen2_events = [e for e in events if e["gen"] == 2]
+            self.assertEqual([e["method"] for e in gen2_events], ["_init_engines", "analyze_text"])
+            self.assertTrue(gen2_events[1]["initialized"])
+
+        asyncio.run(run())
+
+    def test_deploy_script_copies_manifests_into_empty_dir(self):
+        """scripts/deploy.sh must copy required manifests when PLUGIN_DIR starts empty."""
+        import subprocess
+
+        fake_repo = os.path.join(self.test_dir, "repo")
+        fake_bin = os.path.join(self.test_dir, "bin")
+        target_plugin = os.path.join(self.test_dir, "empty_plugin")
+        os.makedirs(os.path.join(fake_repo, "scripts"), exist_ok=True)
+        os.makedirs(os.path.join(fake_repo, "dist"), exist_ok=True)
+        os.makedirs(os.path.join(fake_repo, "backend"), exist_ok=True)
+        os.makedirs(os.path.join(fake_repo, "defaults"), exist_ok=True)
+        os.makedirs(os.path.join(fake_repo, "assets"), exist_ok=True)
+        os.makedirs(fake_bin, exist_ok=True)
+
+        for name in ("plugin.json", "package.json", "LICENSE", "README.md", "main.py"):
+            shutil.copy2(os.path.join(PLUGIN_DIR, name), os.path.join(fake_repo, name))
+        shutil.copy2(os.path.join(PLUGIN_DIR, "scripts", "deploy.sh"), os.path.join(fake_repo, "scripts", "deploy.sh"))
+        shutil.copy2(os.path.join(PLUGIN_DIR, "defaults", "config.json"), os.path.join(fake_repo, "defaults", "config.json"))
+        shutil.copy2(os.path.join(PLUGIN_DIR, "assets", "icon.png"), os.path.join(fake_repo, "assets", "icon.png"))
+        for bfile in ("__init__.py", "japanese.py", "grammar.py", "local_ai.py", "engine_worker.py", "controller_monitor.py", "install_deps.sh", "requirements.txt", "requirements-input.txt"):
+            shutil.copy2(os.path.join(PLUGIN_DIR, "backend", bfile), os.path.join(fake_repo, "backend", bfile))
+        with open(os.path.join(fake_repo, "dist", "index.js"), "w", encoding="utf-8") as f:
+            f.write("// stub bundle\n")
+
+        for tool in ("pnpm", "npm", "node", "curl"):
+            stub = os.path.join(fake_bin, tool)
+            with open(stub, "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env bash\nexit 0\n" if tool != "curl" else "#!/usr/bin/env bash\nexit 1\n")
+            os.chmod(stub, 0o755)
+
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["PLUGIN_DIR"] = target_plugin
+        res = subprocess.run(["bash", os.path.join(fake_repo, "scripts", "deploy.sh")], env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for rel in (
+            "plugin.json", "package.json", "LICENSE", "README.md", "main.py",
+            "dist/index.js", "defaults/config.json", "assets/icon.png",
+            "backend/japanese.py", "backend/engine_worker.py", "backend/requirements.txt", "backend/requirements-input.txt",
+        ):
+            self.assertTrue(os.path.isfile(os.path.join(target_plugin, rel)), f"Missing deployed file: {rel}")
+
+        # Deploying over a read-only manifest must fail visibly instead of silently skipping
+        ro_manifest = os.path.join(target_plugin, "plugin.json")
+        os.chmod(ro_manifest, 0o444)
+        try:
+            res_fail = subprocess.run(["bash", os.path.join(fake_repo, "scripts", "deploy.sh")], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res_fail.returncode, 0)
+            self.assertIn("ERROR:", res_fail.stderr)
+        finally:
+            os.chmod(ro_manifest, 0o644)
+
+    def test_upgrade_from_v0_1_10_preserves_custom_dict_region_and_vocab_export(self):
+        """Upgrading from v0.1.10 keeps custom region, imported dict, and saved vocab TSV export intact."""
+        import csv
+        import sqlite3
+
+        upgrade_dir = os.path.join(self.test_dir, "v0110_data")
+        os.makedirs(upgrade_dir, exist_ok=True)
+        with open(os.path.join(upgrade_dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "ocr_mode": "custom",
+                "custom_region_x": 12,
+                "custom_region_y": 68,
+                "custom_region_w": 76,
+                "custom_region_h": 24,
+            }, f)
+
+        vocab_db = os.path.join(upgrade_dir, "vocab.db")
+        with sqlite3.connect(vocab_db) as conn:
+            conn.execute("""
+                CREATE TABLE vocabulary (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    word TEXT NOT NULL,
+                    reading TEXT DEFAULT '',
+                    meaning TEXT DEFAULT '',
+                    pos TEXT DEFAULT '',
+                    context_sentence TEXT DEFAULT '',
+                    game_name TEXT DEFAULT '',
+                    created_at TEXT DEFAULT (datetime('now')),
+                    review_count INTEGER DEFAULT 0,
+                    last_reviewed TEXT
+                )
+            """)
+            conn.execute(
+                "INSERT INTO vocabulary (word, reading, meaning, pos, context_sentence, game_name) VALUES (?,?,?,?,?,?)",
+                ("記憶", "きおく", "memory", "名詞", "古い記憶が蘇る。", "Sample VN"),
+            )
+
+        custom_db = os.path.join(upgrade_dir, "custom_dicts.db")
+        with sqlite3.connect(custom_db) as conn:
+            conn.execute("""
+                CREATE TABLE dict_legacy (
+                    expression TEXT, reading TEXT, tags TEXT, rules TEXT,
+                    score INTEGER, glossary TEXT, sequence INTEGER, extra TEXT
+                )
+            """)
+            conn.execute("CREATE INDEX idx_legacy_expr ON dict_legacy(expression)")
+            conn.execute(
+                "INSERT INTO dict_legacy VALUES (?,?,?,?,?,?,?,?)",
+                ("記憶", "きおく", "n", "", 10, json.dumps(["memory", "recollection"]), 1, ""),
+            )
+
+        upgraded = Plugin()
+        upgraded.data_dir = upgrade_dir
+        upgraded.config_path = os.path.join(upgrade_dir, "config.json")
+        upgraded.vocab_db_path = vocab_db
+        upgraded._load_config()
+        upgraded._init_vocab_db()
+
+        self.assertEqual(upgraded.get_configured_region(), {"x": 12.0, "y": 68.0, "w": 76.0, "h": 24.0, "unit": "percent"})
+
+        async def run():
+            hits = await upgraded.lookup_custom_dict("きおく")
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["expression"], "記憶")
+            tsv_path = await upgraded.export_vocab_csv()
+            with open(tsv_path, encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream, delimiter="\t"))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual((rows[0]["word"], rows[0]["reading"], rows[0]["context"]), ("記憶", "きおく", "古い記憶が蘇る。"))
+
+        asyncio.run(run())
 
     def test_controller_button_state_and_latest_result(self):
         """Test button state RPC and latest result storage."""

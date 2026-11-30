@@ -8,6 +8,10 @@ export interface WordInfo {
   reading: string;
   lemma: string;
   pos: string;
+  start?: number;
+  end?: number;
+  base?: string;
+  base_reading?: string;
 }
 
 /** A single dictionary sense (meaning + POS) */
@@ -42,12 +46,23 @@ export interface LookupResult {
   error?: string;
 }
 
+/** Deterministic grammar & particle explanation attached to a token */
+export interface GrammarInfo {
+  summary: string;
+  steps: string[];
+  notes: string[];
+  ambiguity?: string;
+}
+
 /** A word in the analysis results (word + its lookup) */
 export interface WordResult {
   components?: WordResult[];
   word: WordInfo;
   lookup: LookupResult | null;
   skipped: boolean;
+  grammar?: GrammarInfo;
+  ai_reranked?: boolean;
+  ai_margin?: number;
 }
 
 /** Full pipeline result from capture_and_analyze */
@@ -61,7 +76,7 @@ export interface AnalysisResult {
 
 /** Plugin settings */
 export interface Settings {
-  ocr_mode: "fullscreen" | "bottom_30" | "bottom_40" | "center" | "custom" | "region";
+  ocr_mode: "fullscreen" | "bottom_30" | "bottom_40" | "center" | "custom" | "region" | "auto";
   custom_region_x?: number;
   custom_region_y?: number;
   custom_region_w?: number;
@@ -83,12 +98,51 @@ export interface Settings {
   toast_detail: "compact" | "full";
   max_results: number;
   skip_particles: boolean;
+  custom_dict_priority?: boolean;
+  dict_priority_order?: string[];
   anki_deck_name: string;
   tag_game_name: boolean;
   theme: "dark" | "light";
   font_size: "small" | "medium" | "large";
   log_ocr_text?: boolean;
   spreadsheet_safe_export?: boolean;
+  auto_ocr_fallback?: boolean;
+  stable_capture?: boolean;
+  ai_idle_unload_seconds?: number;
+  ai_cpu_threads?: number;
+  ai_sense_rerank?: boolean;
+  ai_reranker_model?: string;
+  ai_slm_endpoint?: string;
+  ai_slm_model?: string;
+}
+
+/** Local AI model & memory runtime status */
+export interface AIStatus {
+  reranker_model: string;
+  reranker_downloaded: boolean;
+  reranker_loaded: boolean;
+  manga_ocr_loaded: boolean;
+  manga_ocr_deferred: boolean;
+  slm_endpoint: string;
+}
+
+/** Local Ollama runtime and loaded model status */
+export interface OllamaStatus {
+  installed: boolean;
+  binary_path: string;
+  running: boolean;
+  managed: boolean;
+  installed_models: string[];
+  loaded_models: string[];
+  busy_message: string;
+  endpoint: string;
+}
+
+/** Imported custom Yomitan dictionary metadata */
+export interface CustomDictInfo {
+  table: string;
+  name: string;
+  terms: number;
 }
 
 /** Saved vocabulary entry */
@@ -110,6 +164,8 @@ export interface EngineStatus {
   ocr: boolean;
   segmentation: boolean;
   dictionary: boolean;
+  loading?: boolean;
+  loading_component?: string | null;
 }
 
 /** Region coordinates for selection */

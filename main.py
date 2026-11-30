@@ -13,47 +13,11 @@ import uuid
 from pathlib import Path
 from datetime import datetime
 import shutil
-import ssl
 import platform
 import urllib.request
 import hashlib
 import zipfile
-
-_SYSTEM_CA_BUNDLES = (
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/ssl/cert.pem",
-    "/etc/ssl/ca-bundle.pem",
-    "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
-)
-
-
-def _find_ca_bundle() -> str | None:
-    """Locate a readable CA certificate bundle for frozen/embedded Python runtimes."""
-    env_ca = os.environ.get("SSL_CERT_FILE", "").strip()
-    if env_ca and os.path.isfile(env_ca):
-        return env_ca
-
-    try:
-        import certifi
-        certifi_ca = certifi.where()
-        if certifi_ca and os.path.isfile(certifi_ca):
-            return certifi_ca
-    except ImportError:
-        pass
-
-    for candidate in _SYSTEM_CA_BUNDLES:
-        if os.path.isfile(candidate):
-            return candidate
-    return None
-
-
-def _build_ssl_context() -> ssl.SSLContext:
-    """Create a verified SSLContext using certifi or system CA roots."""
-    cafile = _find_ca_bundle()
-    if cafile:
-        return ssl.create_default_context(cafile=cafile)
-    return ssl.create_default_context()
+import gc
 
 # Add plugin directory and vendored modules to path before importing submodules
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -67,6 +31,16 @@ if os.path.exists(PY_MODULES) and PY_MODULES not in sys.path:
     sys.path.insert(0, PY_MODULES)
 
 from backend.japanese import JapaneseLookup, custom_dictionaries
+from backend.local_ai import (
+    DEFAULT_RERANKER_REPO,
+    LocalSlmExplainer,
+    OllamaManager,
+    OnnxSenseReranker,
+    boxes_to_ocr_crops,
+    build_ssl_context,
+    clamp_threads,
+    select_dialogue_region,
+)
 
 try:
     from backend.controller_monitor import ControllerButtonMonitor
@@ -100,18 +74,24 @@ manga_ocr_engine = None
 meiki_ocr_engine = None
 morphological_tagger = None
 dictionary_engine = None
+sense_reranker = None
+slm_explainer = None
+ollama_manager = None
+last_manga_ocr_used = 0.0
+manga_ocr_deferred = False
 
 GET_PIP_URL = "https://raw.githubusercontent.com/pypa/get-pip/8c427468071b5d15717839ffd76c53a96df8b703/public/get-pip.py"
 GET_PIP_SHA256 = "356e0d0de21cdc348c3394084d90939b85e4246c4d14c76aee6ca4f46646ea98"
 
-YOMITAN_MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
-YOMITAN_MAX_ZIP_ENTRIES = 250
+YOMITAN_MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+YOMITAN_MAX_ZIP_ENTRIES = 1_000
 YOMITAN_MAX_INDEX_BYTES = 512 * 1024
-YOMITAN_MAX_ENTRY_BYTES = 8 * 1024 * 1024
-YOMITAN_MAX_TOTAL_BYTES = 64 * 1024 * 1024
-YOMITAN_MAX_TERMS = 500_000
+YOMITAN_MAX_ENTRY_BYTES = 32 * 1024 * 1024
+YOMITAN_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
+YOMITAN_MAX_TERMS = 1_500_000
 YOMITAN_MAX_FIELD_CHARS = 1_024
-YOMITAN_MAX_GLOSSARY_CHARS = 16_384
+YOMITAN_MAX_GLOSSARY_CHARS = 131_072
+PIXIV_YOMITAN_RELEASE_API = "https://api.github.com/repos/MarvNC/pixiv-yomitan/releases/latest"
 
 TORCH_CPU_WHEELS = {
     ("3.14", "x86_64"): "torch @ https://download.pytorch.org/whl/cpu/torch-2.9.1%2Bcpu-cp314-cp314-manylinux_2_28_x86_64.whl#sha256=88adf5157db5da1d54b1c9fe4a6c1d20ceef00e75d854e206a87dbf69e3037dc",
@@ -280,7 +260,7 @@ class Plugin:
             self.diagnostic_logger.removeHandler(handler)
         handler = RotatingFileHandler(os.path.join(self.data_dir, "diagnostics.jsonl"), maxBytes=2_000_000, backupCount=3, encoding="utf-8")
         self.diagnostic_logger.addHandler(handler)
-        self._diagnostic("startup", "backend", version="0.1.10", python=sys.version)
+        self._diagnostic("startup", "backend", version="3.0-test", python=sys.version)
 
         self.config_path = os.path.join(self.data_dir, "config.json")
         self.vocab_db_path = os.path.join(self.data_dir, "vocab.db")
@@ -326,10 +306,45 @@ class Plugin:
                 self.install_process.terminate()
             except Exception:
                 pass
+        if globals().get("ollama_manager") is not None:
+            try:
+                ollama_manager.stop()
+            except Exception:
+                pass
 
     # ════════════════════════════════════════════════════════════
     #  ENGINE INITIALIZATION
     # ════════════════════════════════════════════════════════════
+
+    @staticmethod
+    def _empty_engine_status() -> dict:
+        return {
+            "ocr": False,
+            "meikiocr": False,
+            "manga_ocr": False,
+            "segmentation": False,
+            "dictionary": False,
+        }
+
+    def _clear_worker_state(self, proc=None):
+        """Clear worker process handle and engine readiness when a worker exits or fails."""
+        current = getattr(self, "engine_process", None)
+        if proc is None or current is proc:
+            self.engine_process = None
+            self.worker_status = self._empty_engine_status()
+            self.engines_loading = False
+            self.loading_component = None
+
+    async def _send_worker_request(self, proc, method, *args):
+        proc.stdin.write((json.dumps({"method": method, "args": args, "config": self.config}) + "\n").encode())
+        await proc.stdin.drain()
+        line = await asyncio.wait_for(proc.stdout.readline(), 600)
+        if not line:
+            raise RuntimeError("Engine worker stopped; see diagnostics for details")
+        response = json.loads(line)
+        if response.get("error"):
+            raise RuntimeError(response["error"])
+        return response["result"]
 
     async def _worker_call(self, method, *args):
         if not hasattr(self, "worker_lock"):
@@ -337,6 +352,7 @@ class Plugin:
         async with self.worker_lock:
             proc = getattr(self, "engine_process", None)
             if proc is None or proc.returncode is not None:
+                self._clear_worker_state()
                 python, env = self._installer_runtime()
                 env["HF_HOME"] = os.path.join(self.data_dir, "models")
                 proc = await asyncio.create_subprocess_exec(
@@ -347,36 +363,84 @@ class Plugin:
                 )
                 self.engine_process = proc
                 self.worker_log_task = asyncio.create_task(self._worker_logs(proc))
+                try:
+                    if method != "_init_engines":
+                        self.engines_loading = True
+                        self.loading_component = "ocr"
+                        try:
+                            self.worker_status = dict(await self._send_worker_request(proc, "_init_engines"))
+                        finally:
+                            self.engines_loading = False
+                            self.loading_component = None
+                except BaseException:
+                    if proc.returncode is None:
+                        proc.kill()
+                    await proc.wait()
+                    self._clear_worker_state(proc)
+                    raise
             try:
-                proc.stdin.write((json.dumps({"method": method, "args": args, "config": self.config}) + "\n").encode())
-                await proc.stdin.drain()
-                line = await asyncio.wait_for(proc.stdout.readline(), 600)
-                if not line:
-                    raise RuntimeError("Engine worker stopped; see diagnostics for details")
-                response = json.loads(line)
-                if response.get("error"):
-                    raise RuntimeError(response["error"])
-                return response["result"]
+                if method == "_init_engines":
+                    self.engines_loading = True
+                    self.loading_component = "ocr"
+                try:
+                    result = await self._send_worker_request(proc, method, *args)
+                finally:
+                    if method == "_init_engines":
+                        self.engines_loading = False
+                        self.loading_component = None
+                if method == "_init_engines":
+                    self.worker_status = dict(result)
+                return result
             except BaseException:
                 if proc.returncode is None:
                     proc.kill()
                 await proc.wait()
+                self._clear_worker_state(proc)
                 raise
 
     async def _worker_logs(self, proc):
-        while line := await proc.stderr.readline():
-            self._diagnostic("engine.worker", "stderr", message=line.decode(errors="replace")[:6000])
+        try:
+            while line := await proc.stderr.readline():
+                text = line.decode(errors="replace")[:6000]
+                if "Loading meikiocr" in text or "Loading manga-ocr" in text:
+                    self.loading_component = "ocr"
+                elif "Loading MeCab" in text:
+                    self.loading_component = "segmentation"
+                elif "Loading JMDict" in text:
+                    self.loading_component = "dictionary"
+                self._diagnostic("engine.worker", "stderr", message=text)
+        finally:
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            self._clear_worker_state(proc)
 
     @traced
     async def _init_engines(self):
         """Initialize OCR, morphological analyzer, and dictionary."""
         if getattr(sys, "frozen", False):
+            if not hasattr(self, "worker_lock"):
+                self.worker_lock = asyncio.Lock()
+            async with self.worker_lock:
+                proc = getattr(self, "engine_process", None)
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                self._clear_worker_state()
             self.worker_status = await self._worker_call("_init_engines")
             return
         global manga_ocr_engine, meiki_ocr_engine, morphological_tagger, dictionary_engine
+        global sense_reranker, manga_ocr_deferred, last_manga_ocr_used
+
+        threads = clamp_threads(self.config.get("ai_cpu_threads", 2))
+        os.environ["OMP_NUM_THREADS"] = str(threads)
 
         # --- OCR Engine 1: MeikiOCR (Fast Game/VN ONNX) ---
         try:
+            self.engines_loading = True
+            self.loading_component = "ocr"
+            decky.logger.info("Decky Yomi: Loading meikiocr...")
             self._diagnostic("engine.begin", "meikiocr")
             from meikiocr import MeikiOCR
             meiki_ocr_engine = MeikiOCR(provider="CPUExecutionProvider")
@@ -387,24 +451,21 @@ class Plugin:
             decky.logger.error(traceback.format_exc())
             decky.logger.error(f"Failed to load meikiocr engine: {e}")
 
-        # --- OCR Engine 2: manga-ocr (Fallback / Manga) ---
-        try:
-            self._diagnostic("engine.begin", "ocr")
-            from manga_ocr import MangaOcr
-            manga_ocr_engine = MangaOcr(force_cpu=True)
-            decky.logger.info("Decky Yomi: manga-ocr loaded")
-        except ImportError:
-            decky.logger.error(traceback.format_exc())
-            decky.logger.warning(
-                "manga-ocr not available — OCR will be disabled. "
-                "Run backend/install_deps.sh to install."
+        # --- OCR Engine 2: manga-ocr (Lazy-loaded unless selected or MeikiOCR unavailable) ---
+        preferred_ocr = self.config.get("ocr_engine", "meikiocr")
+        if preferred_ocr == "manga_ocr" or meiki_ocr_engine is None:
+            manga_ocr_deferred = False
+            self._load_manga_ocr_sync(threads=threads)
+        else:
+            manga_ocr_deferred = self._is_module_available("manga_ocr")
+            decky.logger.info(
+                f"Decky Yomi: manga-ocr deferred (lazy-load={manga_ocr_deferred}) to conserve RAM"
             )
-        except Exception as e:
-            decky.logger.error(traceback.format_exc())
-            decky.logger.error(f"Failed to load OCR engine: {e}")
 
         # --- Morphological Analyzer (fugashi / MeCab) ---
         try:
+            self.loading_component = "segmentation"
+            decky.logger.info("Decky Yomi: Loading MeCab/fugashi...")
             self._diagnostic("engine.begin", "tokenizer")
             from fugashi import Tagger
             morphological_tagger = Tagger()
@@ -418,6 +479,8 @@ class Plugin:
 
         # --- Dictionary (jamdict → JMDict + KANJIDIC2) ---
         try:
+            self.loading_component = "dictionary"
+            decky.logger.info("Decky Yomi: Loading JMDict/KANJIDIC2...")
             self._diagnostic("engine.begin", "dictionary")
             from jamdict import Jamdict
             dictionary_engine = Jamdict()
@@ -428,19 +491,137 @@ class Plugin:
         except Exception as e:
             decky.logger.error(traceback.format_exc())
             decky.logger.error(f"Failed to load dictionary: {e}")
+        finally:
+            self.engines_loading = False
+            self.loading_component = None
+
+        # --- Optional ONNX sense reranker (only if enabled & already on disk) ---
+        if self.config.get("ai_sense_rerank", False):
+            try:
+                self._ensure_sense_reranker(load_now=True)
+            except Exception as e:
+                decky.logger.warning(f"Optional ONNX sense reranker skipped: {e}")
+
+    def _load_manga_ocr_sync(self, threads: int | None = None):
+        """Synchronously load MangaOcr with bounded CPU threads."""
+        global manga_ocr_engine, manga_ocr_deferred, last_manga_ocr_used
+        if manga_ocr_engine is not None:
+            last_manga_ocr_used = time.monotonic()
+            return manga_ocr_engine
+        try:
+            self.loading_component = "ocr"
+            decky.logger.info("Decky Yomi: Loading manga-ocr...")
+            self._diagnostic("engine.begin", "ocr")
+            try:
+                import torch
+                torch.set_num_threads(threads or clamp_threads(self.config.get("ai_cpu_threads", 2)))
+            except Exception:
+                pass
+            from manga_ocr import MangaOcr
+            manga_ocr_engine = MangaOcr(force_cpu=True)
+            manga_ocr_deferred = False
+            last_manga_ocr_used = time.monotonic()
+            decky.logger.info("Decky Yomi: manga-ocr loaded")
+        except ImportError:
+            decky.logger.error(traceback.format_exc())
+            decky.logger.warning(
+                "manga-ocr not available — OCR will be disabled. "
+                "Run backend/install_deps.sh to install."
+            )
+        except Exception as e:
+            decky.logger.error(traceback.format_exc())
+            decky.logger.error(f"Failed to load OCR engine: {e}")
+        finally:
+            if not getattr(self, "engines_loading", False) and getattr(self, "loading_component", None) == "ocr":
+                self.loading_component = None
+        return manga_ocr_engine
+
+    def _ensure_sense_reranker(self, load_now: bool = False):
+        global sense_reranker
+        threads = clamp_threads(self.config.get("ai_cpu_threads", 2))
+        models_dir = os.path.join(self.data_dir or decky.DECKY_PLUGIN_SETTINGS_DIR, "models")
+        if sense_reranker is None:
+            sense_reranker = OnnxSenseReranker(models_dir, threads=threads)
+        if load_now:
+            model_id = self.config.get("ai_reranker_model") or DEFAULT_RERANKER_REPO
+            if sense_reranker.is_downloaded(model_id):
+                sense_reranker.load(model_id, threads=threads)
+        return sense_reranker
+
+    def _maybe_unload_idle_ai(self):
+        """Release optional heavy models after idle timeout to save Steam Deck unified RAM."""
+        global manga_ocr_engine, manga_ocr_deferred, sense_reranker
+        idle_s = float(self.config.get("ai_idle_unload_seconds", 120) or 0)
+        if idle_s <= 0:
+            return
+        now = time.monotonic()
+        unloaded = False
+        if (
+            manga_ocr_engine is not None
+            and self.config.get("ocr_engine", "meikiocr") != "manga_ocr"
+            and last_manga_ocr_used > 0
+            and (now - last_manga_ocr_used) >= idle_s
+        ):
+            manga_ocr_engine = None
+            manga_ocr_deferred = True
+            unloaded = True
+            decky.logger.info("Decky Yomi: Unloaded idle manga-ocr engine to free RAM")
+        if (
+            sense_reranker is not None
+            and sense_reranker.session is not None
+            and sense_reranker.last_used > 0
+            and (now - sense_reranker.last_used) >= idle_s
+        ):
+            sense_reranker.unload()
+            unloaded = True
+            decky.logger.info("Decky Yomi: Unloaded idle ONNX reranker to free RAM")
+        if unloaded:
+            gc.collect()
+
+    def _ensure_ollama_manager(self) -> OllamaManager:
+        global ollama_manager
+        settings_dir = self.data_dir or getattr(decky, "DECKY_PLUGIN_SETTINGS_DIR", "/tmp")
+        if globals().get("ollama_manager") is None:
+            ollama_manager = OllamaManager(settings_dir)
+        return ollama_manager
+
+    @traced
+    async def unload_ai_models(self) -> dict:
+        """Explicitly free optional heavy models (lazy MangaOcr / ONNX reranker / Ollama)."""
+        global manga_ocr_engine, manga_ocr_deferred, sense_reranker
+        if globals().get("ollama_manager") is not None:
+            await asyncio.to_thread(ollama_manager.unload_model, self.config.get("ai_slm_model", "qwen3:0.6b"))
+        if getattr(sys, "frozen", False):
+            return await self._worker_call("unload_ai_models")
+        if manga_ocr_engine is not None and self.config.get("ocr_engine", "meikiocr") != "manga_ocr":
+            manga_ocr_engine = None
+            manga_ocr_deferred = self._is_module_available("manga_ocr")
+        if sense_reranker is not None:
+            sense_reranker.unload()
+        gc.collect()
+        return {"unloaded": True}
 
     @traced
     async def get_engine_status(self) -> dict:
         """Return which engines are currently loaded."""
+        loading = bool(getattr(self, "engines_loading", False))
+        loading_component = getattr(self, "loading_component", None) if loading else None
         if getattr(sys, "frozen", False):
             proc = getattr(self, "engine_process", None)
-            return getattr(self, "worker_status", {"ocr": False, "segmentation": False, "dictionary": False}) if proc and proc.returncode is None else {"ocr": False, "segmentation": False, "dictionary": False}
+            if proc is None or proc.returncode is not None:
+                self._clear_worker_state(proc)
+                return {**self._empty_engine_status(), "loading": loading, "loading_component": loading_component}
+            return {**getattr(self, "worker_status", self._empty_engine_status()), "loading": loading, "loading_component": loading_component}
         return {
             "ocr": (meiki_ocr_engine is not None) or (manga_ocr_engine is not None),
             "meikiocr": meiki_ocr_engine is not None,
             "manga_ocr": manga_ocr_engine is not None,
+            "manga_ocr_deferred": bool(manga_ocr_deferred),
             "segmentation": morphological_tagger is not None,
             "dictionary": dictionary_engine is not None,
+            "ai_reranker_loaded": bool(sense_reranker is not None and sense_reranker.session is not None),
+            "loading": loading,
+            "loading_component": loading_component,
         }
 
     # ════════════════════════════════════════════════════════════
@@ -592,7 +773,7 @@ class Plugin:
 
     @staticmethod
     def _download_get_pip(dest_path: str):
-        with urllib.request.urlopen(GET_PIP_URL, timeout=60, context=_build_ssl_context()) as resp:
+        with urllib.request.urlopen(GET_PIP_URL, timeout=60, context=build_ssl_context()) as resp:
             data = resp.read()
         digest = hashlib.sha256(data).hexdigest()
         if digest != GET_PIP_SHA256:
@@ -880,7 +1061,7 @@ class Plugin:
     def get_configured_region(self) -> Optional[dict]:
         """Resolve capture region from configured preset or custom coordinates."""
         mode = self.config.get("ocr_mode", "bottom_30")
-        if mode in ("fullscreen", "full"):
+        if mode in ("fullscreen", "full", "auto"):
             return None
         elif mode == "bottom_30":
             return {"x": 0, "y": 70, "w": 100, "h": 30, "unit": "percent"}
@@ -1011,6 +1192,27 @@ class Plugin:
 
         return False
 
+    @staticmethod
+    def _cleanup_file(path: str):
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def _publish_latest_capture(self, source_path: str) -> str:
+        """Atomically publish a completed capture image for diagnostics without racing callers."""
+        latest_path = os.path.join(self.data_dir, "capture.png")
+        staging_path = os.path.join(self.data_dir, f"capture-latest-{uuid.uuid4().hex}.png")
+        try:
+            shutil.copyfile(source_path, staging_path)
+            os.replace(staging_path, latest_path)
+            return latest_path
+        except Exception as e:
+            decky.logger.warning(f"Failed to publish latest capture image: {e}")
+            self._cleanup_file(staging_path)
+            return ""
+
     @traced
     async def capture_screen(self, region: dict = None) -> str:
         """
@@ -1025,7 +1227,8 @@ class Plugin:
         Returns:
             Path to the captured PNG, or error string starting with "ERROR:"
         """
-        output_path = os.path.join(self.data_dir, "capture.png")
+        os.makedirs(self.data_dir, exist_ok=True)
+        output_path = os.path.join(self.data_dir, f"capture-{uuid.uuid4().hex}.png")
         if region is None:
             region = self.get_configured_region()
 
@@ -1034,6 +1237,7 @@ class Plugin:
             success = await self._capture_pipewire(output_path, region)
             if success:
                 return output_path
+            self._cleanup_file(output_path)
 
         # 2. Secondary fallback: ffmpeg x11grab
         if shutil.which("ffmpeg"):
@@ -1041,6 +1245,7 @@ class Plugin:
             if success:
                 decky.logger.info(f"Screen captured via ffmpeg → {output_path}")
                 return output_path
+            self._cleanup_file(output_path)
 
         # 3. Fallback: grim (custom Wayland session)
         if shutil.which("grim"):
@@ -1048,6 +1253,7 @@ class Plugin:
             if success:
                 decky.logger.info(f"Screen captured via grim → {output_path}")
                 return output_path
+            self._cleanup_file(output_path)
 
         # 4. Fallback: spectacle (KDE Plasma desktop mode)
         if shutil.which("spectacle"):
@@ -1055,11 +1261,46 @@ class Plugin:
             if success:
                 decky.logger.info(f"Screen captured via spectacle → {output_path}")
                 return output_path
+            self._cleanup_file(output_path)
 
         return (
-            "ERROR: No working screenshot tool found. Checked GStreamer PipeWire, ffmpeg, grim, and spectacle. "
+            "ERROR: Capture failed: No working screenshot tool found. Checked GStreamer PipeWire, ffmpeg, grim, and spectacle. "
             "Please ensure gst-launch-1.0 or ffmpeg is present on SteamOS."
         )
+
+    async def _capture_once(self, region: dict = None) -> str:
+        """Capture one frame using the configured capture_screen pipeline."""
+        return await self.capture_screen(region)
+
+    @staticmethod
+    def _frame_mad(path_a: str, path_b: str) -> float:
+        import numpy as np
+        from PIL import Image
+        with Image.open(path_a) as ia, Image.open(path_b) as ib:
+            a = np.asarray(ia.convert("L").resize((160, 90)), dtype=np.float32)
+            b = np.asarray(ib.convert("L").resize((160, 90)), dtype=np.float32)
+        return float(np.mean(np.abs(a - b)))
+
+    async def _capture_stable_frame(self, region: dict = None) -> str:
+        """Capture and wait briefly for typewriter dialogue animation to settle if enabled."""
+        first = await self._capture_once(region)
+        if not self.config.get("stable_capture", False) or first.startswith("ERROR"):
+            return first
+        current = first
+        for _ in range(2):
+            await asyncio.sleep(0.09)
+            nxt = await self._capture_once(region)
+            if nxt.startswith("ERROR"):
+                return current
+            try:
+                diff = self._frame_mad(current, nxt)
+            except Exception:
+                diff = 0.0
+            self._cleanup_file(current)
+            current = nxt
+            if diff <= 1.2:
+                break
+        return current
 
     async def _capture_ffmpeg(self, output_path: str, region: dict = None) -> bool:
         """Capture screen using ffmpeg x11grab across candidate displays."""
@@ -1226,8 +1467,19 @@ class Plugin:
         if w <= h * 3.8 and h <= 160:
             return [img]
 
-        # Large / fullscreen captures (e.g. 1280x800): locate individual text regions in 2D first
+        # Large / fullscreen captures (e.g. 1280x800): prefer AI detector (meiki.text.detect) when loaded
         if h > 360:
+            if meiki_ocr_engine is not None and hasattr(meiki_ocr_engine, "run_detection"):
+                try:
+                    import numpy as np
+                    rgb = np.array(img.convert("RGB"))
+                    bgr = rgb[:, :, ::-1].copy()
+                    boxes = meiki_ocr_engine.run_detection(bgr, conf_threshold=0.45) or []
+                    ai_crops = boxes_to_ocr_crops(img, boxes)
+                    if ai_crops:
+                        return ai_crops
+                except Exception:
+                    pass
             try:
                 crops_2d = self._detect_text_boxes_2d(img)
                 if crops_2d:
@@ -1543,23 +1795,77 @@ class Plugin:
                 ordered[slot] = results[source]
         return ordered
 
-    def _run_meiki_sync(self, image_path: str) -> str:
-        """Run MeikiOCR synchronously on an image file and return joined text."""
+    @staticmethod
+    def _result_box_bounds(item: dict) -> list[int] | None:
+        chars = item.get("chars") or []
+        if not chars:
+            return None
+        return [
+            min(c["bbox"][0] for c in chars),
+            min(c["bbox"][1] for c in chars),
+            max(c["bbox"][2] for c in chars),
+            max(c["bbox"][3] for c in chars),
+        ]
+
+    def _run_meiki_detailed(self, image_path: str) -> dict:
+        """Run MeikiOCR synchronously and return text + confidence/box metrics."""
         import numpy as np
         from PIL import Image
 
         with Image.open(image_path) as im:
             rgb = np.array(im.convert("RGB"))
+        img_h, img_w = rgb.shape[:2]
         bgr = rgb[:, :, ::-1].copy()
-        raw_results = self._filter_background_noise(meiki_ocr_engine.run_ocr(bgr) or [])
-        results = self._filter_furigana_boxes(raw_results)
+        results = list(meiki_ocr_engine.run_ocr(bgr) or [])
+        results = self._filter_background_noise(results)
+
+        # In auto-detect mode on fullscreen captures, focus on the clustered dialogue region
+        if self.config.get("ocr_mode") == "auto" and len(results) > 1:
+            box_entries = []
+            for idx, item in enumerate(results):
+                bounds = self._result_box_bounds(item)
+                if bounds:
+                    box_entries.append((idx, {"bbox": bounds}))
+            if box_entries:
+                region = select_dialogue_region([b for _, b in box_entries], img_w, img_h)
+                if region:
+                    rx1 = img_w * (region["x"] / 100.0)
+                    ry1 = img_h * (region["y"] / 100.0)
+                    rx2 = img_w * ((region["x"] + region["w"]) / 100.0)
+                    ry2 = img_h * ((region["y"] + region["h"]) / 100.0)
+                    kept = [
+                        results[idx] for idx, box in box_entries
+                        if ((box["bbox"][0] + box["bbox"][2]) * 0.5 >= rx1
+                            and (box["bbox"][0] + box["bbox"][2]) * 0.5 <= rx2
+                            and (box["bbox"][1] + box["bbox"][3]) * 0.5 >= ry1
+                            and (box["bbox"][1] + box["bbox"][3]) * 0.5 <= ry2)
+                    ]
+                    if kept:
+                        results = kept
+
+        results = self._filter_furigana_boxes(results)
         results = self._order_vertical_boxes(results)
-        lines = [
-            (item.get("text") or "").strip()
-            for item in results
-            if (item.get("text") or "").strip()
-        ]
-        return "".join(lines)
+        lines = []
+        confs = []
+        for item in results:
+            txt = (item.get("text") or "").strip()
+            if txt:
+                lines.append(txt)
+            for ch in item.get("chars") or []:
+                if "conf" in ch:
+                    confs.append(float(ch["conf"]))
+        mean_conf = (sum(confs) / len(confs)) if confs else 1.0
+        min_conf = min(confs) if confs else 1.0
+        return {
+            "text": "".join(lines),
+            "mean_conf": round(mean_conf, 3),
+            "min_conf": round(min_conf, 3),
+            "box_count": len(results),
+        }
+
+    def _run_meiki_sync(self, image_path: str) -> str:
+        """Run MeikiOCR synchronously on an image file and return joined text."""
+        return self._run_meiki_detailed(image_path)["text"]
 
     def _should_log_ocr_text(self) -> bool:
         """Return True only when OCR text preview logging is explicitly opted in."""
@@ -1573,12 +1879,41 @@ class Plugin:
         else:
             decky.logger.info(f"{prefix} ({meta})")
 
+    def _run_manga_ocr_sync(self, image_path: str, engine=None) -> tuple[str, int]:
+        from PIL import Image, ImageEnhance
+        global last_manga_ocr_used
+        active_engine = engine or manga_ocr_engine
+        last_manga_ocr_used = time.monotonic()
+        with Image.open(image_path) as raw_img:
+            img = raw_img.convert("RGB")
+        regions = self._split_ocr_regions(img)
+        if self.config.get("ocr_preprocess", True):
+            enhanced_regions = []
+            for r in regions:
+                try:
+                    enhanced_regions.append(ImageEnhance.Contrast(r).enhance(1.3))
+                except Exception:
+                    enhanced_regions.append(r)
+            regions = enhanced_regions
+        if len(regions) == 1:
+            text = active_engine(regions[0])
+        else:
+            chunks = []
+            for sub_img in regions:
+                chunk_text = active_engine(sub_img)
+                cleaned = (chunk_text or "").strip()
+                if cleaned and not all(c in "・．.。、,，!！?？ー-―… " for c in cleaned):
+                    chunks.append(cleaned)
+            sep = " " if img.size[1] > 360 else ""
+            text = sep.join(chunks) if sep else self._merge_ocr_chunks(chunks)
+        return text, len(regions)
+
     @traced
     async def run_ocr(self, image_path: str) -> str:
         """Run Japanese OCR on an image. Returns recognized text."""
         if getattr(sys, "frozen", False):
             return await self._worker_call("run_ocr", image_path)
-        if meiki_ocr_engine is None and manga_ocr_engine is None:
+        if meiki_ocr_engine is None and manga_ocr_engine is None and not manga_ocr_deferred:
             return "ERROR: OCR engine not loaded"
 
         preferred = self.config.get("ocr_engine", "meikiocr")
@@ -1586,7 +1921,20 @@ class Plugin:
 
         if preferred == "meikiocr" and meiki_ocr_engine is not None:
             try:
-                text = await loop.run_in_executor(None, self._run_meiki_sync, image_path)
+                details = await loop.run_in_executor(None, self._run_meiki_detailed, image_path)
+                text = details["text"]
+                low_conf = details["box_count"] > 0 and (not text or details["mean_conf"] < 0.55)
+                if low_conf and self.config.get("auto_ocr_fallback", True):
+                    fallback_engine = await loop.run_in_executor(None, self._load_manga_ocr_sync)
+                    if fallback_engine is not None:
+                        fb_text, fb_regions = await loop.run_in_executor(
+                            None, self._run_manga_ocr_sync, image_path, fallback_engine
+                        )
+                        if fb_text and fb_text.strip():
+                            decky.logger.info(
+                                f"Low MeikiOCR confidence ({details['mean_conf']}); escalated to manga-ocr ({fb_regions} regions)"
+                            )
+                            text = fb_text
                 if self.config.get("auto_copy_clipboard", False) and text:
                     try:
                         subprocess.run(["wl-copy", text], check=False)
@@ -1597,44 +1945,17 @@ class Plugin:
             except Exception as e:
                 decky.logger.warning(f"MeikiOCR failed ({e}); falling back to manga-ocr")
                 if manga_ocr_engine is None:
-                    return f"ERROR: {str(e)}"
+                    await loop.run_in_executor(None, self._load_manga_ocr_sync)
+                if manga_ocr_engine is None:
+                    return f"ERROR: OCR failed: {str(e)}"
 
+        if manga_ocr_engine is None:
+            await loop.run_in_executor(None, self._load_manga_ocr_sync)
         if manga_ocr_engine is None:
             return "ERROR: OCR engine not loaded"
 
         try:
-            from PIL import Image, ImageEnhance
-            img = Image.open(image_path).convert("RGB")
-
-            # Split wide/multi-line captures before contrast boost so background edges don't amplify
-            regions = self._split_ocr_regions(img)
-
-            # Optional pre-processing to boost text contrast in transparent game textboxes
-            if self.config.get("ocr_preprocess", True):
-                enhanced_regions = []
-                for r in regions:
-                    try:
-                        enhanced_regions.append(ImageEnhance.Contrast(r).enhance(1.3))
-                    except Exception:
-                        enhanced_regions.append(r)
-                regions = enhanced_regions
-
-            # Run OCR (this is CPU-bound; run in executor to not block)
-            if len(regions) == 1:
-                text = await loop.run_in_executor(None, manga_ocr_engine, regions[0])
-            else:
-                chunks = []
-                for sub_img in regions:
-                    chunk_text = await loop.run_in_executor(None, manga_ocr_engine, sub_img)
-                    cleaned = (chunk_text or "").strip()
-                    # Filter single-punctuation hallucinations on small stray boxes
-                    if cleaned and not all(c in "・．.。、,，!！?？ー-―… " for c in cleaned):
-                        chunks.append(cleaned)
-                sep = " " if img.size[1] > 360 else ""
-                if sep:
-                    text = sep.join(chunks)
-                else:
-                    text = self._merge_ocr_chunks(chunks)
+            text, region_count = await loop.run_in_executor(None, self._run_manga_ocr_sync, image_path)
 
             # Automatically copy recognized sentence to clipboard if enabled
             if self.config.get("auto_copy_clipboard", False) and text:
@@ -1643,11 +1964,45 @@ class Plugin:
                 except Exception:
                     pass
 
-            self._log_ocr_result("OCR result", text, regions=len(regions))
+            self._log_ocr_result("OCR result", text, regions=region_count)
             return text
         except Exception as e:
             decky.logger.error(f"OCR failed: {e}")
-            return f"ERROR: {str(e)}"
+            return f"ERROR: OCR failed: {str(e)}"
+
+    @traced
+    async def detect_dialogue_region(self, image_path: str = "") -> dict:
+        """Detect the active dialogue bounding box using meiki.text.detect."""
+        cleanup_path = ""
+        target_path = image_path
+        if not target_path:
+            target_path = await self.capture_screen(region=None)
+            if isinstance(target_path, str) and target_path.startswith("ERROR"):
+                return {"success": False, "error": target_path}
+            cleanup_path = target_path
+        try:
+            if getattr(sys, "frozen", False):
+                return await self._worker_call("detect_dialogue_region", target_path)
+            if meiki_ocr_engine is None or not hasattr(meiki_ocr_engine, "run_detection"):
+                return {"success": False, "error": "MeikiOCR text detector not loaded"}
+
+            def _detect():
+                import numpy as np
+                from PIL import Image
+                with Image.open(target_path) as im:
+                    rgb = np.array(im.convert("RGB"))
+                h, w = rgb.shape[:2]
+                bgr = rgb[:, :, ::-1].copy()
+                boxes = meiki_ocr_engine.run_detection(bgr, conf_threshold=0.45) or []
+                region = select_dialogue_region(boxes, w, h)
+                return {"success": region is not None, "region": region, "box_count": len(boxes)}
+
+            res = await asyncio.get_event_loop().run_in_executor(None, _detect)
+            if not res.get("success"):
+                res["error"] = "No dialogue text boxes detected on screen"
+            return res
+        finally:
+            self._cleanup_file(cleanup_path)
 
     # ════════════════════════════════════════════════════════════
     #  MORPHOLOGICAL ANALYSIS
@@ -1716,19 +2071,23 @@ class Plugin:
         if region is None:
             region = self.get_configured_region()
 
-        # Step 1: Capture
-        image_path = await self.capture_screen(region)
+        # Step 1: Capture into a request-private file (optionally waiting for animation to settle)
+        image_path = await self._capture_stable_frame(region)
         if isinstance(image_path, str) and image_path.startswith("ERROR"):
             return {"error": image_path}
 
-        # Step 2: OCR
-        raw_text = await self.run_ocr(image_path)
-        if raw_text.startswith("ERROR"):
-            return {"error": raw_text}
+        try:
+            # Step 2: OCR from the request-private file
+            raw_text = await self.run_ocr(image_path)
+            published_path = self._publish_latest_capture(image_path)
+            if raw_text.startswith("ERROR"):
+                return {"error": raw_text}
 
-        result = await self.analyze_text(raw_text, image_path)
-        self.latest_result = result
-        return result
+            result = await self.analyze_text(raw_text, published_path)
+            self.latest_result = result
+            return result
+        finally:
+            self._cleanup_file(image_path)
 
     async def get_hidraw_button_state(self) -> dict:
         """Return currently pressed controller buttons (including L4/R4/L5/R5)."""
@@ -1756,12 +2115,130 @@ class Plugin:
             engine = JapaneseLookup(dictionary_engine, custom_lookup, self.config)
             results = engine.analyze(words, self.config.get("skip_particles", True))
 
+        if self.config.get("ai_sense_rerank", False):
+            reranker = self._ensure_sense_reranker(load_now=True)
+            if reranker.session is not None:
+                min_margin = float(self.config.get("ai_rerank_min_margin", 0.03))
+                for item in results:
+                    if item.get("skipped") or not item.get("lookup"):
+                        continue
+                    entries = item["lookup"].get("entries") or []
+                    if len(entries) < 2:
+                        continue
+                    reordered, meta = reranker.rerank_entries(
+                        raw_text, item["word"]["surface"], entries, min_margin=min_margin
+                    )
+                    if meta.get("reranked"):
+                        item["lookup"]["entries"] = reordered
+                        item["ai_reranked"] = True
+                        item["ai_margin"] = meta.get("margin")
+
+        self._maybe_unload_idle_ai()
+
         return {
             "raw_text": raw_text,
             "words": results,
             "image_path": image_path,
             "timestamp": datetime.now().isoformat(),
         }
+
+    @traced
+    async def get_ai_status(self) -> dict:
+        """Return availability and resident state of optional local AI helpers."""
+        if getattr(sys, "frozen", False):
+            return await self._worker_call("get_ai_status")
+        reranker = self._ensure_sense_reranker(load_now=False)
+        model_id = self.config.get("ai_reranker_model") or DEFAULT_RERANKER_REPO
+        return {
+            "reranker_model": model_id,
+            "reranker_downloaded": reranker.is_downloaded(model_id),
+            "reranker_loaded": reranker.session is not None,
+            "manga_ocr_loaded": manga_ocr_engine is not None,
+            "manga_ocr_deferred": bool(manga_ocr_deferred),
+            "slm_endpoint": self.config.get("ai_slm_endpoint", ""),
+        }
+
+    @traced
+    async def download_ai_reranker(self, model_id: str = "") -> dict:
+        """Download the optional ONNX sense reranker into models/local_ai/."""
+        if getattr(sys, "frozen", False):
+            return await self._worker_call("download_ai_reranker", model_id)
+        target_id = (model_id or self.config.get("ai_reranker_model") or DEFAULT_RERANKER_REPO).strip()
+        reranker = self._ensure_sense_reranker(load_now=False)
+        try:
+            res = await asyncio.to_thread(reranker.download_model, target_id)
+            if self.config.get("ai_sense_rerank", False):
+                await asyncio.to_thread(reranker.load, target_id, clamp_threads(self.config.get("ai_cpu_threads", 2)))
+            return res
+        except Exception as e:
+            return {"downloaded": False, "error": str(e)}
+
+    @traced
+    async def explain_grammar_ai(
+        self,
+        sentence: str,
+        surface: str,
+        reading: str = "",
+        headword: str = "",
+        glosses: list | None = None,
+        grammar: dict | None = None,
+    ) -> dict:
+        """Explain grammar & nuance in context via configured local SLM or deterministic notes."""
+        global slm_explainer
+        if slm_explainer is None:
+            slm_explainer = LocalSlmExplainer()
+        endpoint = self.config.get("ai_slm_endpoint", "")
+        if not endpoint:
+            mgr = self._ensure_ollama_manager()
+            if await asyncio.to_thread(mgr.is_running):
+                endpoint = f"{mgr.base_url}/api/generate"
+        try:
+            return await asyncio.to_thread(
+                slm_explainer.explain,
+                sentence,
+                surface,
+                reading,
+                headword,
+                glosses or [],
+                grammar,
+                endpoint,
+                self.config.get("ai_slm_model", "qwen3:0.6b"),
+            )
+        except ValueError as e:
+            return {"explained": False, "text": "", "source": "error", "error": str(e)}
+
+    @traced
+    async def get_ollama_status(self) -> dict:
+        """Return portable/local Ollama runtime and loaded model status."""
+        mgr = self._ensure_ollama_manager()
+        return await asyncio.to_thread(mgr.status)
+
+    @traced
+    async def install_ollama(self) -> dict:
+        """Download and extract portable Ollama CPU runtime into plugin settings."""
+        mgr = self._ensure_ollama_manager()
+        return await asyncio.to_thread(mgr.install_runtime)
+
+    @traced
+    async def start_and_load_ollama(self, model_name: str = "") -> dict:
+        """Launch local Ollama on 127.0.0.1:11434, pull if missing, and load model."""
+        mgr = self._ensure_ollama_manager()
+        target_model = (model_name or self.config.get("ai_slm_model") or "qwen3:0.6b").strip()
+        threads = clamp_threads(self.config.get("ai_cpu_threads", 2))
+        idle_s = int(self.config.get("ai_idle_unload_seconds", 120) or 0)
+        res = await asyncio.to_thread(mgr.start_and_load_model, target_model, threads, idle_s)
+        if res.get("success"):
+            await self.update_settings({
+                "ai_slm_endpoint": res.get("endpoint") or "http://127.0.0.1:11434/api/generate",
+                "ai_slm_model": target_model,
+            })
+        return res
+
+    @traced
+    async def stop_ollama(self) -> dict:
+        """Unload model / stop plugin-managed local Ollama server."""
+        mgr = self._ensure_ollama_manager()
+        return await asyncio.to_thread(mgr.stop)
 
     # ════════════════════════════════════════════════════════════
     #  TRACKPAD REGION SELECTION (evdev)
@@ -2072,6 +2549,7 @@ class Plugin:
                         extra TEXT
                     )
                 """)
+                conn.execute(f"DELETE FROM [{table}]")
                 conn.execute(
                     f"CREATE INDEX IF NOT EXISTS idx_{safe_name}_expr "
                     f"ON [{table}](expression)"
@@ -2131,6 +2609,7 @@ class Plugin:
                             f"INSERT INTO [{table}] VALUES (?,?,?,?,?,?,?,?)",
                             batch,
                         )
+                    del raw_entry, terms, batch
 
             if count == 0:
                 raise ValueError("No terms to import. Supported bank type: term_bank. Found: "
@@ -2164,6 +2643,118 @@ class Plugin:
         """Look up a word across all imported Yomitan dictionaries."""
         with custom_dictionaries(Path(self.data_dir, "custom_dicts.db")) as lookup:
             return lookup(word, limit=5)
+
+    @staticmethod
+    def _select_pixiv_asset(assets: list, variant: str = "full") -> dict | None:
+        """Select the matching Pixiv Yomitan .zip asset from a GitHub release."""
+        zips = [
+            a for a in (assets or [])
+            if isinstance(a, dict)
+            and str(a.get("name", "")).lower().endswith(".zip")
+            and str(a.get("browser_download_url", "")).startswith("https://")
+        ]
+        if not zips:
+            return None
+        want_light = variant == "light"
+        for asset in zips:
+            name = asset["name"].lower()
+            if want_light == ("light" in name):
+                return asset
+        return zips[0]
+
+    def _download_pixiv_dict_sync(self, variant: str = "full") -> dict:
+        """Download and import the latest Pixiv Yomitan dictionary release."""
+        ssl_ctx = build_ssl_context()
+        req = urllib.request.Request(
+            PIXIV_YOMITAN_RELEASE_API,
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "Decky-Yomi"},
+        )
+        with urllib.request.urlopen(req, timeout=30, context=ssl_ctx) as resp:
+            release = json.loads(resp.read().decode("utf-8"))
+
+        asset = self._select_pixiv_asset(release.get("assets", []), variant=variant)
+        if not asset:
+            raise ValueError("No downloadable .zip asset found in Pixiv Yomitan release")
+
+        asset_size = int(asset.get("size") or 0)
+        if asset_size > YOMITAN_MAX_ARCHIVE_BYTES:
+            raise ValueError(f"Release archive exceeds {YOMITAN_MAX_ARCHIVE_BYTES} byte limit")
+
+        os.makedirs(self.data_dir, exist_ok=True)
+        tmp_path = os.path.join(self.data_dir, f".pixiv_{uuid.uuid4().hex}.zip")
+        try:
+            dl_req = urllib.request.Request(
+                asset["browser_download_url"],
+                headers={"User-Agent": "Decky-Yomi"},
+            )
+            written = 0
+            with urllib.request.urlopen(dl_req, timeout=300, context=ssl_ctx) as resp, open(tmp_path, "wb") as out:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > YOMITAN_MAX_ARCHIVE_BYTES:
+                        raise ValueError(f"Downloaded archive exceeds {YOMITAN_MAX_ARCHIVE_BYTES} byte limit")
+                    out.write(chunk)
+            result = self._import_yomitan_dict_sync(tmp_path)
+            result["asset"] = asset.get("name", "")
+            return result
+        finally:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+
+    @traced
+    async def download_pixiv_dict(self, variant: str = "full") -> dict:
+        """Download and import Pixiv Encyclopedia (full by default) off the event loop."""
+        try:
+            return await asyncio.to_thread(self._download_pixiv_dict_sync, variant)
+        except Exception as e:
+            decky.logger.error(f"Pixiv dictionary download failed: {e}")
+            return {"imported": False, "error": str(e)}
+
+    @traced
+    async def get_custom_dicts(self) -> list:
+        """Return installed custom Yomitan dictionary tables and term counts."""
+        db_path = Path(self.data_dir, "custom_dicts.db")
+        if not db_path.exists():
+            return []
+
+        def _query():
+            with sqlite3.connect(db_path) as conn:
+                tables = [
+                    r[0] for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'dict_*'"
+                    ) if r[0].replace("_", "").isalnum()
+                ]
+                tables.sort(key=lambda t: (0 if "pixiv" in t.lower() else 1, t))
+                items = []
+                for table in tables:
+                    count = conn.execute(f"SELECT COUNT(*) FROM [{table}]").fetchone()[0]
+                    items.append({"table": table, "name": table[5:], "terms": count})
+                return items
+
+        return await asyncio.to_thread(_query)
+
+    @traced
+    async def delete_custom_dict(self, table: str) -> dict:
+        """Remove an imported custom Yomitan dictionary table."""
+        if not table or not table.startswith("dict_") or not table.replace("_", "").isalnum():
+            return {"deleted": False, "error": "Invalid dictionary table name"}
+        db_path = Path(self.data_dir, "custom_dicts.db")
+        if not db_path.exists():
+            return {"deleted": False, "error": "No custom dictionaries installed"}
+
+        def _drop():
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(f"DROP TABLE IF EXISTS [{table}]")
+                conn.commit()
+            return {"deleted": True, "table": table}
+
+        return await asyncio.to_thread(_drop)
 
     # ════════════════════════════════════════════════════════════
     #  SETTINGS

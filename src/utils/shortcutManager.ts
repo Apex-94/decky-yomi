@@ -18,6 +18,7 @@ export interface OverlayState {
   error: string | null;
   holding: boolean;
   triggerButton: string;
+  detailsOpen: boolean;
   regionPreview: RegionPreview;
 }
 
@@ -44,6 +45,8 @@ export function resolveRegionBox(
         w: settings.custom_region_w ?? 100,
         h: settings.custom_region_h ?? 30,
       };
+    case "auto":
+      return { x: 0, y: 0, w: 100, h: 100 };
     case "bottom_30":
     case "region":
     default:
@@ -59,6 +62,8 @@ export type OverlayAction =
   | "prev_entry"
   | "next_entry"
   | "save_word"
+  | "toggle_details"
+  | "back"
   | "recapture"
   | "dismiss";
 
@@ -75,6 +80,10 @@ class ShortcutManager {
   private previewTimer: ReturnType<typeof setTimeout> | null = null;
   private prevButtons: Set<string> = new Set();
   private navRepeatState: { button: string; nextAt: number } | null = null;
+  private pendingBRelease = false;
+  private ignoreCancelUntil = 0;
+  private hidrawActive = false;
+  private releaseFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
   private state: OverlayState = {
     visible: false,
@@ -84,6 +93,7 @@ class ShortcutManager {
     error: null,
     holding: false,
     triggerButton: "L4",
+    detailsOpen: false,
     regionPreview: { visible: false, x: 0, y: 70, w: 100, h: 30, pinned: false },
   };
 
@@ -216,15 +226,78 @@ class ShortcutManager {
     }
   }
 
+  public setDetailsOpen(open: boolean): void {
+    this.resetAutoDismiss();
+    if (this.state.detailsOpen !== open) {
+      this.updateState({ detailsOpen: open });
+    }
+  }
+
+  public closeDetails(): void {
+    if (this.state.detailsOpen) {
+      this.ignoreCancelUntil = Date.now() + 300;
+      this.setDetailsOpen(false);
+      this.emitAction("back");
+    }
+  }
+
+  public shouldIgnoreModalCancel(): boolean {
+    return Date.now() < this.ignoreCancelUntil;
+  }
+
+  public isHidrawButtonPressed(button: string): boolean {
+    return this.prevButtons.has(button);
+  }
+
+  public async requestDismissAfterRelease(): Promise<void> {
+    if (this.shouldIgnoreModalCancel()) return;
+    if (this.state.detailsOpen) {
+      this.closeDetails();
+      return;
+    }
+    if (!this.hidrawActive) {
+      this.dismiss();
+      return;
+    }
+    try {
+      const res = await call<[], { success: boolean; buttons: string[] }>("get_hidraw_button_state");
+      if (res?.success && Array.isArray(res.buttons) && res.buttons.includes("B")) {
+        this.pendingBRelease = true;
+        if (this.releaseFallbackTimer) clearTimeout(this.releaseFallbackTimer);
+        this.releaseFallbackTimer = setTimeout(() => {
+          this.releaseFallbackTimer = null;
+          if (this.pendingBRelease) {
+            this.pendingBRelease = false;
+            if (this.state.detailsOpen) {
+              this.closeDetails();
+            } else {
+              this.dismiss();
+            }
+          }
+        }, 350);
+        return;
+      }
+    } catch {
+      // Fallback to immediate dismiss if hidraw query fails
+    }
+    this.dismiss();
+  }
+
   public dismiss(): void {
     if (this.autoDismissTimer) {
       clearTimeout(this.autoDismissTimer);
       this.autoDismissTimer = null;
     }
+    if (this.releaseFallbackTimer) {
+      clearTimeout(this.releaseFallbackTimer);
+      this.releaseFallbackTimer = null;
+    }
+    this.pendingBRelease = false;
     this.updateState({
       visible: false,
       loading: false,
       error: null,
+      detailsOpen: false,
     });
   }
 
@@ -238,6 +311,7 @@ class ShortcutManager {
 
     // Ensure holding badge & region guide are hidden before taking screenshot
     this.hideRegionPreview();
+    this.pendingBRelease = false;
     this.updateState({
       visible: false,
       holding: false,
@@ -245,6 +319,7 @@ class ShortcutManager {
       loadingMessage: "Capturing screen...",
       error: null,
       result: null,
+      detailsOpen: false,
     });
 
     // Give Gamescope/CEF a frame (~90ms) to paint without any overlay before PipeWire captures
@@ -304,7 +379,23 @@ class ShortcutManager {
     });
 
     if (newlyPressed.has("B")) {
-      this.dismiss();
+      this.pendingBRelease = true;
+      return;
+    }
+    if (this.pendingBRelease) {
+      if (buttons.has("B")) {
+        return;
+      }
+      this.pendingBRelease = false;
+      if (this.releaseFallbackTimer) {
+        clearTimeout(this.releaseFallbackTimer);
+        this.releaseFallbackTimer = null;
+      }
+      if (this.state.detailsOpen) {
+        this.closeDetails();
+      } else {
+        this.dismiss();
+      }
       return;
     }
     if (this.state.error || !this.state.result) {
@@ -315,18 +406,26 @@ class ShortcutManager {
     }
 
     // Single-press actions
-    if (newlyPressed.has("A") || newlyPressed.has("X")) {
+    if (newlyPressed.has("A")) {
       this.emitAction("save_word");
+    } else if (newlyPressed.has("X")) {
+      this.setDetailsOpen(!this.state.detailsOpen);
+      this.emitAction("toggle_details");
     } else if (newlyPressed.has("Y")) {
       this.emitAction("recapture");
-    } else if (newlyPressed.has("L1")) {
+    } else if (!this.state.detailsOpen && newlyPressed.has("L1")) {
       this.emitAction("prev_defined");
-    } else if (newlyPressed.has("R1")) {
+    } else if (!this.state.detailsOpen && newlyPressed.has("R1")) {
       this.emitAction("next_defined");
     } else if (newlyPressed.has("DPAD_UP")) {
       this.emitAction("prev_entry");
     } else if (newlyPressed.has("DPAD_DOWN")) {
       this.emitAction("next_entry");
+    }
+
+    if (this.state.detailsOpen) {
+      this.navRepeatState = null;
+      return;
     }
 
     // D-pad Left/Right with hold-to-repeat
@@ -356,7 +455,11 @@ class ShortcutManager {
       const res = await call<[], { success: boolean; buttons: string[] }>(
         "get_hidraw_button_state"
       );
-      if (!res || !res.success) return;
+      if (!res || !res.success) {
+        this.hidrawActive = false;
+        return;
+      }
+      this.hidrawActive = true;
 
       const buttons = new Set(res.buttons || []);
 

@@ -36,7 +36,7 @@ Decky Yomi also supports ARM64 Linux devices such as DroidDeck:
 
 ### From a release ZIP
 
-1. Download `decky-yomi-0.1.10.zip` from the Releases page.
+1. Download `decky-yomi-0.2.0.zip` from the Releases page.
 2. In Gaming Mode, open **Decky -> Settings -> Developer** and enable Developer Mode if needed.
 3. Choose **Install Plugin from ZIP** and select the downloaded archive.
 4. Open **Decky Yomi -> Setup** in the Quick Access Menu and run the one-click downloader to install the Python packages and models into `~/homebrew/settings/decky-yomi/`.
@@ -56,12 +56,13 @@ If you want to pre-install Python dependencies manually before deploying, run `.
 
 - **D-Pad Left / Right**: Move between words
 - **L1 / R1**: Jump to previous / next word with a dictionary match
-- **D-Pad Up / Down**: Browse dictionary entries for the selected expression and its word parts
-- **A / X**: Save the displayed dictionary headword, reading, and meaning with the original sentence
+- **D-Pad Up / Down**: Browse dictionary senses for the selected expression and its word parts
+- **A**: Save the displayed dictionary headword, reading, part of speech, and sense with the original sentence
+- **X**: Open **Details** for alternate senses, word components, and kanji (`B` returns to the same word and sense)
 - **Y**: Re-capture and re-read
 - **B** (or hold `L4`): Close overlay
 
-The overlay groups expressions such as 気をつけて and inflections such as 行った. The reading above each group follows the text on screen. Its dictionary entry shows the base form, such as 行く【いく】. To fix a recognition error, open the OCR tab, edit the captured text, and choose **Look up text**.
+The overlay groups expressions such as 気をつけて and inflections such as 行った. The reading above each group follows the text on screen. Its dictionary entry shows the base form, such as 行く【いく】, with one sense displayed at a time. To fix a recognition error, open the **Read** tab, edit the captured text, and choose **Look up text**.
 
 Yomitan imports support term banks with plain or structured definitions. Structured definitions are displayed and exported as text. The import result lists skipped bank types, including frequency and pitch metadata.
 
