@@ -21,10 +21,20 @@
   "toast_detail": "full",
   "max_results": 5,
   "skip_particles": true,
+  "custom_dict_priority": true,
+  "dict_priority_order": [],
   "anki_deck_name": "Japanese::Mining",
   "tag_game_name": true,
   "theme": "dark",
   "font_size": "medium",
   "log_ocr_text": false,
-  "spreadsheet_safe_export": false
+  "spreadsheet_safe_export": false,
+  "auto_ocr_fallback": true,
+  "stable_capture": false,
+  "ai_idle_unload_seconds": 120,
+  "ai_cpu_threads": 2,
+  "ai_sense_rerank": false,
+  "ai_reranker_model": "sirasagi62/ruri-v3-30m-ONNX",
+  "ai_slm_endpoint": "",
+  "ai_slm_model": "qwen3:0.6b"
 }

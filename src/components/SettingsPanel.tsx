@@ -6,35 +6,96 @@ import {
   SliderField,
   DropdownItem,
   ButtonItem,
+  DialogButton,
+  Focusable,
+  TextField,
 } from "@decky/ui";
 import { call } from "../utils/diagnostics";
 import { openFilePicker, FileSelectionType, toaster } from "@decky/api";
 import { DownloadManager } from "./DownloadManager";
 import { shortcutManager, resolveRegionBox } from "../utils/shortcutManager";
-import type { Settings } from "../utils/types";
+import type { AIStatus, CustomDictInfo, EngineStatus, OllamaStatus, Settings } from "../utils/types";
 
-export const SettingsPanel: FC = () => {
+interface SettingsPanelProps {
+  engineStatus?: EngineStatus | null;
+  onInstalled?: () => void;
+  onPreviewRegion?: () => void;
+  onTestCapture?: () => void;
+}
+
+export const SettingsPanel: FC<SettingsPanelProps> = ({
+  engineStatus,
+  onInstalled,
+  onPreviewRegion,
+  onTestCapture,
+}) => {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [saving, setSaving] = useState(false);
   const [importingDict, setImportingDict] = useState(false);
   const [importStatus, setImportStatus] = useState<string | null>(null);
+  const [customDicts, setCustomDicts] = useState<CustomDictInfo[]>([]);
   const [pinPreview, setPinPreview] = useState(false);
+  const [aiStatus, setAiStatus] = useState<AIStatus | null>(null);
+  const [ollamaStatus, setOllamaStatus] = useState<OllamaStatus | null>(null);
+  const [ollamaBusy, setOllamaBusy] = useState(false);
+  const [detectingRegion, setDetectingRegion] = useState(false);
+  const [downloadingReranker, setDownloadingReranker] = useState(false);
+  const [aiActionStatus, setAiActionStatus] = useState<string | null>(null);
+  const [slmEndpointDraft, setSlmEndpointDraft] = useState("");
+  const [slmModelDraft, setSlmModelDraft] = useState("qwen3:0.6b");
+
+  const refreshCustomDicts = () => {
+    call<[], CustomDictInfo[]>("get_custom_dicts")
+      .then(setCustomDicts)
+      .catch(() => {});
+  };
+
+  const refreshAiStatus = () => {
+    call<[], AIStatus>("get_ai_status")
+      .then(setAiStatus)
+      .catch(() => {});
+    call<[], OllamaStatus>("get_ollama_status")
+      .then(setOllamaStatus)
+      .catch(() => {});
+    refreshCustomDicts();
+  };
 
   useEffect(() => {
+    let settled = false;
+    const stallTimer = setTimeout(() => {
+      if (!settled) {
+        setImportStatus("Backend is still starting or failed to respond. Check Decky logs or reopen Settings.");
+      }
+    }, 6000);
     call<[], Settings>("get_settings")
-      .then(setSettings)
-      .catch((e) => setImportStatus("Could not load settings. Reopen this tab to retry: " + String(e)));
+      .then((loaded) => {
+        settled = true;
+        clearTimeout(stallTimer);
+        setSettings(loaded);
+        setSlmEndpointDraft(loaded.ai_slm_endpoint ?? "");
+        setSlmModelDraft(loaded.ai_slm_model ?? "qwen3:0.6b");
+      })
+      .catch((e) => {
+        settled = true;
+        clearTimeout(stallTimer);
+        setImportStatus("Could not load settings. Reopen this tab to retry: " + String(e));
+      });
+    refreshAiStatus();
+    return () => {
+      settled = true;
+      clearTimeout(stallTimer);
+    };
   }, []);
 
-  const updateSetting = async (key: keyof Settings, value: any) => {
+  const updateSettingsBatch = async (patch: Partial<Settings>) => {
     if (!settings) return;
-    const optimistic = { ...settings, [key]: value };
+    const optimistic = { ...settings, ...patch };
     if (
-      key === "ocr_mode" ||
-      key === "custom_region_x" ||
-      key === "custom_region_y" ||
-      key === "custom_region_w" ||
-      key === "custom_region_h"
+      "ocr_mode" in patch ||
+      "custom_region_x" in patch ||
+      "custom_region_y" in patch ||
+      "custom_region_w" in patch ||
+      "custom_region_h" in patch
     ) {
       shortcutManager.showRegionPreview(resolveRegionBox(optimistic), pinPreview);
     }
@@ -42,13 +103,57 @@ export const SettingsPanel: FC = () => {
     try {
       const updated = await call<[dict: Record<string, any>], Settings>(
         "update_settings",
-        { [key]: value }
+        patch as Record<string, any>
       );
       setSettings(updated);
     } catch (e) {
       setImportStatus("Could not save settings: " + String(e));
     }
     setSaving(false);
+  };
+
+  const updateSetting = (key: keyof Settings, value: any) =>
+    updateSettingsBatch({ [key]: value });
+
+  const handleAutoDetectRegion = async () => {
+    setDetectingRegion(true);
+    setImportStatus(null);
+    try {
+      const res = await call<
+        [],
+        {
+          success: boolean;
+          region?: { x: number; y: number; w: number; h: number };
+          box_count?: number;
+          error?: string;
+        }
+      >("detect_dialogue_region");
+      if (res.success && res.region) {
+        const wPct = Math.max(5, Math.min(100, Math.round(res.region.w)));
+        const hPct = Math.max(5, Math.min(100, Math.round(res.region.h)));
+        const xPct = Math.max(0, Math.min(100 - wPct, Math.round(res.region.x)));
+        const yPct = Math.max(0, Math.min(100 - hPct, Math.round(res.region.y)));
+        await updateSettingsBatch({
+          ocr_mode: "custom",
+          custom_region_x: xPct,
+          custom_region_y: yPct,
+          custom_region_w: wPct,
+          custom_region_h: hPct,
+        });
+        toaster.toast({
+          title: "Decky Yomi",
+          body: `Dialogue box locked: ${xPct}%, ${yPct}% (${wPct}%×${hPct}%)`,
+        });
+      } else {
+        toaster.toast({
+          title: "Decky Yomi",
+          body: res.error || "No dialogue text boxes detected on screen",
+        });
+      }
+    } catch (e) {
+      toaster.toast({ title: "Decky Yomi", body: "Auto-detect failed: " + String(e) });
+    }
+    setDetectingRegion(false);
   };
 
   const handleImportYomitanDict = async () => {
@@ -76,6 +181,7 @@ export const SettingsPanel: FC = () => {
           const skipped = result.ignored_banks?.length ? ` · Skipped banks: ${result.ignored_banks.join(", ")}` : "";
           const msg = `Imported "${result.title}" (${result.terms} terms)${skipped}`;
           setImportStatus(`✅ ${msg}`);
+          refreshCustomDicts();
           try {
             toaster.toast({
               title: "Decky Yomi",
@@ -92,6 +198,98 @@ export const SettingsPanel: FC = () => {
       setImportStatus("Import cancelled or failed");
     }
     setImportingDict(false);
+  };
+
+  const handleDownloadPixivDict = async () => {
+    setImportingDict(true);
+    setImportStatus("Downloading & importing Pixiv Encyclopedia (Full)... This may take a few minutes.");
+    try {
+      const result = await call<[string], { imported: boolean; title?: string; terms?: number; error?: string }>(
+        "download_pixiv_dict",
+        "full"
+      );
+      if (result.imported) {
+        const msg = `Imported "${result.title}" (${result.terms?.toLocaleString()} terms)`;
+        setImportStatus(`✅ ${msg}`);
+        refreshCustomDicts();
+        try {
+          toaster.toast({
+            title: "Decky Yomi",
+            body: msg,
+            duration: 4000,
+          });
+        } catch {}
+      } else {
+        setImportStatus(`❌ Pixiv download failed: ${result.error}`);
+      }
+    } catch (e) {
+      setImportStatus(`❌ Pixiv download failed: ${String(e)}`);
+    }
+    setImportingDict(false);
+  };
+
+  const handleDeleteCustomDict = async (table: string, name: string) => {
+    try {
+      const res = await call<[string], { deleted: boolean; error?: string }>("delete_custom_dict", table);
+      if (res.deleted) {
+        setImportStatus(`Removed "${name}"`);
+        if (settings?.dict_priority_order?.includes(table)) {
+          updateSetting(
+            "dict_priority_order",
+            settings.dict_priority_order.filter((id) => id !== table)
+          );
+        }
+        refreshCustomDicts();
+      } else if (res.error) {
+        setImportStatus(`❌ ${res.error}`);
+      }
+    } catch (e) {
+      setImportStatus(`❌ Could not remove "${name}": ${String(e)}`);
+    }
+  };
+
+  const getOrderedDictionaries = () => {
+    const customFirst = settings?.custom_dict_priority ?? true;
+    const defaultSortedCustom = [...customDicts].sort((a, b) => {
+      const aPixiv = a.name.toLowerCase().includes("pixiv") ? 0 : 1;
+      const bPixiv = b.name.toLowerCase().includes("pixiv") ? 0 : 1;
+      return aPixiv - bPixiv || a.name.localeCompare(b.name);
+    });
+    const customItems = defaultSortedCustom.map((d) => ({
+      id: d.table,
+      label: d.name,
+      terms: d.terms,
+      isCustom: true,
+    }));
+    const jmdictItem = { id: "jmdict", label: "JMdict (Built-in)", terms: null as number | null, isCustom: false };
+    const defaultList = customFirst ? [...customItems, jmdictItem] : [jmdictItem, ...customItems];
+
+    const savedOrder = settings?.dict_priority_order ?? [];
+    if (!savedOrder.length) return defaultList;
+
+    const byId = new Map(defaultList.map((d) => [d.id, d]));
+    const ordered: typeof defaultList = [];
+    for (const id of savedOrder) {
+      const item = byId.get(id);
+      if (item) {
+        ordered.push(item);
+        byId.delete(id);
+      }
+    }
+    for (const item of defaultList) {
+      if (byId.has(item.id)) ordered.push(item);
+    }
+    return ordered;
+  };
+
+  const moveDictionary = (dictId: string, delta: -1 | 1) => {
+    const ordered = getOrderedDictionaries();
+    const idx = ordered.findIndex((d) => d.id === dictId);
+    const targetIdx = idx + delta;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= ordered.length) return;
+    const nextOrder = ordered.map((d) => d.id);
+    [nextOrder[idx], nextOrder[targetIdx]] = [nextOrder[targetIdx], nextOrder[idx]];
+    updateSetting("dict_priority_order", nextOrder);
   };
 
   if (!settings) {
@@ -152,6 +350,7 @@ export const SettingsPanel: FC = () => {
             label="Capture Region Preset"
             description="Area of screen fed into Japanese OCR"
             rgOptions={[
+              { label: "Auto-Detect Dialogue Box (AI)", data: "auto" },
               { label: "VN Dialogue Box (Bottom 30%)", data: "bottom_30" },
               { label: "VN Dialogue Box (Bottom 40%)", data: "bottom_40" },
               { label: "Screen Center (50%)", data: "center" },
@@ -213,6 +412,15 @@ export const SettingsPanel: FC = () => {
                     </div>
                   </div>
                 </div>
+              </PanelSectionRow>
+              <PanelSectionRow>
+                <ButtonItem
+                  layout="below"
+                  disabled={detectingRegion}
+                  onClick={() => { void handleAutoDetectRegion(); }}
+                >
+                  {detectingRegion ? "⏳ Scanning Screen..." : "🎯 Auto-Detect Dialogue Box"}
+                </ButtonItem>
               </PanelSectionRow>
               <PanelSectionRow>
                 <ToggleField
@@ -449,11 +657,303 @@ export const SettingsPanel: FC = () => {
         </PanelSectionRow>
       </PanelSection>
 
+      {/* ── Local AI & Memory (Experimental / Optional) ── */}
+      <PanelSection title="🤖 Local AI & Memory">
+        <PanelSectionRow>
+          <ToggleField
+            label="Confidence-Gated OCR Fallback"
+            description="Start fast with MeikiOCR and lazily escalate low-confidence crops to MangaOCR"
+            checked={settings.auto_ocr_fallback !== false}
+            onChange={(v) => updateSetting("auto_ocr_fallback", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Wait for Stable Typewriter Text"
+            description="Sample two close frames so animated dialogue finishes printing before OCR"
+            checked={!!settings.stable_capture}
+            onChange={(v) => updateSetting("stable_capture", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <SliderField
+            label="AI CPU Thread Cap"
+            description="Limits PyTorch / ONNX threads to protect game frame times"
+            value={settings.ai_cpu_threads ?? 2}
+            min={1}
+            max={4}
+            step={1}
+            showValue={true}
+            onChange={(v) => updateSetting("ai_cpu_threads", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <SliderField
+            label="Idle Model Unload"
+            description="Free optional MangaOCR / reranker RAM after inactivity (0 = keep loaded)"
+            value={settings.ai_idle_unload_seconds ?? 120}
+            min={0}
+            max={300}
+            step={30}
+            showValue={true}
+            valueSuffix="s"
+            onChange={(v) => updateSetting("ai_idle_unload_seconds", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Experimental ONNX Sense Reranker"
+            description="Abstaining contextual sense tie-breaker (displays dictionary results immediately)"
+            checked={!!settings.ai_sense_rerank}
+            onChange={(v) => updateSetting("ai_sense_rerank", v)}
+          />
+        </PanelSectionRow>
+
+        {aiStatus && (
+          <PanelSectionRow>
+            <div style={{ fontSize: "11px", opacity: 0.78, lineHeight: 1.45, width: "100%" }}>
+              <div>
+                Reranker ({aiStatus.reranker_model.split("/").pop()}):{" "}
+                <strong>
+                  {aiStatus.reranker_loaded
+                    ? "Loaded"
+                    : aiStatus.reranker_downloaded
+                    ? "Downloaded"
+                    : "Not Downloaded"}
+                </strong>
+              </div>
+              <div>
+                MangaOCR RAM:{" "}
+                <strong>
+                  {aiStatus.manga_ocr_loaded
+                    ? "Loaded"
+                    : aiStatus.manga_ocr_deferred
+                    ? "Deferred (0 MB)"
+                    : "Not Loaded"}
+                </strong>
+              </div>
+            </div>
+          </PanelSectionRow>
+        )}
+
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            disabled={downloadingReranker}
+            onClick={async () => {
+              setDownloadingReranker(true);
+              setAiActionStatus("Downloading ONNX reranker (~35 MB)...");
+              try {
+                const res = await call<[string], { downloaded: boolean; error?: string }>(
+                  "download_ai_reranker",
+                  settings.ai_reranker_model || ""
+                );
+                setAiActionStatus(
+                  res.downloaded
+                    ? "Sense reranker ready."
+                    : `Reranker download failed: ${res.error || "Unknown error"}`
+                );
+                refreshAiStatus();
+              } catch (e) {
+                setAiActionStatus("Reranker download failed: " + String(e));
+              }
+              setDownloadingReranker(false);
+            }}
+          >
+            {downloadingReranker ? "⏳ Downloading Reranker..." : "⬇️ Download Sense Reranker (~35 MB)"}
+          </ButtonItem>
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            onClick={async () => {
+              try {
+                await call<[], { unloaded: boolean }>("unload_ai_models");
+                setAiActionStatus("Unloaded optional AI models from RAM.");
+                refreshAiStatus();
+              } catch (e) {
+                setAiActionStatus("Unload failed: " + String(e));
+              }
+            }}
+          >
+            🧹 Unload Optional AI Models Now
+          </ButtonItem>
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <TextField
+            label="Local SLM Endpoint (Loopback Only)"
+            description="Optional Ollama / llama.cpp URL for Explain in Context (127.0.0.1 or localhost)"
+            placeholder="http://127.0.0.1:11434/api/generate"
+            mustBeURL={false}
+            value={slmEndpointDraft}
+            onChange={(e) => setSlmEndpointDraft(e.target.value)}
+            onBlur={() => {
+              const trimmed = slmEndpointDraft.trim();
+              if (trimmed !== (settings.ai_slm_endpoint ?? "")) {
+                void updateSetting("ai_slm_endpoint", trimmed);
+              }
+            }}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <TextField
+            label="Local SLM Model Name"
+            placeholder="qwen3:0.6b"
+            value={slmModelDraft}
+            onChange={(e) => setSlmModelDraft(e.target.value)}
+            onBlur={() => {
+              const trimmed = slmModelDraft.trim() || "qwen3:0.6b";
+              setSlmModelDraft(trimmed);
+              if (trimmed !== (settings.ai_slm_model ?? "qwen3:0.6b")) {
+                void updateSetting("ai_slm_model", trimmed);
+              }
+            }}
+          />
+        </PanelSectionRow>
+
+        {ollamaStatus && (
+          <PanelSectionRow>
+            <div style={{ fontSize: "11px", opacity: 0.8, lineHeight: 1.45, width: "100%" }}>
+              <div>
+                Ollama Runtime:{" "}
+                <strong>{ollamaStatus.installed ? "Installed" : "Not Installed"}</strong>
+                {" · "}
+                Server: <strong>{ollamaStatus.running ? "Running" : "Stopped"}</strong>
+              </div>
+              <div>
+                Loaded SLM:{" "}
+                <strong>
+                  {ollamaStatus.loaded_models.length > 0
+                    ? ollamaStatus.loaded_models.join(", ")
+                    : "None"}
+                </strong>
+              </div>
+            </div>
+          </PanelSectionRow>
+        )}
+
+        {!ollamaStatus?.installed && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={ollamaBusy}
+              onClick={async () => {
+                setOllamaBusy(true);
+                setAiActionStatus("Downloading portable Ollama (~1.5 GB archive, CPU files extracted)...");
+                try {
+                  const res = await call<[], OllamaStatus & { error?: string }>("install_ollama");
+                  setOllamaStatus(res);
+                  setAiActionStatus(
+                    res.installed
+                      ? `Portable Ollama installed at ${res.binary_path}`
+                      : `Ollama install failed: ${res.error || "Unknown error"}`
+                  );
+                } catch (e) {
+                  setAiActionStatus("Ollama install failed: " + String(e));
+                }
+                setOllamaBusy(false);
+              }}
+            >
+              {ollamaBusy ? "⏳ Installing Ollama..." : "⬇️ Install Local Ollama (Portable)"}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            disabled={ollamaBusy || !ollamaStatus?.installed}
+            onClick={async () => {
+              const targetModel = slmModelDraft.trim() || settings.ai_slm_model || "qwen3:0.6b";
+              setOllamaBusy(true);
+              setAiActionStatus(`Starting Ollama & loading ${targetModel} (pulls once if needed)...`);
+              try {
+                const res = await call<[string], OllamaStatus & { success?: boolean; error?: string }>(
+                  "start_and_load_ollama",
+                  targetModel
+                );
+                setOllamaStatus(res);
+                if (res.success) {
+                  const ep = res.endpoint || "http://127.0.0.1:11434/api/generate";
+                  setSlmEndpointDraft(ep);
+                  setSettings((prev) =>
+                    prev ? { ...prev, ai_slm_endpoint: ep, ai_slm_model: targetModel } : prev
+                  );
+                  setAiActionStatus(`Ollama running with ${targetModel} loaded.`);
+                  refreshAiStatus();
+                } else {
+                  setAiActionStatus(`Could not load Ollama model: ${res.error || "Unknown error"}`);
+                }
+              } catch (e) {
+                setAiActionStatus("Failed to launch Ollama: " + String(e));
+              }
+              setOllamaBusy(false);
+            }}
+          >
+            {ollamaBusy ? "⏳ Starting & Loading Model..." : "🚀 Launch Ollama & Load Model"}
+          </ButtonItem>
+        </PanelSectionRow>
+
+        {ollamaStatus?.running && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={ollamaBusy}
+              onClick={async () => {
+                setOllamaBusy(true);
+                try {
+                  const res = await call<[], OllamaStatus>("stop_ollama");
+                  setOllamaStatus(res);
+                  setAiActionStatus("Stopped local Ollama server and freed model RAM.");
+                } catch (e) {
+                  setAiActionStatus("Failed to stop Ollama: " + String(e));
+                }
+                setOllamaBusy(false);
+              }}
+            >
+              ⏹️ Stop Ollama & Free RAM
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+
+        {aiActionStatus && (
+          <PanelSectionRow>
+            <div style={{ fontSize: "11px", opacity: 0.85, overflowWrap: "anywhere" }}>
+              {aiActionStatus}
+            </div>
+          </PanelSectionRow>
+        )}
+      </PanelSection>
+
       {/* ── Appearance ── */}
       
 
       {/* ── Custom Dictionaries (Yomitan) ── */}
       <PanelSection title="📦 Yomitan Dictionaries">
+        <PanelSectionRow>
+          <ToggleField
+            label="Prioritize Custom / Pixiv Dictionaries (1st)"
+            description="Show imported dictionaries (e.g. Pixiv Encyclopedia) before JMdict"
+            checked={settings.custom_dict_priority ?? true}
+            onChange={(val) => updateSetting("custom_dict_priority", val)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            onClick={handleDownloadPixivDict}
+            disabled={importingDict}
+          >
+            {importingDict ? "⏳ Downloading / Importing..." : "⬇️ Download Pixiv Encyclopedia (Full)"}
+          </ButtonItem>
+        </PanelSectionRow>
         <PanelSectionRow>
           <ButtonItem
             layout="below"
@@ -463,6 +963,67 @@ export const SettingsPanel: FC = () => {
             {importingDict ? "⏳ Importing..." : "📁 Import Yomitan Dictionary (.zip)"}
           </ButtonItem>
         </PanelSectionRow>
+        {(() => {
+          const orderedDicts = getOrderedDictionaries();
+          return (
+            <>
+              {orderedDicts.map((dict, idx) => (
+                <PanelSectionRow key={dict.id}>
+                  <Focusable
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "6px",
+                      width: "100%",
+                      padding: "4px 0",
+                    }}
+                    flow-children="horizontal"
+                  >
+                    <div style={{ flex: 1, minWidth: 0, fontSize: "12px", overflow: "hidden", textOverflow: "ellipsis" }}>
+                      <strong>#{idx + 1}</strong> {dict.label}
+                      {dict.terms !== null ? ` (${dict.terms.toLocaleString()})` : ""}
+                    </div>
+                    <DialogButton
+                      style={{ minWidth: "34px", width: "34px", padding: "4px" }}
+                      disabled={idx === 0 || saving}
+                      onClick={() => moveDictionary(dict.id, -1)}
+                    >
+                      ▲
+                    </DialogButton>
+                    <DialogButton
+                      style={{ minWidth: "34px", width: "34px", padding: "4px" }}
+                      disabled={idx === orderedDicts.length - 1 || saving}
+                      onClick={() => moveDictionary(dict.id, 1)}
+                    >
+                      ▼
+                    </DialogButton>
+                    {dict.isCustom && (
+                      <DialogButton
+                        style={{ minWidth: "34px", width: "34px", padding: "4px" }}
+                        disabled={importingDict}
+                        onClick={() => handleDeleteCustomDict(dict.id, dict.label)}
+                      >
+                        🗑️
+                      </DialogButton>
+                    )}
+                  </Focusable>
+                </PanelSectionRow>
+              ))}
+              {(settings.dict_priority_order?.length ?? 0) > 0 && (
+                <PanelSectionRow>
+                  <ButtonItem
+                    layout="below"
+                    disabled={saving}
+                    onClick={() => updateSetting("dict_priority_order", [])}
+                  >
+                    ↺ Reset Dictionary Order
+                  </ButtonItem>
+                </PanelSectionRow>
+              )}
+            </>
+          );
+        })()}
         {importStatus && (
           <PanelSectionRow>
             <div
@@ -481,7 +1042,12 @@ export const SettingsPanel: FC = () => {
       </PanelSection>
 
       {/* ── Setup & In-UI Engine Downloader ── */}
-      <DownloadManager />
+      <DownloadManager
+        engineStatus={engineStatus}
+        onInstalled={onInstalled}
+        onPreviewRegion={onPreviewRegion}
+        onTestCapture={onTestCapture}
+      />
     </>
   );
 };

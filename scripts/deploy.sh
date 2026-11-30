@@ -23,11 +23,17 @@ mkdir -p "$PLUGIN_DIR/dist" "$PLUGIN_DIR/backend" "$PLUGIN_DIR/defaults" "$PLUGI
 cp -r dist/* "$PLUGIN_DIR/dist/"
 cp main.py "$PLUGIN_DIR/"
 cp backend/*.py backend/*.sh backend/requirements.txt "$PLUGIN_DIR/backend/"
+if [ -f backend/requirements-input.txt ]; then
+  cp backend/requirements-input.txt "$PLUGIN_DIR/backend/"
+fi
 cp -r defaults/* "$PLUGIN_DIR/defaults/"
 cp -r assets/* "$PLUGIN_DIR/assets/"
 for f in plugin.json package.json LICENSE README.md; do
-  if [ -w "$PLUGIN_DIR/$f" ]; then
+  if [ ! -e "$PLUGIN_DIR/$f" ] || [ -w "$PLUGIN_DIR/$f" ]; then
     cp "$f" "$PLUGIN_DIR/$f"
+  else
+    echo "ERROR: cannot update existing $PLUGIN_DIR/$f (check ownership/permissions)" >&2
+    exit 1
   fi
 done
 

@@ -6,6 +6,11 @@ import re
 import sqlite3
 import unicodedata
 
+try:
+    from backend.grammar import explain_word_grammar
+except ImportError:
+    from grammar import explain_word_grammar
+
 
 def hiragana(text):
     return "".join(chr(ord(c) - 96) if "ァ" <= c <= "ヶ" else c for c in text)
@@ -49,6 +54,7 @@ def custom_dictionaries(path):
         except sqlite3.DatabaseError as error:
             logging.getLogger(__name__).warning("Could not read imported dictionaries: %s", error)
             tables = []
+        tables.sort(key=lambda t: (0 if "pixiv" in t.lower() else 1, t))
         for table in tables:
             # Older releases only indexed expressions. Also index their readings.
             try:
@@ -59,17 +65,21 @@ def custom_dictionaries(path):
         def lookup(term, limit=None):
             matches = []
             for table in tables:
+                cols = {row[1] for row in conn.execute(f"PRAGMA table_info([{table}])")}
+                tag_col = "tags" if "tags" in cols else "''"
+                rule_col = "rules" if "rules" in cols else "''"
                 rows = conn.execute(
-                    f"SELECT expression, reading, glossary, score FROM [{table}] "
+                    f"SELECT expression, reading, {tag_col}, {rule_col}, glossary, score FROM [{table}] "
                     "WHERE expression = ? OR reading = ? ORDER BY (expression = ?) DESC, score DESC LIMIT ?",
                     (term, term, term, -1 if limit is None else limit),
                 )
-                for expression, reading, glossary, score in rows:
+                for expression, reading, tags, rules, glossary, score in rows:
                     definitions = json.loads(glossary)
                     if not isinstance(definitions, list):
                         definitions = [definitions]
                     matches.append({
                         "dict": table[5:], "expression": expression, "reading": reading,
+                        "tags": tags or "", "rules": rules or "",
                         "glossary": [glossary_text(g).strip() for g in definitions],
                         "score": score,
                     })
@@ -81,8 +91,11 @@ def custom_dictionaries(path):
 POS_HINTS = {
     "助動詞": ("auxiliary verb", "auxiliary adjective", "copula"),
     "助詞": ("particle",), "動詞": ("verb",), "形容詞": ("adjective",),
+    "形状詞": ("adjectival nouns", "quasi-adjectives"),
+    "連体詞": ("pre-noun adjectival",),
     "名詞": ("noun",), "代名詞": ("pronoun",), "副詞": ("adverb",),
     "感動詞": ("interjection",), "接続詞": ("conjunction",),
+    "接尾辞": ("suffix",), "接頭辞": ("prefix",),
 }
 
 
@@ -167,6 +180,8 @@ class JapaneseLookup:
         self.custom_lookup = custom_lookup
         self.limit = settings.get("max_results", 5)
         self.show_kanji = settings.get("show_kanji_detail", True)
+        self.custom_dict_first = settings.get("custom_dict_priority", True)
+        self.dict_priority_order = [str(d) for d in (settings.get("dict_priority_order") or [])]
         self.cache = {}
         self.characters = {}
         self.dictionary_error = None
@@ -206,6 +221,19 @@ class JapaneseLookup:
                 result.append(self.characters[char])
         return result
 
+    def _dict_rank(self, dict_id):
+        """Return (is_explicitly_ordered, priority_value) for dictionary ranking."""
+        if self.dict_priority_order:
+            candidates = (dict_id, f"dict_{dict_id}") if not dict_id.startswith("dict_") and dict_id != "jmdict" else (dict_id,)
+            for idx, item in enumerate(self.dict_priority_order):
+                if item in candidates:
+                    return (1, len(self.dict_priority_order) - idx)
+        if dict_id == "jmdict":
+            return (0, 0)
+        if not self.custom_dict_first:
+            return (0, 0)
+        return (0, 2 if "pixiv" in dict_id.lower() else 1)
+
     def lookup(self, word):
         reading = hiragana(word.get("base_reading") or word["reading"])
         hints = POS_HINTS.get(word["pos"].split(",")[0], ())
@@ -220,7 +248,7 @@ class JapaneseLookup:
                     tags = {p for sense in entry["senses"] for p in sense["pos"]}
                     pos_match = any(re.search(r"\b" + hint + r"\b", tag) for hint in hints for tag in tags)
                     common_form = any(f.pri for f in item.kana_forms if f.text == entry["reading"])
-                    score = (index == 0, hiragana(entry["reading"]) == reading, pos_match, -index, common_form)
+                    score = (index == 0, hiragana(entry["reading"]) == reading, self._dict_rank("jmdict"), pos_match, -index, common_form)
                     key = ("jmdict", entry["id"], entry["reading"])
                     if key not in ranked or ranked[key][0] < score:
                         ranked[key] = (score, entry, term, "jmdict")
@@ -234,8 +262,7 @@ class JapaneseLookup:
                         "kanji": [cm["expression"]], "kana": [kana],
                         "senses": [{"glosses": cm["glossary"], "pos": [source]}],
                     }
-
-                    score = (index == 0, hiragana(kana) == reading, False, -index, cm["score"] > 0)
+                    score = (index == 0, hiragana(kana) == reading, self._dict_rank(cm["dict"]), False, -index, cm["score"] > 0)
                     ranked[key] = (score, entry, term, source)
 
         matches = sorted(ranked.values(), key=lambda match: match[0], reverse=True)
@@ -252,21 +279,94 @@ class JapaneseLookup:
             result["error"] = self.dictionary_error or "Dictionary not loaded"
         return result
 
-    def phrase_matches(self, candidate):
+    @staticmethod
+    def _syntactic_allows_phrase(parts, prev_word=None, next_word=None):
+        """Preserve UniDic token boundaries when surrounding syntax supports a particle or affix."""
+        if len(parts) <= 1:
+            return True
+        if parts[0]["pos"].startswith("接尾辞") or parts[-1]["pos"].startswith("接頭辞"):
+            return False
+        if len(parts) == 3 and parts[0]["surface"] == "に" and parts[1].get("base") == "置く" and "置" in parts[1]["surface"]:
+            return False
+        if not parts[-1]["pos"].startswith("助詞"):
+            return True
+        if parts[-1]["pos"].startswith("助詞,接続助詞") and not parts[-2]["pos"].startswith(("動詞", "形容詞", "助動詞")):
+            return False
+        # A pronoun followed by a single syntactic case/topic particle marks a grammatical role
+        # unless functioning as a standalone clause-initial marker before punctuation.
+        if (
+            len(parts) == 2
+            and parts[0]["pos"].startswith("代名詞")
+            and parts[1]["pos"].startswith(("助詞,格助詞", "助詞,係助詞"))
+        ):
+            if parts[1]["surface"] in ("は", "が", "を", "へ", "の", "も"):
+                return False
+            if next_word is None or not next_word["pos"].startswith(("補助記号", "記号")):
+                return False
+        # A noun preceded by an adnominal modifier is a literal noun + particle phrase.
+        if (
+            len(parts) == 2
+            and parts[0]["pos"].startswith("名詞")
+            and prev_word is not None
+            and (
+                prev_word["pos"].startswith(("連体詞", "形状詞", "形容詞", "動詞", "接頭辞"))
+                or (prev_word["pos"].startswith("助動詞") and prev_word["surface"] == "な")
+                or (prev_word["pos"].startswith("助詞") and prev_word["surface"] == "の")
+            )
+        ):
+            return False
+        return True
+
+    @staticmethod
+    def _entry_supports_phrase(parts, term, expected, raw, custom):
+        """Require spelling or lexical-phrase evidence when spanning a particle boundary."""
+        crosses_particle = len(parts) > 1 and (parts[-1]["pos"].startswith("助詞") or parts[0]["pos"].startswith("助詞"))
+        surface_has_kanji = any(
+            unicodedata.name(c, "").startswith(("CJK UNIFIED IDEOGRAPH", "CJK COMPATIBILITY IDEOGRAPH"))
+            for p in parts for c in p["surface"]
+        )
+        for item in raw:
+            spellings = [k.text for k in item.kanji_forms]
+            spelling_match = term in spellings
+            readings = [
+                r.text for r in item.kana_forms
+                if not r.restr or term in r.restr or term == r.text
+            ]
+            if expected and not any(hiragana(r) == expected for r in readings):
+                continue
+            if not crosses_particle or spelling_match or (not spellings and not surface_has_kanji):
+                return True
+            usually_kana = any("word usually written using kana alone" in s.misc for s in item.senses)
+            tags = {p.lower() for s in item.senses for p in s.pos}
+            is_lexical = any(k in tag for tag in tags for k in ("expressions", "particle", "conjunction"))
+            if not surface_has_kanji and usually_kana and (is_lexical or not parts[-1]["pos"].startswith("助詞")):
+                return True
+
+        for cm in custom:
+            kana = cm["reading"] or cm["expression"]
+            if expected and hiragana(kana) != expected:
+                continue
+            if not crosses_particle or term == cm["expression"] or not cm["reading"]:
+                return True
+            tags_text = f"{cm.get('tags', '')} {cm.get('rules', '')}".lower()
+            if any(k in tags_text for k in ("exp", "prt", "conj")):
+                return True
+        return False
+
+    def phrase_matches(self, candidate, parts=None, prev_word=None, next_word=None):
+        parts = parts or (candidate,)
+        if not self._syntactic_allows_phrase(parts, prev_word=prev_word, next_word=next_word):
+            return False
+        trailing_or_leading_particle = len(parts) > 1 and (
+            parts[-1]["pos"].startswith("助詞") or parts[0]["pos"].startswith("助詞")
+        )
+        expected = hiragana(candidate["base_reading"]) if trailing_or_leading_particle and candidate["base_reading"] else ""
         for term in word_terms(candidate):
             raw, custom = self.candidates(term)
             if not (raw or custom):
                 continue
-            # A trailing particle often belongs to sentence grammar. For
-            # example 今日 + は (きょうは) can also spell the greeting こんにちは.
-            if candidate["pos"].startswith("助詞") and candidate["base_reading"]:
-                expected = hiragana(candidate["base_reading"])
-                readings = (r.text for item in raw for r in item.kana_forms
-                            if not r.restr or term in r.restr or term == r.text)
-                if not (any(hiragana(r) == expected for r in readings)
-                        or any(hiragana(c["reading"] or c["expression"]) == expected for c in custom)):
-                    continue
-            return True
+            if self._entry_supports_phrase(parts, term, expected, raw, custom):
+                return True
         return False
 
     def analyze(self, words, skip_particles):
@@ -277,18 +377,22 @@ class JapaneseLookup:
             lexical_end = start + 1
             end = inflection_end(words, lexical_end)
             best = first
-            # Examine contiguous token spans only, stopping at punctuation or whitespace.
-            for stop in range(start + 2, min(len(words), start + 8) + 1):
-                left, right = words[stop - 2:stop]
-                if (left["end"] != right["start"] or
-                        any(p["pos"].startswith(("記号", "補助記号", "空白")) for p in (left, right))):
-                    break
-                extended = inflection_end(words, stop)
-                if extended < end or (extended == end and end > lexical_end):
-                    continue
-                candidate = span_word(words[start:stop])
-                if self.phrase_matches(candidate):
-                    best, lexical_end, end = candidate, stop, extended
+            if not first["pos"].startswith("接尾辞"):
+                prev_word = words[start - 1] if start > 0 else None
+                # Examine contiguous token spans only, stopping at punctuation or whitespace.
+                for stop in range(start + 2, min(len(words), start + 8) + 1):
+                    left, right = words[stop - 2:stop]
+                    if (left["end"] != right["start"] or
+                            any(p["pos"].startswith(("記号", "補助記号", "空白")) for p in (left, right))):
+                        break
+                    extended = inflection_end(words, stop)
+                    if extended < end or (extended == end and end > lexical_end):
+                        continue
+                    parts = words[start:stop]
+                    next_word = words[stop] if stop < len(words) else None
+                    candidate = span_word(parts)
+                    if self.phrase_matches(candidate, parts=parts, prev_word=prev_word, next_word=next_word):
+                        best, lexical_end, end = candidate, stop, extended
             parts = words[start:end]
             skipped = len(parts) == 1 and skip_particles and first["pos"].startswith(("助詞", "記号", "補助記号", "空白"))
             if end > lexical_end:
@@ -306,6 +410,13 @@ class JapaneseLookup:
             item = {"word": best, "skipped": skipped, "lookup": lookup}
             if len(parts) > 1:
                 item["components"] = [{"word": w, "skipped": False, "lookup": self.lookup(w)} for w in parts]
+            grammar = explain_word_grammar(
+                parts,
+                prev_word=words[start - 1] if start > 0 else None,
+                next_word=words[end] if end < len(words) else None,
+            )
+            if grammar is not None:
+                item["grammar"] = grammar
             results.append(item)
             start = end
         return results

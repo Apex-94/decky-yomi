@@ -1,4 +1,4 @@
-// Exercise the same selection and RPC payload used by both React views.
+// Exercise the same sense selection and RPC payload used by both React views.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
@@ -25,13 +25,21 @@ vm.runInNewContext(outputText, {
 });
 
 async function main() {
-  const { result, surface, headword, reading } = JSON.parse(fs.readFileSync(0, "utf8"));
+  const { result, surface, headword, reading, senseIndex = 0 } = JSON.parse(fs.readFileSync(0, "utf8"));
   const word = result.words.find(w => w.word.surface === surface);
-  const choice = api.entryChoices(word).find(c => c.entry.headword === headword && c.entry.reading === reading);
-  assert.ok(choice, "Requested dictionary entry must be selectable");
-  await assert.rejects(api.saveChoice(choice, result.raw_text), /Database unavailable/);
+  const matching = api.senseChoices(word).filter(c => c.entry.headword === headword && c.entry.reading === reading);
+  const choice = matching[senseIndex];
+  assert.ok(choice, "Requested dictionary sense must be selectable");
+  const expectedMeaning = choice.sense.glosses.join(", ");
+  const expectedPos = choice.sense.pos?.length ? choice.sense.pos.join(", ") : choice.word.pos;
+  await assert.rejects(api.saveSenseChoice(choice, result.raw_text), /Database unavailable/);
   saved = true;
-  await api.saveChoice(choice, result.raw_text);
+  await api.saveSenseChoice(choice, result.raw_text);
+  assert.equal(payload[0], headword);
+  assert.equal(payload[1], reading);
+  assert.equal(payload[2], expectedMeaning);
+  assert.equal(payload[3], expectedPos);
+  assert.equal(payload[4], result.raw_text);
   process.stdout.write(JSON.stringify(payload));
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

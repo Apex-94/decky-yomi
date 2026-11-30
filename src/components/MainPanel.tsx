@@ -1,5 +1,5 @@
 import { surfaceReading } from "../utils/readings";
-import { useState, useEffect, FC } from "react";
+import { useState, useEffect, useRef, FC } from "react";
 import {
   PanelSection,
   PanelSectionRow,
@@ -9,7 +9,7 @@ import {
 } from "@decky/ui";
 import { call, trace } from "../utils/diagnostics";
 import { toaster } from "@decky/api";
-import { shortcutManager } from "../utils/shortcutManager";
+import { resolveRegionBox, shortcutManager } from "../utils/shortcutManager";
 import { OCRPanel } from "./OCRPanel";
 import { DictionaryResults } from "./DictionaryResults";
 import { VocabList } from "./VocabList";
@@ -17,20 +17,48 @@ import { SettingsPanel } from "./SettingsPanel";
 import { DownloadManager } from "./DownloadManager";
 import type { AnalysisResult, EngineStatus, Settings } from "../utils/types";
 
-type Tab = "ocr" | "results" | "vocab" | "settings" | "setup";
+type Tab = "read" | "vocab" | "settings" | "setup";
 
 const TAB_LABELS: Record<Tab, string> = {
-  ocr: "📸 OCR",
-  results: "📖 Results",
+  read: "📖 Read",
   vocab: "📚 Vocab",
   settings: "⚙️ Settings",
   setup: "📥 Setup",
 };
 
 export const MainPanel: FC = () => {
-  const [activeTab, setActiveTab] = useState<Tab>("ocr");
+  const [activeTab, setActiveTab] = useState<Tab>("read");
   const [analysisResult, setAnalysisResult] = useState<AnalysisResult | null>(null);
   const [text, setText] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null);
+  const didInitialSetupCheck = useRef(false);
+  const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const refreshEngineStatus = () => {
+    if (statusTimerRef.current) {
+      clearTimeout(statusTimerRef.current);
+      statusTimerRef.current = null;
+    }
+    call<[], EngineStatus>("get_engine_status")
+      .then((status) => {
+        setEngineStatus(status);
+        if (status.loading) {
+          statusTimerRef.current = setTimeout(() => {
+            refreshEngineStatus();
+          }, 700);
+          return;
+        }
+        if (!didInitialSetupCheck.current) {
+          didInitialSetupCheck.current = true;
+          if (!status.ocr || !status.segmentation || !status.dictionary) {
+            setActiveTab("setup");
+          }
+        }
+      })
+      .catch(() => {});
+  };
+
   useEffect(() => {
     let previous: AnalysisResult | null = null;
     return shortcutManager.subscribe(({ result }) => {
@@ -41,19 +69,38 @@ export const MainPanel: FC = () => {
       }
     });
   }, []);
-  const [loading, setLoading] = useState(false);
-  const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null);
 
-  useEffect(() => { trace("ui.tab", activeTab); }, [activeTab]);
-  useEffect(() => { trace("ui.mount"); return () => trace("ui.unmount"); }, []);
-
-  // Check engine status on mount
   useEffect(() => {
-    call<[], EngineStatus>("get_engine_status").then(setEngineStatus).catch(() => {});
+    trace("ui.tab", activeTab);
+  }, [activeTab]);
+
+  useEffect(() => {
+    trace("ui.mount");
+    return () => trace("ui.unmount");
   }, []);
+
+  useEffect(() => {
+    refreshEngineStatus();
+    return () => {
+      if (statusTimerRef.current) {
+        clearTimeout(statusTimerRef.current);
+        statusTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handlePreviewRegion = async () => {
+    try {
+      const settings = await call<[], Settings>("get_settings");
+      shortcutManager.showRegionPreview(resolveRegionBox(settings || {}), false);
+    } catch {
+      shortcutManager.showRegionPreview(resolveRegionBox({}), false);
+    }
+  };
 
   const handleCapture = async (region?: any) => {
     setLoading(true);
+    setActiveTab("read");
     try {
       const result = await call<[region: any], AnalysisResult>(
         "capture_and_analyze",
@@ -61,10 +108,7 @@ export const MainPanel: FC = () => {
       );
       setAnalysisResult(result);
       if (result.raw_text) setText(result.raw_text);
-      setActiveTab("results");
       if (!result.error) {
-
-        // Quick toast notification if enabled
         try {
           const settings = await call<[], Settings>("get_settings");
           if (settings.toast_quick_result && result.words) {
@@ -102,7 +146,6 @@ export const MainPanel: FC = () => {
         });
       }
     } catch (e) {
-      setActiveTab("results");
       console.error("Decky Yomi: capture failed", e);
       setAnalysisResult({
         error: `Frontend error: ${e}`,
@@ -112,13 +155,49 @@ export const MainPanel: FC = () => {
         timestamp: new Date().toISOString(),
       });
     }
+    refreshEngineStatus();
     setLoading(false);
   };
 
+  const handleAdjustRegion = async () => {
+    await handlePreviewRegion();
+    setActiveTab("settings");
+  };
+
+  const enginesLoading = Boolean(engineStatus?.loading);
+  const missingRequired =
+    engineStatus !== null &&
+    !enginesLoading &&
+    (!engineStatus.ocr || !engineStatus.segmentation || !engineStatus.dictionary);
+  const manualLookupReady =
+    engineStatus !== null && engineStatus.segmentation && engineStatus.dictionary;
+  const visibleTabs: Tab[] =
+    missingRequired || activeTab === "setup"
+      ? ["setup", "read", "vocab", "settings"]
+      : ["read", "vocab", "settings"];
+
   return (
     <div style={{ boxSizing: "border-box", width: "100%", maxWidth: "100%", minWidth: 0, padding: "0 12px 80px" }}>
-      {/* Engine Status Banner */}
-      {engineStatus && (!engineStatus.ocr || !engineStatus.dictionary) && activeTab !== "setup" && (
+      {enginesLoading && (
+        <PanelSection>
+          <PanelSectionRow>
+            <div
+              role="status"
+              style={{
+                padding: "8px 12px",
+                background: "rgba(88, 166, 255, 0.14)",
+                borderRadius: "8px",
+                fontSize: "12px",
+                border: "1px solid rgba(88, 166, 255, 0.35)",
+              }}
+            >
+              ⏳ Loading {engineStatus?.loading_component || "Japanese engines"}...
+            </div>
+          </PanelSectionRow>
+        </PanelSection>
+      )}
+      {/* First-run / missing engine status banner */}
+      {missingRequired && activeTab !== "setup" && (
         <PanelSection>
           <PanelSectionRow>
             <div
@@ -130,10 +209,12 @@ export const MainPanel: FC = () => {
                 border: "1px solid rgba(255, 165, 0, 0.3)",
               }}
             >
-              ⚠️ Engines not downloaded yet.
+              ⚠️ {manualLookupReady
+                ? "OCR engine not installed yet. Manual text lookup is ready in Read."
+                : "Required engines are not downloaded yet."}
               <div style={{ marginTop: "6px" }}>
                 <ButtonItem layout="below" onClick={() => setActiveTab("setup")}>
-                  📥 Open In-UI Downloader
+                  📥 Open Setup
                 </ButtonItem>
               </div>
             </div>
@@ -146,17 +227,25 @@ export const MainPanel: FC = () => {
         <Focusable
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+            gridTemplateColumns: `repeat(${visibleTabs.length}, minmax(0, 1fr))`,
             gap: "4px",
             padding: "0",
           }}
         >
-          {(Object.keys(TAB_LABELS) as Tab[]).map((tab) => (
+          {visibleTabs.map((tab) => (
             <DialogButton
-              style={{ boxSizing: "border-box", width: "100%", minWidth: 0, margin: 0, padding: "10px 6px", textAlign: "center", fontSize: 12, boxShadow: activeTab === tab ? "inset 0 -3px #66c0f4" : "none" }}
+              style={{
+                boxSizing: "border-box",
+                width: "100%",
+                minWidth: 0,
+                margin: 0,
+                padding: "10px 4px",
+                textAlign: "center",
+                fontSize: 12,
+                boxShadow: activeTab === tab ? "inset 0 -3px #66c0f4" : "none",
+              }}
               key={tab}
               onClick={() => setActiveTab(tab)}
-
             >
               {TAB_LABELS[tab]}
             </DialogButton>
@@ -165,24 +254,47 @@ export const MainPanel: FC = () => {
       </PanelSection>
 
       {/* Tab Content */}
-      {activeTab === "ocr" && (
-        <OCRPanel text={text} setText={setText} onCapture={handleCapture} loading={loading} onAnalyze={(result) => { setAnalysisResult(result); setActiveTab("results"); }} />
+      {activeTab === "read" && (
+        <>
+          <OCRPanel
+            text={text}
+            setText={setText}
+            onCapture={handleCapture}
+            loading={loading}
+            engineStatus={engineStatus}
+            onAnalyze={(result) => {
+              setAnalysisResult(result);
+              refreshEngineStatus();
+            }}
+          />
+          <DictionaryResults
+            result={analysisResult}
+            engineStatus={engineStatus}
+            onRetry={() => { void handleCapture(); }}
+            onAdjustRegion={() => { void handleAdjustRegion(); }}
+            onOpenSetup={() => setActiveTab(missingRequired ? "setup" : "settings")}
+          />
+        </>
       )}
-      {activeTab === "results" && (
-        <DictionaryResults
-          result={analysisResult}
-          onSaveWord={() => {
-            // Optionally switch to vocab tab after save
-          }}
+
+      {activeTab === "vocab" && <VocabList />}
+
+      {activeTab === "settings" && (
+        <SettingsPanel
+          engineStatus={engineStatus}
+          onInstalled={refreshEngineStatus}
+          onPreviewRegion={() => { void handlePreviewRegion(); }}
+          onTestCapture={() => { void handleCapture(); }}
         />
       )}
-      {activeTab === "vocab" && <VocabList />}
-      {activeTab === "settings" && <SettingsPanel />}
+
       {activeTab === "setup" && (
         <DownloadManager
-          onInstalled={() => {
-            call<[], EngineStatus>("get_engine_status").then(setEngineStatus).catch(() => {});
-          }}
+          isFirstRun
+          engineStatus={engineStatus}
+          onInstalled={refreshEngineStatus}
+          onPreviewRegion={() => { void handlePreviewRegion(); }}
+          onTestCapture={() => { void handleCapture(); }}
         />
       )}
     </div>

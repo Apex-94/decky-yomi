@@ -8,13 +8,23 @@ import {
 } from "@decky/ui";
 import { call } from "../utils/diagnostics";
 import { toaster } from "@decky/api";
-import type { ComponentsStatus, InstallProgress } from "../utils/types";
+import type { ComponentsStatus, EngineStatus, InstallProgress } from "../utils/types";
 
 interface DownloadManagerProps {
+  engineStatus?: EngineStatus | null;
   onInstalled?: () => void;
+  onPreviewRegion?: () => void;
+  onTestCapture?: () => void;
+  isFirstRun?: boolean;
 }
 
-export const DownloadManager: FC<DownloadManagerProps> = ({ onInstalled }) => {
+export const DownloadManager: FC<DownloadManagerProps> = ({
+  engineStatus,
+  onInstalled,
+  onPreviewRegion,
+  onTestCapture,
+  isFirstRun = false,
+}) => {
   const [status, setStatus] = useState<ComponentsStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [showLogs, setShowLogs] = useState(false);
@@ -130,6 +140,25 @@ export const DownloadManager: FC<DownloadManagerProps> = ({ onInstalled }) => {
           {!status.all_installed && !isInstalling && (
             <DialogButton style={button} onClick={() => handleStartInstall("all")}>Download & Set Up</DialogButton>
           )}
+          {status.all_installed && !isInstalling && (onPreviewRegion || onTestCapture) && (
+            <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "8px" }}>
+              {isFirstRun && (
+                <div style={{ fontSize: "12px", opacity: 0.85 }}>
+                  Next: preview your capture box over the game, then run a test capture.
+                </div>
+              )}
+              {onPreviewRegion && (
+                <DialogButton style={button} onClick={onPreviewRegion}>
+                  👁️ Preview Capture Region
+                </DialogButton>
+              )}
+              {onTestCapture && (
+                <DialogButton style={button} onClick={onTestCapture}>
+                  🎯 Run Test Capture
+                </DialogButton>
+              )}
+            </div>
+          )}
           {isInstalling && <>
             <div style={{ display: "flex", gap: 8, alignItems: "baseline", fontSize: 12 }}>
               <span style={{ flex: 1, minWidth: 0 }}>{progress.current_step || "Installing…"}</span>
@@ -149,12 +178,27 @@ export const DownloadManager: FC<DownloadManagerProps> = ({ onInstalled }) => {
       </PanelSection>
       <PanelSection title="Individual Components">
         <div style={{ display: "flex", flexDirection: "column", gap: 12, minWidth: 0 }}>
-          {status.components.map(comp => <div key={comp.id} style={box}>
-            <div style={{ fontWeight: 600, fontSize: 14 }}>{comp.name}</div>
-            <div style={{ marginTop: 6, fontSize: 12, lineHeight: 1.5 }}>{comp.desc}</div>
-            <div style={{ margin: "8px 0", fontSize: 12, color: comp.installed ? "#a5dfad" : "#c4c9cf" }}>{comp.installed ? "Ready" : `Not installed · ${comp.size}`}</div>
-            {!comp.installed && !isInstalling && <DialogButton style={button} onClick={() => handleStartInstall(comp.id)}>Download</DialogButton>}
-          </div>)}
+          {status.components.map(comp => {
+            const isDownloadingThis = isInstalling && (progress.component === comp.id || progress.component === "all");
+            const isLoadingThis = Boolean(engineStatus?.loading && engineStatus?.loading_component === comp.id);
+            const statusText = isDownloadingThis
+              ? `Downloading / Installing...`
+              : isLoadingThis
+              ? "Loading into memory..."
+              : comp.installed
+              ? "Ready"
+              : `Not installed · ${comp.size}`;
+            return (
+              <div key={comp.id} style={box}>
+                <div style={{ fontWeight: 600, fontSize: 14 }}>{comp.name}</div>
+                <div style={{ marginTop: 6, fontSize: 12, lineHeight: 1.5 }}>{comp.desc}</div>
+                <div style={{ margin: "8px 0", fontSize: 12, color: comp.installed ? "#a5dfad" : isDownloadingThis || isLoadingThis ? "#79c0ff" : "#c4c9cf" }}>
+                  {statusText}
+                </div>
+                {!comp.installed && !isInstalling && <DialogButton style={button} onClick={() => handleStartInstall(comp.id)}>Download</DialogButton>}
+              </div>
+            );
+          })}
           <DialogButton style={button} onClick={refreshStatus} disabled={isInstalling}>Refresh Status</DialogButton>
         </div>
       </PanelSection>
