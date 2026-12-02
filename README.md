@@ -68,6 +68,28 @@ Yomitan imports support term banks with plain or structured definitions. Structu
 
 ## Development and Testing
 
+### Desktop Gaming Mode simulator
+
+Run `npm run sim` from the repository after installing the JavaScript dependencies. Open the printed address, normally [the local simulator](http://127.0.0.1:5174). The bundled Katawa Shoujo dialogue is ready to capture. Drop a set of PNG, JPEG, or WebP screenshots onto the display to turn them into successive dialogue scenes.
+
+| Try this | What to look for |
+| --- | --- |
+| Press **Q**, select **Decky Yomi**, then **Preview Capture Box** | The real Read panel opens. Its region guide appears over the 1280 × 800 game surface. |
+| Click **Capture & Analyze** with the menu open | Yomi crops the game pixels using the active preset and runs local OCR and dictionary lookup. **Session trace → View last OCR crop** shows the pixels sent to OCR. |
+| Click **Read dialogue**, or hold **R** for half a second | The configured rear-button shortcut goes through Yomi's normal polling loop and opens its in-game overlay. |
+| Use **← / →**, **↑ / ↓**, **[ / ]**, **A**, **X**, **Y**, and **B** | Browse words, senses, and defined words, save, inspect details, re-read, and go back. Once back in the game, **A** or **→** advances the screenshot. |
+| Edit a plugin component or a Python backend method | The frontend rebuilds or the backend restarts. The browser reloads the plugin with the same screenshot selected. The trace records focus changes, button events, RPC timing and reloads. |
+
+The runner loads the compiled plugin factory, its Quick Access content and registered global components. It honors `alwaysRender` for the active panel and calls `onDismount` on reload. The host supplies browser versions of the Decky controls and a modal that owns input. Passive region guides can appear while the game keeps focus. These behaviors follow the loader and compositor code. [Decky plugin lifecycle](https://github.com/SteamDeckHomebrew/decky-loader/blob/main/frontend/src/plugin-loader.tsx) · [Decky panel visibility](https://github.com/SteamDeckHomebrew/decky-loader/blob/main/frontend/src/components/PluginView.tsx) · [Gamescope overlay and input focus](https://github.com/ValveSoftware/gamescope/blob/master/src/steamcompmgr.cpp)
+
+The Python backend uses the local OCR and dictionary packages. On a configured Deck it reads `py_modules/` and cached OCR models from `~/homebrew/settings/decky-yomi/`. Set `YOMI_RUNTIME` to use a different runtime directory and `YOMI_PYTHON` to select a compatible interpreter. Missing engines appear in Yomi's Setup tab. Install the engines through the normal plugin setup or supply an existing runtime. Simulator settings, vocabulary, exports and capture files live in `.test_data/simulator/data/`.
+
+Standard browser gamepads support face buttons, D-pad and shoulders when the simulated display has focus. **Start** opens Quick Access. Set Yomi's trigger to **Select** to test a hold on a standard pad. Physical rear paddles, Steam Input mappings, trackpad selection, Steam's native focus navigation and Gamescope/PipeWire capture still need a Gaming Mode check. Package installation and dictionary imports also use the installed plugin.
+
+Run `npm run sim:test` for the automated desktop regression. It builds a separate bundle, starts a temporary backend and drives the panel and overlay in offscreen WebKit. It checks real OCR, modal input ownership, vocabulary persistence, a blank scene, screenshot import and reload. It requires the OCR/dictionary runtime, a Linux display (or Xvfb), PyGObject, GTK 3 and WebKitGTK 4.1. Interactive use works in a desktop browser.
+
+### Other development tools
+
 - `scripts/deploy.sh` builds `dist/` and copies runtime files straight into `~/homebrew/plugins/decky-yomi/`.
 - `scripts/test_ocr.py` tests OCR against a saved screenshot (defaults to `~/homebrew/settings/decky-yomi/capture.png`).
 - `scripts/gamemode_e2e.py` captures and logs a test run under `test_runs/` while in Gaming Mode.

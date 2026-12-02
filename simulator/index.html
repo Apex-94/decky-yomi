@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Decky Plugin · Gaming Mode simulator</title><link rel="stylesheet" href="/style.css"></head>
+<body class="host"><main>
+<header><h1 id="plugin-name">Decky Plugin <span>/ Gaming Mode simulator</span></h1><output id="owner">Starting…</output></header>
+<div class="toolbar">
+<label class="file-button">Load screenshots<input id="files" type="file" multiple accept="image/png,image/jpeg,image/webp"></label>
+<button id="prev" aria-label="Previous scene">‹</button><select id="scene" aria-label="Current scene"></select><button id="next" aria-label="Next scene">›</button>
+<div class="spacer"></div>
+<button id="qam">Quick Access <kbd>Q</kbd></button><button id="read">Trigger <kbd>R</kbd></button>
+</div>
+<div id="viewport"><iframe src="/screen" title="Simulated Steam Deck display" id="screen"></iframe></div>
+<footer>
+  <span id="hint">Hold R for trigger · Arrows navigate · A select · X/Y action · B back</span>
+  <span class="paddles">
+    <button data-paddle="L4">L4</button><button data-paddle="L5">L5</button>
+    <button data-paddle="R4">R4</button><button data-paddle="R5">R5</button>
+    <button id="reload">Reload plugin</button>
+  </span>
+</footer>
+<details><summary>Session trace</summary><p>Game input, focus changes, plugin lifecycle, events, and backend calls. <a href="/capture.png" target="_blank" id="crop" hidden>View last capture</a></p><pre id="trace" role="log"></pre></details>
+<div id="issue" role="alert"></div>
+</main><script type="module" src="/host.js"></script></body></html>
