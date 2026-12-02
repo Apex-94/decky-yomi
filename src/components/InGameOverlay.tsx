@@ -292,6 +292,7 @@ const OverlayResultsCard: FC = () => {
   const handleSaveCurrentChoice = useCallback(
     async (choice: SenseChoice | undefined, wordIdx: number) => {
       if (!choice) return;
+      shortcutManager.resetAutoDismiss();
       const key = senseSaveKey(choice, wordIdx);
       setSavingWord(true);
       setSaveError("");
@@ -302,9 +303,14 @@ const OverlayResultsCard: FC = () => {
         setSaveError(String(error));
       }
       setSavingWord(false);
+      shortcutManager.resetAutoDismiss();
     },
     [state.result?.raw_text]
   );
+
+  const handleGrammarBusyChange = useCallback((busy: boolean) => {
+    shortcutManager.setAutoDismissPaused(busy);
+  }, []);
 
   const navContextRef = useRef({
     words,
@@ -407,6 +413,15 @@ const OverlayResultsCard: FC = () => {
 
   return (
     <div
+      onPointerDown={() => shortcutManager.resetAutoDismiss()}
+      onPointerMove={() => shortcutManager.notifyInteraction()}
+      onTouchStart={() => shortcutManager.resetAutoDismiss()}
+      onTouchMove={() => shortcutManager.notifyInteraction()}
+      onWheel={() => shortcutManager.notifyInteraction()}
+      onScrollCapture={() => shortcutManager.notifyInteraction()}
+      onClickCapture={() => shortcutManager.resetAutoDismiss()}
+      onKeyDownCapture={() => shortcutManager.resetAutoDismiss()}
+      onFocusCapture={() => shortcutManager.resetAutoDismiss()}
       style={{
         width: "min(880px, 92vw)",
         maxWidth: "92vw",
@@ -1016,6 +1031,7 @@ const OverlayResultsCard: FC = () => {
                   glosses={selectedChoice?.sense.glosses}
                   variant="overlay"
                   onInteraction={() => shortcutManager.resetAutoDismiss()}
+                  onBusyChange={handleGrammarBusyChange}
                 />
               )}
 
@@ -1110,8 +1126,14 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
       <Focusable
         preferredFocus
         onCancelButton={handleCancel}
-        onButtonDown={(evt) => evt.stopPropagation()}
-        onButtonUp={(evt) => evt.stopPropagation()}
+        onButtonDown={(evt) => {
+          shortcutManager.resetAutoDismiss();
+          evt.stopPropagation();
+        }}
+        onButtonUp={(evt) => {
+          shortcutManager.resetAutoDismiss();
+          evt.stopPropagation();
+        }}
         style={{ display: "flex", justifyContent: "center" }}
       >
         <OverlayResultsCard />

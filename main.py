@@ -257,7 +257,7 @@ class Plugin:
             self.diagnostic_logger.removeHandler(handler)
         handler = RotatingFileHandler(os.path.join(self.data_dir, "diagnostics.jsonl"), maxBytes=2_000_000, backupCount=3, encoding="utf-8")
         self.diagnostic_logger.addHandler(handler)
-        self._diagnostic("startup", "backend", version="3.0-test", python=sys.version)
+        self._diagnostic("startup", "backend", version="2.2", python=sys.version)
 
         self.config_path = os.path.join(self.data_dir, "config.json")
         self.vocab_db_path = os.path.join(self.data_dir, "vocab.db")
