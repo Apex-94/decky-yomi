@@ -71,12 +71,18 @@ type StateListener = (state: OverlayState) => void;
 type ActionListener = (action: OverlayAction) => void;
 
 class ShortcutManager {
+  private static readonly AUTO_DISMISS_MS = 30000;
+  private static readonly DETAILS_AUTO_DISMISS_MS = 120000;
+  private static readonly INTERACTION_THROTTLE_MS = 500;
+
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private holdStartTime: number | null = null;
   private isTriggered = false;
   private listeners: Set<StateListener> = new Set();
   private actionListeners: Set<ActionListener> = new Set();
   private autoDismissTimer: ReturnType<typeof setTimeout> | null = null;
+  private autoDismissPaused = false;
+  private lastInteractionResetAt = 0;
   private previewTimer: ReturnType<typeof setTimeout> | null = null;
   private prevButtons: Set<string> = new Set();
   private navRepeatState: { button: string; nextAt: number } | null = null;
@@ -139,15 +145,42 @@ class ShortcutManager {
     this.actionListeners.forEach((fn) => fn(action));
   }
 
-  public resetAutoDismiss(ms = 30000): void {
+  public resetAutoDismiss(ms?: number): void {
     if (this.autoDismissTimer) {
       clearTimeout(this.autoDismissTimer);
       this.autoDismissTimer = null;
     }
-    if (this.state.visible && !this.state.loading) {
+    this.lastInteractionResetAt = Date.now();
+    if (this.state.visible && !this.state.loading && !this.autoDismissPaused) {
+      const timeoutMs =
+        ms ??
+        (this.state.detailsOpen
+          ? ShortcutManager.DETAILS_AUTO_DISMISS_MS
+          : ShortcutManager.AUTO_DISMISS_MS);
       this.autoDismissTimer = setTimeout(() => {
         this.dismiss();
-      }, ms);
+      }, timeoutMs);
+    }
+  }
+
+  public notifyInteraction(): void {
+    const now = Date.now();
+    if (now - this.lastInteractionResetAt < ShortcutManager.INTERACTION_THROTTLE_MS) {
+      return;
+    }
+    this.resetAutoDismiss();
+  }
+
+  public setAutoDismissPaused(paused: boolean): void {
+    if (this.autoDismissPaused === paused) return;
+    this.autoDismissPaused = paused;
+    if (paused) {
+      if (this.autoDismissTimer) {
+        clearTimeout(this.autoDismissTimer);
+        this.autoDismissTimer = null;
+      }
+    } else {
+      this.resetAutoDismiss();
     }
   }
 
@@ -227,10 +260,13 @@ class ShortcutManager {
   }
 
   public setDetailsOpen(open: boolean): void {
-    this.resetAutoDismiss();
+    if (!open) {
+      this.autoDismissPaused = false;
+    }
     if (this.state.detailsOpen !== open) {
       this.updateState({ detailsOpen: open });
     }
+    this.resetAutoDismiss();
   }
 
   public closeDetails(): void {
@@ -292,6 +328,7 @@ class ShortcutManager {
       clearTimeout(this.releaseFallbackTimer);
       this.releaseFallbackTimer = null;
     }
+    this.autoDismissPaused = false;
     this.pendingBRelease = false;
     this.updateState({
       visible: false,
@@ -308,6 +345,7 @@ class ShortcutManager {
       clearTimeout(this.autoDismissTimer);
       this.autoDismissTimer = null;
     }
+    this.autoDismissPaused = false;
 
     // Ensure holding badge & region guide are hidden before taking screenshot
     this.hideRegionPreview();
@@ -401,8 +439,15 @@ class ShortcutManager {
     if (this.state.error || !this.state.result) {
       if (newlyPressed.has("Y")) {
         this.emitAction("recapture");
+      } else if (newlyPressed.size > 0) {
+        this.resetAutoDismiss();
       }
       return;
+    }
+
+    // Any non-dismiss controller button press counts as user interaction
+    if (newlyPressed.size > 0) {
+      this.resetAutoDismiss();
     }
 
     // Single-press actions

@@ -1,4 +1,4 @@
-import { useEffect, useState, FC } from "react";
+import { useEffect, useRef, useState, FC } from "react";
 import { call } from "../utils/diagnostics";
 import { surfaceReading } from "../utils/readings";
 import type { WordResult } from "../utils/types";
@@ -10,6 +10,7 @@ interface GrammarDetailProps {
   glosses?: string[];
   variant?: "overlay" | "panel";
   onInteraction?: () => void;
+  onBusyChange?: (busy: boolean) => void;
 }
 
 interface ExplainResponse {
@@ -26,10 +27,13 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
   glosses,
   variant = "overlay",
   onInteraction,
+  onBusyChange,
 }) => {
   const [explainingMode, setExplainingMode] = useState<"word" | "sentence" | null>(null);
   const [explanationMode, setExplanationMode] = useState<"word" | "sentence">("word");
   const [explanation, setExplanation] = useState<ExplainResponse | null>(null);
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
 
   const grammar = wordResult.grammar;
   const word = wordResult.word;
@@ -37,6 +41,10 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
   useEffect(() => {
     setExplainingMode(null);
     setExplanation(null);
+    onBusyChangeRef.current?.(false);
+    return () => {
+      onBusyChangeRef.current?.(false);
+    };
   }, [word.surface, sentence, grammar?.summary]);
 
   if (!grammar && !sentence) return null;
@@ -56,6 +64,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
 
   const handleExplain = async (mode: "word" | "sentence") => {
     onInteraction?.();
+    onBusyChange?.(true);
     setExplainingMode(mode);
     setExplanationMode(mode);
     try {
@@ -80,8 +89,11 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
         source: "error",
         error: String(e),
       });
+    } finally {
+      setExplainingMode(null);
+      onBusyChange?.(false);
+      onInteraction?.();
     }
-    setExplainingMode(null);
   };
 
   const isOverlay = variant === "overlay";

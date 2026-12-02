@@ -16,6 +16,17 @@ async function call(route) {
   return {};
 }
 
+let nextTimerId = 1;
+const scheduledTimers = new Map();
+function fakeSetTimeout(fn, ms) {
+  const id = nextTimerId++;
+  scheduledTimers.set(id, { fn, ms });
+  return id;
+}
+function fakeClearTimeout(id) {
+  scheduledTimers.delete(id);
+}
+
 const api = {};
 vm.runInNewContext(outputText, {
   exports: api,
@@ -25,8 +36,8 @@ vm.runInNewContext(outputText, {
   },
   setInterval,
   clearInterval,
-  setTimeout,
-  clearTimeout,
+  setTimeout: fakeSetTimeout,
+  clearTimeout: fakeClearTimeout,
   Date,
 });
 
@@ -88,6 +99,53 @@ async function main() {
   assert.equal(sm.getState().visible, true);
   pressed = [];
   await sm.pollButtons();
+  assert.equal(sm.getState().visible, false);
+
+  // Auto-dismiss timer behavior: compact (30s), Details (120s), pause/resume, and interaction reset
+  scheduledTimers.clear();
+  sm.updateState({
+    visible: true,
+    loading: false,
+    detailsOpen: false,
+    result: { raw_text: "学校に行った。", words: [], image_path: "", timestamp: "t" },
+    error: null,
+  });
+  sm.resetAutoDismiss();
+  assert.equal(scheduledTimers.size, 1);
+  let [timerEntry] = [...scheduledTimers.values()];
+  assert.equal(timerEntry.ms, 30000);
+
+  // Opening Details switches auto-dismiss timeout to 120s
+  sm.setDetailsOpen(true);
+  assert.equal(scheduledTimers.size, 1);
+  [timerEntry] = [...scheduledTimers.values()];
+  assert.equal(timerEntry.ms, 120000);
+
+  // Non-action controller button inside Details still resets auto-dismiss timer
+  const prevTimerId = [...scheduledTimers.keys()][0];
+  pressed = ["DPAD_RIGHT"];
+  await sm.pollButtons();
+  pressed = [];
+  await sm.pollButtons();
+  assert.equal(scheduledTimers.size, 1);
+  assert.notEqual([...scheduledTimers.keys()][0], prevTimerId);
+
+  // Pausing auto-dismiss (e.g. AI explain in progress) clears timer, resuming restarts 120s timer
+  sm.setAutoDismissPaused(true);
+  assert.equal(scheduledTimers.size, 0);
+  sm.setAutoDismissPaused(false);
+  assert.equal(scheduledTimers.size, 1);
+  [timerEntry] = [...scheduledTimers.values()];
+  assert.equal(timerEntry.ms, 120000);
+
+  // Closing Details reverts timeout back to 30s
+  sm.setDetailsOpen(false);
+  assert.equal(scheduledTimers.size, 1);
+  [timerEntry] = [...scheduledTimers.values()];
+  assert.equal(timerEntry.ms, 30000);
+
+  // Firing the scheduled auto-dismiss timer dismisses the overlay
+  timerEntry.fn();
   assert.equal(sm.getState().visible, false);
 
   unsub();
