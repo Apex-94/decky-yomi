@@ -1,0 +1,5 @@
+#!/usr/bin/env python3
+import sys
+
+# Defer to the ffmpeg frame shim in simulator mode so blank/small PNGs succeed.
+sys.exit(1)
