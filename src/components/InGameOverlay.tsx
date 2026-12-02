@@ -715,20 +715,6 @@ const OverlayResultsCard: FC = () => {
                       {activePos}
                     </span>
                   )}
-                  {selectedWord.ai_reranked && (
-                    <span
-                      style={{
-                        fontSize: "10px",
-                        background: "rgba(163, 113, 247, 0.2)",
-                        color: "#d2a8ff",
-                        padding: "2px 6px",
-                        borderRadius: "4px",
-                        border: "1px solid rgba(210, 168, 255, 0.35)",
-                      }}
-                    >
-                      ✨ AI-reranked
-                    </span>
-                  )}
                   {choices.length > 1 && (
                     <span
                       style={{
@@ -879,21 +865,6 @@ const OverlayResultsCard: FC = () => {
                       </span>
                     )}
                   </span>
-                  {selectedWord.ai_reranked && (
-                    <span
-                      style={{
-                        fontSize: "10px",
-                        fontWeight: "normal",
-                        background: "rgba(163, 113, 247, 0.2)",
-                        color: "#d2a8ff",
-                        padding: "1px 6px",
-                        borderRadius: "4px",
-                        border: "1px solid rgba(210, 168, 255, 0.35)",
-                      }}
-                    >
-                      ✨ AI-reranked
-                    </span>
-                  )}
                 </div>
                 {selectedChoice && (
                   <button

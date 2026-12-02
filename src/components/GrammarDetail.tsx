@@ -27,14 +27,15 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
   variant = "overlay",
   onInteraction,
 }) => {
-  const [explaining, setExplaining] = useState(false);
+  const [explainingMode, setExplainingMode] = useState<"word" | "sentence" | null>(null);
+  const [explanationMode, setExplanationMode] = useState<"word" | "sentence">("word");
   const [explanation, setExplanation] = useState<ExplainResponse | null>(null);
 
   const grammar = wordResult.grammar;
   const word = wordResult.word;
 
   useEffect(() => {
-    setExplaining(false);
+    setExplainingMode(null);
     setExplanation(null);
   }, [word.surface, sentence, grammar?.summary]);
 
@@ -53,12 +54,13 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
       ? glosses
       : firstEntry?.senses?.[0]?.glosses ?? [];
 
-  const handleExplain = async () => {
+  const handleExplain = async (mode: "word" | "sentence") => {
     onInteraction?.();
-    setExplaining(true);
+    setExplainingMode(mode);
+    setExplanationMode(mode);
     try {
       const res = await call<
-        [string, string, string, string, string[], Record<string, any> | undefined],
+        [string, string, string, string, string[], Record<string, any> | undefined, "word" | "sentence"],
         ExplainResponse
       >(
         "explain_grammar_ai",
@@ -67,7 +69,8 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
         surfaceReading(word),
         resolvedHeadword,
         resolvedGlosses,
-        grammar
+        grammar,
+        mode
       );
       setExplanation(res);
     } catch (e) {
@@ -78,7 +81,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
         error: String(e),
       });
     }
-    setExplaining(false);
+    setExplainingMode(null);
   };
 
   const isOverlay = variant === "overlay";
@@ -116,25 +119,46 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
         >
           📘 Grammar & Nuance
         </div>
-        <button
-          type="button"
-          disabled={explaining}
-          onClick={() => {
-            void handleExplain();
-          }}
-          style={{
-            background: "rgba(163, 113, 247, 0.18)",
-            border: "1px solid rgba(210, 168, 255, 0.4)",
-            color: "#d2a8ff",
-            padding: "3px 9px",
-            borderRadius: "5px",
-            fontSize: "11px",
-            fontWeight: "bold",
-            cursor: explaining ? "default" : "pointer",
-          }}
-        >
-          {explaining ? "⏳ Thinking..." : "✨ Explain in Context"}
-        </button>
+        <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            disabled={explainingMode !== null}
+            onClick={() => {
+              void handleExplain("word");
+            }}
+            style={{
+              background: "rgba(163, 113, 247, 0.18)",
+              border: "1px solid rgba(210, 168, 255, 0.4)",
+              color: "#d2a8ff",
+              padding: "3px 9px",
+              borderRadius: "5px",
+              fontSize: "11px",
+              fontWeight: "bold",
+              cursor: explainingMode !== null ? "default" : "pointer",
+            }}
+          >
+            {explainingMode === "word" ? "⏳ Thinking..." : "✨ Explain Word"}
+          </button>
+          <button
+            type="button"
+            disabled={explainingMode !== null || !sentence}
+            onClick={() => {
+              void handleExplain("sentence");
+            }}
+            style={{
+              background: "rgba(88, 166, 255, 0.16)",
+              border: "1px solid rgba(121, 192, 255, 0.4)",
+              color: "#79c0ff",
+              padding: "3px 9px",
+              borderRadius: "5px",
+              fontSize: "11px",
+              fontWeight: "bold",
+              cursor: explainingMode !== null || !sentence ? "default" : "pointer",
+            }}
+          >
+            {explainingMode === "sentence" ? "⏳ Thinking..." : "💬 Explain Dialogue"}
+          </button>
+        </div>
       </div>
 
       {grammar && (
@@ -194,6 +218,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
             lineHeight: 1.45,
             color: explanation.source === "error" ? "#ff9b9b" : "#f0f6fc",
             overflowWrap: "anywhere",
+            whiteSpace: "pre-wrap",
           }}
         >
           {explanation.error ? (
@@ -201,7 +226,9 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
           ) : (
             <>
               <div style={{ fontSize: "10px", fontWeight: "bold", opacity: 0.78, marginBottom: "3px" }}>
-                {explanation.source === "slm" ? "✨ Local SLM Context Note" : "ℹ️ Grammar Summary"}
+                {explanation.source === "slm"
+                  ? (explanationMode === "sentence" ? "💬 Dialogue in Context" : "✨ Word in Context")
+                  : "ℹ️ Grammar Summary"}
               </div>
               {explanation.text}
             </>

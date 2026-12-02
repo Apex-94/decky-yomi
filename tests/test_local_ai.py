@@ -19,10 +19,7 @@ from PIL import Image
 
 import main
 from backend.local_ai import (
-    DEFAULT_RERANKER_REPO,
     LocalSlmExplainer,
-    OllamaManager,
-    OnnxSenseReranker,
     boxes_to_ocr_crops,
     build_ssl_context,
     find_ca_bundle,
@@ -207,90 +204,33 @@ class LocalAITests(unittest.TestCase):
         self.assertTrue(os.path.exists(p3))
 
     def test_idle_unload_and_ai_status_rpcs(self):
-        fake_reranker = OnnxSenseReranker(Path(self.tmpdir, "models"))
-        fake_reranker.session = object()
-        fake_reranker.last_used = time.monotonic() - 300.0
-
         self.plugin.config["ocr_engine"] = "meikiocr"
         self.plugin.config["ai_idle_unload_seconds"] = 120
 
         with patch.object(main, "manga_ocr_engine", object()), \
              patch.object(main, "last_manga_ocr_used", time.monotonic() - 300.0), \
-             patch.object(main, "manga_ocr_deferred", False), \
-             patch.object(main, "sense_reranker", fake_reranker):
+             patch.object(main, "manga_ocr_deferred", False):
             self.plugin._maybe_unload_idle_ai()
             self.assertIsNone(main.manga_ocr_engine)
             self.assertTrue(main.manga_ocr_deferred)
-            self.assertIsNone(fake_reranker.session)
 
         status = asyncio.run(self.plugin.get_ai_status())
-        self.assertEqual(status["reranker_model"], DEFAULT_RERANKER_REPO)
-        self.assertFalse(status["reranker_loaded"])
+        self.assertIn("manga_ocr_loaded", status)
+        self.assertIn("slm_endpoint", status)
 
-    def test_onnx_sense_reranker_promotes_and_abstains(self):
-        reranker = OnnxSenseReranker(Path(self.tmpdir, "models"))
-        reranker.session = FakeSession()
-        reranker.tokenizer = FakeTokenizer()
-        reranker.model_id = DEFAULT_RERANKER_REPO
-
-        entry_go = {"headword": "行く", "reading": "いく", "senses": [{"pos": ["v5k"], "glosses": ["to go"]}]}
-        entry_line = {"headword": "行", "reading": "ぎょう", "senses": [{"pos": ["n"], "glosses": ["row", "line"]}]}
-
-        reordered, meta = reranker.rerank_entries("次の行に進む", "行", [entry_go, entry_line], min_margin=0.03)
-        self.assertTrue(meta["reranked"])
-        self.assertFalse(meta["abstained"])
-        self.assertEqual(reordered[0]["headword"], "行")
-
-        # Near-tie scores must abstain and preserve original ranking
-        amb_a = {"headword": "A", "reading": "えー", "senses": [{"pos": ["n"], "glosses": ["ambiguous_a"]}]}
-        amb_b = {"headword": "B", "reading": "びー", "senses": [{"pos": ["n"], "glosses": ["ambiguous_b"]}]}
-        kept, meta_tie = reranker.rerank_entries("次の行に進む", "X", [amb_a, amb_b], min_margin=0.05)
-        self.assertFalse(meta_tie["reranked"])
-        self.assertTrue(meta_tie["abstained"])
-        self.assertEqual([e["headword"] for e in kept], ["A", "B"])
-
-        # End-to-end analyze_text attaches ai_reranked & ai_margin when enabled
-        class FakeLookupEngine:
-            def __init__(self, *_args, **_kwargs):
-                pass
-
-            def analyze(self, words, _skip):
-                return [
-                    {
-                        "word": words[0],
-                        "lookup": {"entries": [dict(entry_go), dict(entry_line)], "kanji": []},
-                        "skipped": False,
-                    }
-                ]
-
-        async def fake_segment(_text):
-            return [{"surface": "行", "base": "行", "pos": "名詞,普通名詞", "reading": "ギョウ"}]
-
-        self.plugin.config["ai_sense_rerank"] = True
-        with patch.object(main, "JapaneseLookup", FakeLookupEngine), \
-             patch.object(main, "sense_reranker", reranker), \
-             patch.object(self.plugin, "_ensure_sense_reranker", return_value=reranker), \
-             patch.object(self.plugin, "segment_text", side_effect=fake_segment):
-            result_dict = asyncio.run(self.plugin.analyze_text("次の行に進む"))
-        analyzed = result_dict["words"]
-        self.assertEqual(len(analyzed), 1)
-        self.assertTrue(analyzed[0].get("ai_reranked"))
-        self.assertGreater(analyzed[0].get("ai_margin", 0), 0.5)
-        self.assertEqual(analyzed[0]["lookup"]["entries"][0]["headword"], "行")
-
-    def test_local_slm_explainer_loopback_security_and_http(self):
+    def test_local_slm_explainer_endpoint_security_and_http(self):
         explainer = LocalSlmExplainer()
         with self.assertRaises(ValueError):
-            explainer._validate_loopback_endpoint("https://remote.example.com/v1")
+            explainer._validate_endpoint("http://remote.example.com/v1")
+        self.assertTrue(explainer._validate_endpoint("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions").startswith("https://"))
+        self.assertTrue(explainer._validate_endpoint("http://192.168.1.50:11434").startswith("http://"))
 
-        # RPC wraps invalid non-loopback endpoint gracefully
-        with patch.object(main.OllamaManager, "is_running", return_value=False):
-            bad_res = asyncio.run(
-                self.plugin.explain_grammar_ai("帰っちゃった", "帰っちゃった")
-            )
+        bad_res = asyncio.run(
+            self.plugin.explain_grammar_ai("帰っちゃった", "帰っちゃった")
+        )
         self.assertEqual(bad_res["source"], "deterministic")
 
-        self.plugin.config["ai_slm_endpoint"] = "https://remote.example.com/v1"
+        self.plugin.config["ai_slm_endpoint"] = "http://remote.example.com/v1"
         err_res = asyncio.run(
             self.plugin.explain_grammar_ai("帰っちゃった", "帰っちゃった")
         )
@@ -303,9 +243,24 @@ class LocalAITests(unittest.TestCase):
             def log_message(self, *_args):
                 return
 
+            def do_GET(self):
+                captured["get_path"] = self.path
+                captured["get_auth"] = self.headers.get("Authorization", "")
+                if self.path == "/api/tags":
+                    body_out = {"models": [{"name": "qwen3:8b"}]}
+                else:
+                    body_out = {"data": [{"id": "qwen/qwen3.8-27b"}, {"id": "openai/gpt-oss-120b"}]}
+                payload = json.dumps(body_out).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
                 captured["path"] = self.path
+                captured["auth"] = self.headers.get("Authorization", "")
                 captured["body"] = json.loads(self.rfile.read(length).decode("utf-8"))
                 if self.path == "/v1/chat/completions":
                     body_out = {"choices": [{"message": {"content": "OpenAI compat note."}}]}
@@ -346,116 +301,47 @@ class LocalAITests(unittest.TestCase):
             sentence="もう帰っちゃった",
             surface="帰っちゃった",
             endpoint=f"http://127.0.0.1:{port}",
-            model_name="qwen3-0.6b",
+            model_name="gemini-2.5-flash",
+            api_key="test-key",
+            history=["どこ行ったの？"],
+            mode="sentence",
         )
         self.assertTrue(res_openai["explained"])
         self.assertEqual(res_openai["text"], "OpenAI compat note.")
         self.assertEqual(captured["path"], "/v1/chat/completions")
-        self.assertTrue(captured["body"]["messages"][0]["content"].startswith("/no_think"))
+        self.assertEqual(captured["auth"], "Bearer test-key")
+        user_prompt = captured["body"]["messages"][1]["content"]
+        self.assertIn("どこ行ったの？", user_prompt)
+        self.assertIn("Never use romaji", user_prompt)
+        self.assertEqual(captured["body"]["max_tokens"], 450)
 
-    def test_ollama_manager_install_runtime_skips_gpu_dirs(self):
-        from compression import zstd
-        import io
-        import tarfile
+        models_openai = explainer.list_models(f"http://127.0.0.1:{port}/v1/chat/completions", api_key="test-key")
+        self.assertTrue(models_openai["ok"])
+        self.assertEqual(models_openai["models"], ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"])
+        self.assertEqual(captured["get_path"], "/v1/models")
+        self.assertEqual(captured["get_auth"], "Bearer test-key")
 
-        archive = Path(self.tmpdir, "fake-ollama.tar.zst")
-        tar_buf = io.BytesIO()
-        with tarfile.open(fileobj=tar_buf, mode="w") as tf:
-            for name, content in (
-                ("bin/ollama", b"#!/bin/sh\necho ok\n"),
-                ("lib/ollama/libcpu.so", b"cpu"),
-                ("lib/ollama/cuda_v12/libcudart.so", b"cuda"),
-                ("lib/ollama/rocm/libamd.so", b"rocm"),
-            ):
-                info = tarfile.TarInfo(name=name)
-                info.size = len(content)
-                info.mode = 0o755 if name == "bin/ollama" else 0o644
-                tf.addfile(info, io.BytesIO(content))
-        with zstd.open(archive, "wb") as zf:
-            zf.write(tar_buf.getvalue())
+        models_ollama = explainer.list_models(f"http://127.0.0.1:{port}/api/generate")
+        self.assertTrue(models_ollama["ok"])
+        self.assertEqual(models_ollama["models"], ["qwen3:8b"])
+        self.assertEqual(captured["get_path"], "/api/tags")
 
-        mgr = OllamaManager(Path(self.tmpdir, "settings"))
-        res = mgr.install_runtime(arch="x86_64", download_url=archive.as_uri())
-        self.assertTrue(res["installed"])
-        bin_path = Path(self.tmpdir, "settings", "ollama", "bin", "ollama")
-        self.assertTrue(bin_path.is_file())
-        self.assertTrue(os.access(bin_path, os.X_OK))
-        self.assertTrue(Path(self.tmpdir, "settings", "ollama", "lib", "ollama", "libcpu.so").is_file())
-        self.assertFalse(Path(self.tmpdir, "settings", "ollama", "lib", "ollama", "cuda_v12").exists())
-        self.assertFalse(Path(self.tmpdir, "settings", "ollama", "lib", "ollama", "rocm").exists())
+    def test_secret_api_key_storage_and_migration(self):
+        # Saving key via update_settings stores it in 0600 secrets.json, never config.json or get_settings()
+        updated = asyncio.run(self.plugin.update_settings({"ai_slm_api_key": "secret-123"}))
+        self.assertTrue(updated["ai_slm_api_key_set"])
+        self.assertNotIn("ai_slm_api_key", updated)
+        cfg_text = Path(self.plugin.config_path).read_text(encoding="utf-8")
+        self.assertNotIn("secret-123", cfg_text)
+        secret_path = Path(self.plugin.data_dir) / "secrets.json"
+        self.assertTrue(secret_path.is_file())
+        self.assertEqual(secret_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.plugin._get_api_key(), "secret-123")
 
-    def test_ollama_manager_start_pull_load_and_plugin_rpcs(self):
-        state = {"pulled": [], "loaded": [], "requests": []}
-
-        class OllamaHandler(BaseHTTPRequestHandler):
-            def log_message(self, *_args):
-                return
-
-            def do_GET(self):
-                if self.path == "/api/tags":
-                    body = {"models": [{"name": m} for m in state["pulled"]]}
-                elif self.path == "/api/ps":
-                    body = {"models": [{"name": m} for m in state["loaded"]]}
-                else:
-                    body = {}
-                raw = json.dumps(body).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                req_body = json.loads(self.rfile.read(length).decode("utf-8"))
-                state["requests"].append((self.path, req_body))
-                if self.path == "/api/pull":
-                    m = req_body["model"]
-                    if m not in state["pulled"]:
-                        state["pulled"].append(m)
-                    body = {"status": "success"}
-                elif self.path == "/api/generate":
-                    m = req_body.get("model", "qwen3:0.6b")
-                    if req_body.get("keep_alive") == 0:
-                        if m in state["loaded"]:
-                            state["loaded"].remove(m)
-                        body = {"done": True}
-                    else:
-                        if m not in state["loaded"]:
-                            state["loaded"].append(m)
-                        body = {"response": "Loaded contextual reply."}
-                else:
-                    body = {}
-                raw = json.dumps(body).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
-        server = HTTPServer(("127.0.0.1", 0), OllamaHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
-
-        mgr = OllamaManager(self.tmpdir, endpoint=f"http://127.0.0.1:{port}")
-        with patch.object(main, "ollama_manager", mgr):
-            self.plugin.config["ai_slm_endpoint"] = ""
-            loaded = asyncio.run(self.plugin.start_and_load_ollama("qwen3:0.6b"))
-            self.assertTrue(loaded["success"])
-            self.assertIn("qwen3:0.6b", loaded["loaded_models"])
-            self.assertEqual(self.plugin.config["ai_slm_endpoint"], f"http://127.0.0.1:{port}/api/generate")
-
-            # explain_grammar_ai uses auto-persisted local endpoint immediately
-            explained = asyncio.run(self.plugin.explain_grammar_ai("帰っちゃった", "帰っちゃった"))
-            self.assertTrue(explained["explained"])
-            self.assertEqual(explained["source"], "slm")
-
-            stopped = asyncio.run(self.plugin.stop_ollama())
-            self.assertTrue(stopped["stopped"])
-            self.assertEqual(stopped["loaded_models"], [])
+        # Clearing key removes secrets.json
+        cleared = asyncio.run(self.plugin.update_settings({"ai_slm_api_key": ""}))
+        self.assertFalse(cleared["ai_slm_api_key_set"])
+        self.assertFalse(secret_path.exists())
 
     def test_main_and_local_ai_import_with_stdlib_only(self):
         # Decky Loader imports main.py in a sandboxed environment before py_modules is added.
@@ -476,10 +362,7 @@ class LocalAITests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertIn("stdlib-import-ok", proc.stdout)
 
-    def test_ssl_context_fallback_and_https_ollama_download(self):
-        from compression import zstd
-        import io
-        import tarfile
+    def test_ssl_context_fallback(self):
         import backend.local_ai as local_ai
 
         fake_ca = Path(self.tmpdir, "ca.pem")
@@ -492,33 +375,6 @@ class LocalAITests(unittest.TestCase):
 
         ctx = build_ssl_context()
         self.assertIsInstance(ctx, ssl.SSLContext)
-
-        tar_buf = io.BytesIO()
-        with tarfile.open(fileobj=tar_buf, mode="w") as tf:
-            content = b"#!/bin/sh\necho ok\n"
-            info = tarfile.TarInfo(name="bin/ollama")
-            info.size = len(content)
-            info.mode = 0o755
-            tf.addfile(info, io.BytesIO(content))
-        zst_buf = io.BytesIO()
-        with zstd.open(zst_buf, "wb") as zf:
-            zf.write(tar_buf.getvalue())
-        zst_bytes = zst_buf.getvalue()
-
-        seen_kwargs = {}
-
-        def fake_urlopen(_req, **kwargs):
-            seen_kwargs.update(kwargs)
-            return io.BytesIO(zst_bytes)
-
-        mgr = OllamaManager(Path(self.tmpdir, "settings"))
-        with patch("backend.local_ai.urllib.request.urlopen", side_effect=fake_urlopen):
-            res = mgr.install_runtime(
-                arch="x86_64",
-                download_url="https://github.com/ollama/ollama/releases/latest/download/ollama-linux-amd64.tar.zst",
-            )
-        self.assertTrue(res["installed"], msg=res)
-        self.assertIsInstance(seen_kwargs.get("context"), ssl.SSLContext)
 
     def test_filter_background_noise_drops_photo_signs_and_keeps_dialogue(self):
         def make_box(text, y, h, conf):

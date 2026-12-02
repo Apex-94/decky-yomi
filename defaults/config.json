@@ -33,8 +33,6 @@
   "stable_capture": false,
   "ai_idle_unload_seconds": 120,
   "ai_cpu_threads": 2,
-  "ai_sense_rerank": false,
-  "ai_reranker_model": "sirasagi62/ruri-v3-30m-ONNX",
   "ai_slm_endpoint": "",
-  "ai_slm_model": "qwen3:0.6b"
+  "ai_slm_model": ""
 }

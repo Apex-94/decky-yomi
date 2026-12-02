@@ -221,7 +221,6 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
                   </span>
                   {reading && (
                     <span style={{ fontSize: "12px", opacity: 0.72, flexShrink: 0 }}>
-                      {wordResult.ai_reranked ? "✨ " : ""}
                       {reading}
                     </span>
                   )}

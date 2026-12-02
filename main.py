@@ -32,13 +32,12 @@ if os.path.exists(PY_MODULES) and PY_MODULES not in sys.path:
 
 from backend.japanese import JapaneseLookup, custom_dictionaries
 from backend.local_ai import (
-    DEFAULT_RERANKER_REPO,
     LocalSlmExplainer,
-    OllamaManager,
-    OnnxSenseReranker,
     boxes_to_ocr_crops,
     build_ssl_context,
     clamp_threads,
+    load_secret_api_key,
+    save_secret_api_key,
     select_dialogue_region,
 )
 
@@ -74,9 +73,7 @@ manga_ocr_engine = None
 meiki_ocr_engine = None
 morphological_tagger = None
 dictionary_engine = None
-sense_reranker = None
 slm_explainer = None
-ollama_manager = None
 last_manga_ocr_used = 0.0
 manga_ocr_deferred = False
 
@@ -87,7 +84,7 @@ YOMITAN_MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 YOMITAN_MAX_ZIP_ENTRIES = 1_000
 YOMITAN_MAX_INDEX_BYTES = 512 * 1024
 YOMITAN_MAX_ENTRY_BYTES = 32 * 1024 * 1024
-YOMITAN_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
+YOMITAN_MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
 YOMITAN_MAX_TERMS = 1_500_000
 YOMITAN_MAX_FIELD_CHARS = 1_024
 YOMITAN_MAX_GLOSSARY_CHARS = 131_072
@@ -306,11 +303,6 @@ class Plugin:
                 self.install_process.terminate()
             except Exception:
                 pass
-        if globals().get("ollama_manager") is not None:
-            try:
-                ollama_manager.stop()
-            except Exception:
-                pass
 
     # ════════════════════════════════════════════════════════════
     #  ENGINE INITIALIZATION
@@ -431,7 +423,7 @@ class Plugin:
             self.worker_status = await self._worker_call("_init_engines")
             return
         global manga_ocr_engine, meiki_ocr_engine, morphological_tagger, dictionary_engine
-        global sense_reranker, manga_ocr_deferred, last_manga_ocr_used
+        global manga_ocr_deferred, last_manga_ocr_used
 
         threads = clamp_threads(self.config.get("ai_cpu_threads", 2))
         os.environ["OMP_NUM_THREADS"] = str(threads)
@@ -495,13 +487,6 @@ class Plugin:
             self.engines_loading = False
             self.loading_component = None
 
-        # --- Optional ONNX sense reranker (only if enabled & already on disk) ---
-        if self.config.get("ai_sense_rerank", False):
-            try:
-                self._ensure_sense_reranker(load_now=True)
-            except Exception as e:
-                decky.logger.warning(f"Optional ONNX sense reranker skipped: {e}")
-
     def _load_manga_ocr_sync(self, threads: int | None = None):
         """Synchronously load MangaOcr with bounded CPU threads."""
         global manga_ocr_engine, manga_ocr_deferred, last_manga_ocr_used
@@ -536,26 +521,13 @@ class Plugin:
                 self.loading_component = None
         return manga_ocr_engine
 
-    def _ensure_sense_reranker(self, load_now: bool = False):
-        global sense_reranker
-        threads = clamp_threads(self.config.get("ai_cpu_threads", 2))
-        models_dir = os.path.join(self.data_dir or decky.DECKY_PLUGIN_SETTINGS_DIR, "models")
-        if sense_reranker is None:
-            sense_reranker = OnnxSenseReranker(models_dir, threads=threads)
-        if load_now:
-            model_id = self.config.get("ai_reranker_model") or DEFAULT_RERANKER_REPO
-            if sense_reranker.is_downloaded(model_id):
-                sense_reranker.load(model_id, threads=threads)
-        return sense_reranker
-
     def _maybe_unload_idle_ai(self):
         """Release optional heavy models after idle timeout to save Steam Deck unified RAM."""
-        global manga_ocr_engine, manga_ocr_deferred, sense_reranker
+        global manga_ocr_engine, manga_ocr_deferred
         idle_s = float(self.config.get("ai_idle_unload_seconds", 120) or 0)
         if idle_s <= 0:
             return
         now = time.monotonic()
-        unloaded = False
         if (
             manga_ocr_engine is not None
             and self.config.get("ocr_engine", "meikiocr") != "manga_ocr"
@@ -564,40 +536,18 @@ class Plugin:
         ):
             manga_ocr_engine = None
             manga_ocr_deferred = True
-            unloaded = True
             decky.logger.info("Decky Yomi: Unloaded idle manga-ocr engine to free RAM")
-        if (
-            sense_reranker is not None
-            and sense_reranker.session is not None
-            and sense_reranker.last_used > 0
-            and (now - sense_reranker.last_used) >= idle_s
-        ):
-            sense_reranker.unload()
-            unloaded = True
-            decky.logger.info("Decky Yomi: Unloaded idle ONNX reranker to free RAM")
-        if unloaded:
             gc.collect()
-
-    def _ensure_ollama_manager(self) -> OllamaManager:
-        global ollama_manager
-        settings_dir = self.data_dir or getattr(decky, "DECKY_PLUGIN_SETTINGS_DIR", "/tmp")
-        if globals().get("ollama_manager") is None:
-            ollama_manager = OllamaManager(settings_dir)
-        return ollama_manager
 
     @traced
     async def unload_ai_models(self) -> dict:
-        """Explicitly free optional heavy models (lazy MangaOcr / ONNX reranker / Ollama)."""
-        global manga_ocr_engine, manga_ocr_deferred, sense_reranker
-        if globals().get("ollama_manager") is not None:
-            await asyncio.to_thread(ollama_manager.unload_model, self.config.get("ai_slm_model", "qwen3:0.6b"))
+        """Explicitly free optional heavy models (lazy MangaOcr)."""
+        global manga_ocr_engine, manga_ocr_deferred
         if getattr(sys, "frozen", False):
             return await self._worker_call("unload_ai_models")
         if manga_ocr_engine is not None and self.config.get("ocr_engine", "meikiocr") != "manga_ocr":
             manga_ocr_engine = None
             manga_ocr_deferred = self._is_module_available("manga_ocr")
-        if sense_reranker is not None:
-            sense_reranker.unload()
         gc.collect()
         return {"unloaded": True}
 
@@ -619,7 +569,6 @@ class Plugin:
             "manga_ocr_deferred": bool(manga_ocr_deferred),
             "segmentation": morphological_tagger is not None,
             "dictionary": dictionary_engine is not None,
-            "ai_reranker_loaded": bool(sense_reranker is not None and sense_reranker.session is not None),
             "loading": loading,
             "loading_component": loading_component,
         }
@@ -2115,25 +2064,16 @@ class Plugin:
             engine = JapaneseLookup(dictionary_engine, custom_lookup, self.config)
             results = engine.analyze(words, self.config.get("skip_particles", True))
 
-        if self.config.get("ai_sense_rerank", False):
-            reranker = self._ensure_sense_reranker(load_now=True)
-            if reranker.session is not None:
-                min_margin = float(self.config.get("ai_rerank_min_margin", 0.03))
-                for item in results:
-                    if item.get("skipped") or not item.get("lookup"):
-                        continue
-                    entries = item["lookup"].get("entries") or []
-                    if len(entries) < 2:
-                        continue
-                    reordered, meta = reranker.rerank_entries(
-                        raw_text, item["word"]["surface"], entries, min_margin=min_margin
-                    )
-                    if meta.get("reranked"):
-                        item["lookup"]["entries"] = reordered
-                        item["ai_reranked"] = True
-                        item["ai_margin"] = meta.get("margin")
-
         self._maybe_unload_idle_ai()
+
+        history = getattr(self, "dialogue_history", None)
+        if history is None:
+            history = []
+            self.dialogue_history = history
+        if not history or history[-1] != raw_text:
+            history.append(raw_text)
+            if len(history) > 5:
+                del history[:-5]
 
         return {
             "raw_text": raw_text,
@@ -2144,34 +2084,15 @@ class Plugin:
 
     @traced
     async def get_ai_status(self) -> dict:
-        """Return availability and resident state of optional local AI helpers."""
+        """Return availability and resident state of optional AI helpers."""
         if getattr(sys, "frozen", False):
             return await self._worker_call("get_ai_status")
-        reranker = self._ensure_sense_reranker(load_now=False)
-        model_id = self.config.get("ai_reranker_model") or DEFAULT_RERANKER_REPO
         return {
-            "reranker_model": model_id,
-            "reranker_downloaded": reranker.is_downloaded(model_id),
-            "reranker_loaded": reranker.session is not None,
             "manga_ocr_loaded": manga_ocr_engine is not None,
             "manga_ocr_deferred": bool(manga_ocr_deferred),
             "slm_endpoint": self.config.get("ai_slm_endpoint", ""),
+            "slm_model": self.config.get("ai_slm_model", ""),
         }
-
-    @traced
-    async def download_ai_reranker(self, model_id: str = "") -> dict:
-        """Download the optional ONNX sense reranker into models/local_ai/."""
-        if getattr(sys, "frozen", False):
-            return await self._worker_call("download_ai_reranker", model_id)
-        target_id = (model_id or self.config.get("ai_reranker_model") or DEFAULT_RERANKER_REPO).strip()
-        reranker = self._ensure_sense_reranker(load_now=False)
-        try:
-            res = await asyncio.to_thread(reranker.download_model, target_id)
-            if self.config.get("ai_sense_rerank", False):
-                await asyncio.to_thread(reranker.load, target_id, clamp_threads(self.config.get("ai_cpu_threads", 2)))
-            return res
-        except Exception as e:
-            return {"downloaded": False, "error": str(e)}
 
     @traced
     async def explain_grammar_ai(
@@ -2182,16 +2103,14 @@ class Plugin:
         headword: str = "",
         glosses: list | None = None,
         grammar: dict | None = None,
+        mode: str = "word",
     ) -> dict:
-        """Explain grammar & nuance in context via configured local SLM or deterministic notes."""
+        """Explain grammar & nuance in context via configured AI endpoint or deterministic notes."""
         global slm_explainer
         if slm_explainer is None:
             slm_explainer = LocalSlmExplainer()
         endpoint = self.config.get("ai_slm_endpoint", "")
-        if not endpoint:
-            mgr = self._ensure_ollama_manager()
-            if await asyncio.to_thread(mgr.is_running):
-                endpoint = f"{mgr.base_url}/api/generate"
+        history = [h for h in getattr(self, "dialogue_history", []) if h != sentence][-4:]
         try:
             return await asyncio.to_thread(
                 slm_explainer.explain,
@@ -2202,43 +2121,27 @@ class Plugin:
                 glosses or [],
                 grammar,
                 endpoint,
-                self.config.get("ai_slm_model", "qwen3:0.6b"),
+                self.config.get("ai_slm_model", ""),
+                12.0,
+                self._get_api_key(),
+                history,
+                mode,
             )
         except ValueError as e:
             return {"explained": False, "text": "", "source": "error", "error": str(e)}
 
     @traced
-    async def get_ollama_status(self) -> dict:
-        """Return portable/local Ollama runtime and loaded model status."""
-        mgr = self._ensure_ollama_manager()
-        return await asyncio.to_thread(mgr.status)
-
-    @traced
-    async def install_ollama(self) -> dict:
-        """Download and extract portable Ollama CPU runtime into plugin settings."""
-        mgr = self._ensure_ollama_manager()
-        return await asyncio.to_thread(mgr.install_runtime)
-
-    @traced
-    async def start_and_load_ollama(self, model_name: str = "") -> dict:
-        """Launch local Ollama on 127.0.0.1:11434, pull if missing, and load model."""
-        mgr = self._ensure_ollama_manager()
-        target_model = (model_name or self.config.get("ai_slm_model") or "qwen3:0.6b").strip()
-        threads = clamp_threads(self.config.get("ai_cpu_threads", 2))
-        idle_s = int(self.config.get("ai_idle_unload_seconds", 120) or 0)
-        res = await asyncio.to_thread(mgr.start_and_load_model, target_model, threads, idle_s)
-        if res.get("success"):
-            await self.update_settings({
-                "ai_slm_endpoint": res.get("endpoint") or "http://127.0.0.1:11434/api/generate",
-                "ai_slm_model": target_model,
-            })
-        return res
-
-    @traced
-    async def stop_ollama(self) -> dict:
-        """Unload model / stop plugin-managed local Ollama server."""
-        mgr = self._ensure_ollama_manager()
-        return await asyncio.to_thread(mgr.stop)
+    async def list_ai_models(self, endpoint: str = "") -> dict:
+        """Fetch available model IDs from the configured AI endpoint."""
+        global slm_explainer
+        if slm_explainer is None:
+            slm_explainer = LocalSlmExplainer()
+        target_endpoint = (endpoint or self.config.get("ai_slm_endpoint", "")).strip()
+        return await asyncio.to_thread(
+            slm_explainer.list_models,
+            target_endpoint,
+            self._get_api_key(),
+        )
 
     # ════════════════════════════════════════════════════════════
     #  TRACKPAD REGION SELECTION (evdev)
@@ -2760,38 +2663,62 @@ class Plugin:
     #  SETTINGS
     # ════════════════════════════════════════════════════════════
 
+    def _secret_dir(self) -> str:
+        return getattr(self, "data_dir", "") or os.path.dirname(getattr(self, "config_path", "") or "")
+
+    def _get_api_key(self) -> str:
+        return load_secret_api_key(self._secret_dir())
+
     def _load_config(self):
-        """Load settings from config.json, merging with defaults."""
+        """Load settings from config.json, migrating any plaintext API key to 0600 secrets.json."""
         defaults_path = os.path.join(PLUGIN_DIR, "defaults", "config.json")
         defaults = {}
         if os.path.exists(defaults_path):
             with open(defaults_path, "r") as f:
                 defaults = json.load(f)
 
+        migrated = False
         if os.path.exists(self.config_path):
             try:
                 with open(self.config_path, "r") as f:
                     saved = json.load(f)
+                legacy_key = str(saved.pop("ai_slm_api_key", "") or "").strip()
+                if legacy_key:
+                    save_secret_api_key(self._secret_dir(), legacy_key)
+                    migrated = True
+                elif "ai_slm_api_key" in defaults:
+                    migrated = True
                 defaults.update(saved)
             except Exception as e:
                 decky.logger.error(f"Failed to load config: {e}")
 
+        defaults.pop("ai_slm_api_key", None)
         self.config = defaults
+        if migrated:
+            try:
+                with open(self.config_path, "w") as f:
+                    json.dump(self.config, f, indent=2)
+            except Exception as e:
+                decky.logger.warning(f"Failed to strip legacy key from config.json: {e}")
         decky.logger.info(f"Config loaded: {len(self.config)} keys")
 
     @traced
     async def get_settings(self) -> dict:
-        """Return current settings."""
-        return self.config
+        """Return current settings without exposing stored API secrets."""
+        return {**self.config, "ai_slm_api_key_set": bool(self._get_api_key())}
 
     @traced
     async def update_settings(self, settings: dict) -> dict:
-        """Update and persist settings."""
-        self.config.update(settings)
+        """Update and persist settings, storing any API key in 0600 secrets.json."""
+        cleaned = dict(settings)
+        if "ai_slm_api_key" in cleaned:
+            save_secret_api_key(self._secret_dir(), str(cleaned.pop("ai_slm_api_key") or ""))
+        cleaned.pop("ai_slm_api_key_set", None)
+        self.config.update(cleaned)
         try:
             with open(self.config_path, "w") as f:
                 json.dump(self.config, f, indent=2)
         except Exception as e:
             decky.logger.error(f"Failed to save config: {e}")
             raise
-        return self.config
+        return {**self.config, "ai_slm_api_key_set": bool(self._get_api_key())}

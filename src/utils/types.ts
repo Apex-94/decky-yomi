@@ -61,8 +61,6 @@ export interface WordResult {
   lookup: LookupResult | null;
   skipped: boolean;
   grammar?: GrammarInfo;
-  ai_reranked?: boolean;
-  ai_margin?: number;
 }
 
 /** Full pipeline result from capture_and_analyze */
@@ -110,32 +108,18 @@ export interface Settings {
   stable_capture?: boolean;
   ai_idle_unload_seconds?: number;
   ai_cpu_threads?: number;
-  ai_sense_rerank?: boolean;
-  ai_reranker_model?: string;
   ai_slm_endpoint?: string;
   ai_slm_model?: string;
+  ai_slm_api_key?: string;
+  ai_slm_api_key_set?: boolean;
 }
 
 /** Local AI model & memory runtime status */
 export interface AIStatus {
-  reranker_model: string;
-  reranker_downloaded: boolean;
-  reranker_loaded: boolean;
   manga_ocr_loaded: boolean;
   manga_ocr_deferred: boolean;
   slm_endpoint: string;
-}
-
-/** Local Ollama runtime and loaded model status */
-export interface OllamaStatus {
-  installed: boolean;
-  binary_path: string;
-  running: boolean;
-  managed: boolean;
-  installed_models: string[];
-  loaded_models: string[];
-  busy_message: string;
-  endpoint: string;
+  slm_model?: string;
 }
 
 /** Imported custom Yomitan dictionary metadata */
