@@ -14,7 +14,7 @@ import { call } from "../utils/diagnostics";
 import { openFilePicker, FileSelectionType, toaster } from "@decky/api";
 import { DownloadManager } from "./DownloadManager";
 import { shortcutManager, resolveRegionBox } from "../utils/shortcutManager";
-import type { AIStatus, CustomDictInfo, EngineStatus, OllamaStatus, Settings } from "../utils/types";
+import type { AIStatus, CustomDictInfo, EngineStatus, Settings } from "../utils/types";
 
 interface SettingsPanelProps {
   engineStatus?: EngineStatus | null;
@@ -36,13 +36,13 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
   const [customDicts, setCustomDicts] = useState<CustomDictInfo[]>([]);
   const [pinPreview, setPinPreview] = useState(false);
   const [aiStatus, setAiStatus] = useState<AIStatus | null>(null);
-  const [ollamaStatus, setOllamaStatus] = useState<OllamaStatus | null>(null);
-  const [ollamaBusy, setOllamaBusy] = useState(false);
   const [detectingRegion, setDetectingRegion] = useState(false);
-  const [downloadingReranker, setDownloadingReranker] = useState(false);
   const [aiActionStatus, setAiActionStatus] = useState<string | null>(null);
   const [slmEndpointDraft, setSlmEndpointDraft] = useState("");
-  const [slmModelDraft, setSlmModelDraft] = useState("qwen3:0.6b");
+  const [slmModelDraft, setSlmModelDraft] = useState("");
+  const [slmApiKeyDraft, setSlmApiKeyDraft] = useState("");
+  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [fetchingModels, setFetchingModels] = useState(false);
 
   const refreshCustomDicts = () => {
     call<[], CustomDictInfo[]>("get_custom_dicts")
@@ -53,9 +53,6 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
   const refreshAiStatus = () => {
     call<[], AIStatus>("get_ai_status")
       .then(setAiStatus)
-      .catch(() => {});
-    call<[], OllamaStatus>("get_ollama_status")
-      .then(setOllamaStatus)
       .catch(() => {});
     refreshCustomDicts();
   };
@@ -73,7 +70,8 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         clearTimeout(stallTimer);
         setSettings(loaded);
         setSlmEndpointDraft(loaded.ai_slm_endpoint ?? "");
-        setSlmModelDraft(loaded.ai_slm_model ?? "qwen3:0.6b");
+        setSlmModelDraft(loaded.ai_slm_model ?? "");
+        setSlmApiKeyDraft("");
       })
       .catch((e) => {
         settled = true;
@@ -693,7 +691,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         <PanelSectionRow>
           <SliderField
             label="Idle Model Unload"
-            description="Free optional MangaOCR / reranker RAM after inactivity (0 = keep loaded)"
+            description="Free optional MangaOCR RAM after inactivity (0 = keep loaded)"
             value={settings.ai_idle_unload_seconds ?? 120}
             min={0}
             max={300}
@@ -704,28 +702,9 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
           />
         </PanelSectionRow>
 
-        <PanelSectionRow>
-          <ToggleField
-            label="Experimental ONNX Sense Reranker"
-            description="Abstaining contextual sense tie-breaker (displays dictionary results immediately)"
-            checked={!!settings.ai_sense_rerank}
-            onChange={(v) => updateSetting("ai_sense_rerank", v)}
-          />
-        </PanelSectionRow>
-
         {aiStatus && (
           <PanelSectionRow>
             <div style={{ fontSize: "11px", opacity: 0.78, lineHeight: 1.45, width: "100%" }}>
-              <div>
-                Reranker ({aiStatus.reranker_model.split("/").pop()}):{" "}
-                <strong>
-                  {aiStatus.reranker_loaded
-                    ? "Loaded"
-                    : aiStatus.reranker_downloaded
-                    ? "Downloaded"
-                    : "Not Downloaded"}
-                </strong>
-              </div>
               <div>
                 MangaOCR RAM:{" "}
                 <strong>
@@ -743,53 +722,25 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         <PanelSectionRow>
           <ButtonItem
             layout="below"
-            disabled={downloadingReranker}
-            onClick={async () => {
-              setDownloadingReranker(true);
-              setAiActionStatus("Downloading ONNX reranker (~35 MB)...");
-              try {
-                const res = await call<[string], { downloaded: boolean; error?: string }>(
-                  "download_ai_reranker",
-                  settings.ai_reranker_model || ""
-                );
-                setAiActionStatus(
-                  res.downloaded
-                    ? "Sense reranker ready."
-                    : `Reranker download failed: ${res.error || "Unknown error"}`
-                );
-                refreshAiStatus();
-              } catch (e) {
-                setAiActionStatus("Reranker download failed: " + String(e));
-              }
-              setDownloadingReranker(false);
-            }}
-          >
-            {downloadingReranker ? "⏳ Downloading Reranker..." : "⬇️ Download Sense Reranker (~35 MB)"}
-          </ButtonItem>
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ButtonItem
-            layout="below"
             onClick={async () => {
               try {
                 await call<[], { unloaded: boolean }>("unload_ai_models");
-                setAiActionStatus("Unloaded optional AI models from RAM.");
+                setAiActionStatus("Unloaded optional OCR models from RAM.");
                 refreshAiStatus();
               } catch (e) {
                 setAiActionStatus("Unload failed: " + String(e));
               }
             }}
           >
-            🧹 Unload Optional AI Models Now
+            🧹 Unload Optional Models Now
           </ButtonItem>
         </PanelSectionRow>
 
         <PanelSectionRow>
           <TextField
-            label="Local SLM Endpoint (Loopback Only)"
-            description="Optional Ollama / llama.cpp URL for Explain in Context (127.0.0.1 or localhost)"
-            placeholder="http://127.0.0.1:11434/api/generate"
+            label="AI Endpoint URL"
+            description="OpenAI-compatible HTTPS URL (Gemini, Groq, OpenRouter) or local/LAN Ollama"
+            placeholder="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
             mustBeURL={false}
             value={slmEndpointDraft}
             onChange={(e) => setSlmEndpointDraft(e.target.value)}
@@ -804,121 +755,94 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
 
         <PanelSectionRow>
           <TextField
-            label="Local SLM Model Name"
-            placeholder="qwen3:0.6b"
+            label="AI Model Name"
+            placeholder="qwen/qwen3.8-27b"
             value={slmModelDraft}
             onChange={(e) => setSlmModelDraft(e.target.value)}
             onBlur={() => {
-              const trimmed = slmModelDraft.trim() || "qwen3:0.6b";
+              const trimmed = slmModelDraft.trim();
               setSlmModelDraft(trimmed);
-              if (trimmed !== (settings.ai_slm_model ?? "qwen3:0.6b")) {
+              if (trimmed !== (settings.ai_slm_model ?? "")) {
                 void updateSetting("ai_slm_model", trimmed);
               }
             }}
           />
         </PanelSectionRow>
 
-        {ollamaStatus && (
-          <PanelSectionRow>
-            <div style={{ fontSize: "11px", opacity: 0.8, lineHeight: 1.45, width: "100%" }}>
-              <div>
-                Ollama Runtime:{" "}
-                <strong>{ollamaStatus.installed ? "Installed" : "Not Installed"}</strong>
-                {" · "}
-                Server: <strong>{ollamaStatus.running ? "Running" : "Stopped"}</strong>
-              </div>
-              <div>
-                Loaded SLM:{" "}
-                <strong>
-                  {ollamaStatus.loaded_models.length > 0
-                    ? ollamaStatus.loaded_models.join(", ")
-                    : "None"}
-                </strong>
-              </div>
-            </div>
-          </PanelSectionRow>
-        )}
-
-        {!ollamaStatus?.installed && (
-          <PanelSectionRow>
-            <ButtonItem
-              layout="below"
-              disabled={ollamaBusy}
-              onClick={async () => {
-                setOllamaBusy(true);
-                setAiActionStatus("Downloading portable Ollama (~1.5 GB archive, CPU files extracted)...");
-                try {
-                  const res = await call<[], OllamaStatus & { error?: string }>("install_ollama");
-                  setOllamaStatus(res);
-                  setAiActionStatus(
-                    res.installed
-                      ? `Portable Ollama installed at ${res.binary_path}`
-                      : `Ollama install failed: ${res.error || "Unknown error"}`
-                  );
-                } catch (e) {
-                  setAiActionStatus("Ollama install failed: " + String(e));
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            disabled={fetchingModels}
+            onClick={async () => {
+              setFetchingModels(true);
+              setAiActionStatus("Fetching models from endpoint...");
+              try {
+                const res = await call<[string], { ok: boolean; models: string[]; error?: string }>(
+                  "list_ai_models",
+                  slmEndpointDraft.trim() || settings.ai_slm_endpoint || ""
+                );
+                if (res.ok && res.models.length > 0) {
+                  setAvailableModels(res.models);
+                  setAiActionStatus(`Loaded ${res.models.length} models.`);
+                } else {
+                  setAvailableModels([]);
+                  setAiActionStatus(res.error || "No models returned by endpoint.");
                 }
-                setOllamaBusy(false);
+              } catch (e) {
+                setAiActionStatus("Failed to fetch models: " + String(e));
+              }
+              setFetchingModels(false);
+            }}
+          >
+            {fetchingModels ? "⏳ Fetching Models..." : "🔄 Fetch Available Models"}
+          </ButtonItem>
+        </PanelSectionRow>
+
+        {availableModels.length > 0 && (
+          <PanelSectionRow>
+            <DropdownItem
+              label="Select Fetched Model"
+              rgOptions={availableModels.map((m) => ({ data: m, label: m }))}
+              selectedOption={slmModelDraft || availableModels[0]}
+              onChange={(opt) => {
+                const chosen = String(opt.data);
+                setSlmModelDraft(chosen);
+                void updateSetting("ai_slm_model", chosen);
               }}
-            >
-              {ollamaBusy ? "⏳ Installing Ollama..." : "⬇️ Install Local Ollama (Portable)"}
-            </ButtonItem>
+            />
           </PanelSectionRow>
         )}
 
         <PanelSectionRow>
-          <ButtonItem
-            layout="below"
-            disabled={ollamaBusy || !ollamaStatus?.installed}
-            onClick={async () => {
-              const targetModel = slmModelDraft.trim() || settings.ai_slm_model || "qwen3:0.6b";
-              setOllamaBusy(true);
-              setAiActionStatus(`Starting Ollama & loading ${targetModel} (pulls once if needed)...`);
-              try {
-                const res = await call<[string], OllamaStatus & { success?: boolean; error?: string }>(
-                  "start_and_load_ollama",
-                  targetModel
-                );
-                setOllamaStatus(res);
-                if (res.success) {
-                  const ep = res.endpoint || "http://127.0.0.1:11434/api/generate";
-                  setSlmEndpointDraft(ep);
-                  setSettings((prev) =>
-                    prev ? { ...prev, ai_slm_endpoint: ep, ai_slm_model: targetModel } : prev
-                  );
-                  setAiActionStatus(`Ollama running with ${targetModel} loaded.`);
-                  refreshAiStatus();
-                } else {
-                  setAiActionStatus(`Could not load Ollama model: ${res.error || "Unknown error"}`);
-                }
-              } catch (e) {
-                setAiActionStatus("Failed to launch Ollama: " + String(e));
+          <TextField
+            label={settings.ai_slm_api_key_set ? "API Key (Stored Securely)" : "API Key (Optional)"}
+            description="Saved to owner-only secrets.json (0600), never in config.json"
+            placeholder={settings.ai_slm_api_key_set ? "•••••••• (enter new key to replace)" : "AIza... or gsk_... or sk-or-..."}
+            bIsPassword={true}
+            value={slmApiKeyDraft}
+            onChange={(e) => setSlmApiKeyDraft(e.target.value)}
+            onBlur={() => {
+              const trimmed = slmApiKeyDraft.trim();
+              if (trimmed) {
+                setSlmApiKeyDraft("");
+                void updateSetting("ai_slm_api_key", trimmed);
+                setAiActionStatus("API key saved securely.");
               }
-              setOllamaBusy(false);
             }}
-          >
-            {ollamaBusy ? "⏳ Starting & Loading Model..." : "🚀 Launch Ollama & Load Model"}
-          </ButtonItem>
+          />
         </PanelSectionRow>
 
-        {ollamaStatus?.running && (
+        {settings.ai_slm_api_key_set && (
           <PanelSectionRow>
             <ButtonItem
               layout="below"
-              disabled={ollamaBusy}
-              onClick={async () => {
-                setOllamaBusy(true);
-                try {
-                  const res = await call<[], OllamaStatus>("stop_ollama");
-                  setOllamaStatus(res);
-                  setAiActionStatus("Stopped local Ollama server and freed model RAM.");
-                } catch (e) {
-                  setAiActionStatus("Failed to stop Ollama: " + String(e));
-                }
-                setOllamaBusy(false);
+              onClick={() => {
+                setSlmApiKeyDraft("");
+                void updateSetting("ai_slm_api_key", "");
+                setAiActionStatus("Stored API key cleared.");
               }}
             >
-              ⏹️ Stop Ollama & Free RAM
+              🗑️ Clear Stored API Key
             </ButtonItem>
           </PanelSectionRow>
         )}
