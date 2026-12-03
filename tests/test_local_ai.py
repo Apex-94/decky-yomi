@@ -312,8 +312,9 @@ class LocalAITests(unittest.TestCase):
         self.assertEqual(captured["auth"], "Bearer test-key")
         user_prompt = captured["body"]["messages"][1]["content"]
         self.assertIn("どこ行ったの？", user_prompt)
+        self.assertIn("from the beginning to the end of the sentence", user_prompt)
         self.assertIn("Never use romaji", user_prompt)
-        self.assertEqual(captured["body"]["max_tokens"], 450)
+        self.assertEqual(captured["body"]["max_tokens"], 900)
 
         models_openai = explainer.list_models(f"http://127.0.0.1:{port}/v1/chat/completions", api_key="test-key")
         self.assertTrue(models_openai["ok"])
