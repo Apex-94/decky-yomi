@@ -2122,7 +2122,7 @@ class Plugin:
                 grammar,
                 endpoint,
                 self.config.get("ai_slm_model", ""),
-                12.0,
+                25.0 if mode == "sentence" else 12.0,
                 self._get_api_key(),
                 history,
                 mode,
