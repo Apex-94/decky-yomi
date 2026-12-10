@@ -18,6 +18,7 @@ import urllib.request
 import hashlib
 import zipfile
 import gc
+from typing import Optional
 
 # Add plugin directory and vendored modules to path before importing submodules
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -39,6 +40,19 @@ from backend.local_ai import (
     load_secret_api_key,
     save_secret_api_key,
     select_dialogue_region,
+)
+from backend.post_ocr import (
+    DakutenMicroCNN,
+    DialogueROICache,
+    KenLMJointReranker,
+    apply_post_ocr_corrections,
+    enhance_faint_line_clahe,
+    filter_hud_and_ui_boxes,
+    is_vertical_layout,
+    join_ocr_lines_with_chars,
+    recover_dakuten_2x,
+    run_meiki_with_topk,
+    strip_trailing_cursor_artifact,
 )
 
 try:
@@ -76,6 +90,8 @@ dictionary_engine = None
 slm_explainer = None
 last_manga_ocr_used = 0.0
 manga_ocr_deferred = False
+kenlm_reranker = None
+dakuten_micro_cnn = None
 
 GET_PIP_URL = "https://raw.githubusercontent.com/pypa/get-pip/8c427468071b5d15717839ffd76c53a96df8b703/public/get-pip.py"
 GET_PIP_SHA256 = "356e0d0de21cdc348c3394084d90939b85e4246c4d14c76aee6ca4f46646ea98"
@@ -541,13 +557,18 @@ class Plugin:
 
     @traced
     async def unload_ai_models(self) -> dict:
-        """Explicitly free optional heavy models (lazy MangaOcr)."""
-        global manga_ocr_engine, manga_ocr_deferred
+        """Explicitly free optional heavy models (lazy MangaOcr & cached post-OCR models)."""
+        global manga_ocr_engine, manga_ocr_deferred, kenlm_reranker, dakuten_micro_cnn
         if getattr(sys, "frozen", False):
             return await self._worker_call("unload_ai_models")
         if manga_ocr_engine is not None and self.config.get("ocr_engine", "meikiocr") != "manga_ocr":
             manga_ocr_engine = None
             manga_ocr_deferred = self._is_module_available("manga_ocr")
+        if kenlm_reranker is not None:
+            if getattr(kenlm_reranker, "_ngram_lm", None) is not None:
+                kenlm_reranker._ngram_lm.close()
+            kenlm_reranker = None
+        dakuten_micro_cnn = None
         gc.collect()
         return {"unloaded": True}
 
@@ -595,6 +616,38 @@ class Plugin:
         has_cc = bool(shutil.which("gcc") or shutil.which("cc"))
         return has_cc and os.path.exists("/usr/include/linux/input.h")
 
+    def _resolve_model_asset(self, config_key: str, candidates: tuple[str, ...]) -> str:
+        explicit = (self.config.get(config_key, "") or "").strip()
+        if explicit and os.path.exists(explicit):
+            return explicit
+        for cand in candidates:
+            p_cand = os.path.join(self.data_dir, "models", cand)
+            if os.path.exists(p_cand):
+                return p_cand
+        return ""
+
+    def _post_ocr_models_status(self) -> dict:
+        lm_path = self._resolve_model_asset("kenlm_model_path", ("ja_dialogue.klm", "ja_dialogue_lm.db"))
+        cnn_path = self._resolve_model_asset("dakuten_cnn_model_path", ("dakuten_cnn.onnx", "dakuten_cnn.npz"))
+        lm_ready = bool(lm_path)
+        cnn_ready = bool(cnn_path)
+        can_build_lm = self._is_module_available("fugashi") and self._is_module_available("unidic_lite")
+        can_build_cnn = (
+            self._is_module_available("torch")
+            and self._is_module_available("numpy")
+            and self._is_module_available("PIL")
+        )
+        return {
+            "ready": lm_ready and cnn_ready,
+            "lm_ready": lm_ready,
+            "cnn_ready": cnn_ready,
+            "lm_path": lm_path,
+            "cnn_path": cnn_path,
+            "can_build": can_build_lm and can_build_cnn,
+            "can_build_lm": can_build_lm,
+            "can_build_cnn": can_build_cnn,
+        }
+
     @traced
     async def get_components_status(self) -> dict:
         """Return detailed status for all downloadable components."""
@@ -619,6 +672,7 @@ class Plugin:
         return {
             "components": components_list,
             "all_installed": all_installed,
+            "post_ocr_models": self._post_ocr_models_status(),
             "install_dir": self.py_modules_dir,
             "installing": self.install_state["status"] == "installing",
             "install_progress": self.install_state,
@@ -628,10 +682,28 @@ class Plugin:
     async def start_install(self, component_id: str = "all") -> dict:
         """
         Trigger package download & installation directly from the UI.
-        component_id can be 'all' or one of 'dictionary', 'segmentation', 'ocr', 'input'.
+        component_id can be 'all', 'post_ocr_models', or one of 'dictionary', 'segmentation', 'ocr', 'input'.
         """
         if self.install_state["status"] == "installing":
             return {"started": False, "error": "Installation already in progress"}
+
+        post_status = self._post_ocr_models_status()
+        if component_id == "post_ocr_models":
+            if not post_status["can_build"]:
+                return {
+                    "started": False,
+                    "error": "Install Tokenizer (MeCab) and Japanese OCR Engines first before building post-OCR models.",
+                }
+            self.install_state = {
+                "status": "installing",
+                "component": "post_ocr_models",
+                "current_step": "Preparing post-OCR model builder...",
+                "percent": 5,
+                "logs": [f"Target: {os.path.join(self.data_dir, 'models')}"],
+                "error": None,
+            }
+            asyncio.create_task(self._run_post_ocr_build_task(force=bool(post_status["ready"])))
+            return {"started": True, "component": "post_ocr_models"}
 
         selected_ids = []
         packages = []
@@ -648,6 +720,17 @@ class Plugin:
                 selected_ids.append(c_id)
                 packages.extend(c["packages"])
             if not packages:
+                if not post_status["ready"] and post_status["can_build"]:
+                    self.install_state = {
+                        "status": "installing",
+                        "component": "post_ocr_models",
+                        "current_step": "Building post-OCR dakuten models...",
+                        "percent": 5,
+                        "logs": [f"Target: {os.path.join(self.data_dir, 'models')}"],
+                        "error": None,
+                    }
+                    asyncio.create_task(self._run_post_ocr_build_task(force=False))
+                    return {"started": True, "component": "post_ocr_models"}
                 return {"started": False, "error": "All components are already installed!"}
         elif component_id in COMPONENTS:
             if component_id == "input" and not self._can_build_evdev():
@@ -920,7 +1003,7 @@ class Plugin:
             self.install_process = None
 
             if proc.returncode == 0:
-                self.install_state["percent"] = 96
+                self.install_state["percent"] = 82 if component_id == "all" else 96
                 self.install_state["current_step"] = "Reloading engines into memory..."
                 decky.logger.info("Decky Yomi: Pip completed. Reloading engines...")
 
@@ -937,21 +1020,140 @@ class Plugin:
                 failed = [key for key in required if key in readiness and not readiness[key]]
                 if failed:
                     raise RuntimeError("Installed packages but engines failed to load: " + ", ".join(failed))
+
+                if component_id == "all":
+                    post_status = self._post_ocr_models_status()
+                    if not post_status["ready"] and post_status["can_build"]:
+                        ok, err_msg = await self._run_post_ocr_build_subprocess(
+                            force=False, base_pct=84, max_pct=98
+                        )
+                        if ok:
+                            await self.unload_ai_models()
+                        elif self.install_state.get("error") == "Cancelled by user":
+                            return
+                        else:
+                            warn = f"Warning: Post-OCR model build skipped ({err_msg}); core OCR is ready."
+                            self.install_state["logs"].append(warn)
+                            decky.logger.warning(f"Decky Yomi: {warn}")
+
                 self.install_state["percent"] = 100
                 self.install_state["status"] = "completed"
                 self.install_state["current_step"] = "All components ready to use!"
                 decky.logger.info("Decky Yomi: In-UI download completed successfully!")
             else:
-                self.install_state["status"] = "error"
-                self.install_state["error"] = f"pip exited with code {proc.returncode}"
-                self.install_state["current_step"] = "Installation failed. Check logs."
-                decky.logger.error(f"Decky Yomi: pip failed with rc={proc.returncode}")
+                if self.install_state.get("error") != "Cancelled by user":
+                    self.install_state["status"] = "error"
+                    self.install_state["error"] = f"pip exited with code {proc.returncode}"
+                    self.install_state["current_step"] = "Installation failed. Check logs."
+                    decky.logger.error(f"Decky Yomi: pip failed with rc={proc.returncode}")
 
         except Exception as e:
-            self.install_state["status"] = "error"
-            self.install_state["error"] = str(e)
-            self.install_state["current_step"] = f"Error: {e}"
-            decky.logger.error(f"Decky Yomi: In-UI install exception: {e}")
+            if self.install_state.get("error") != "Cancelled by user":
+                self.install_state["status"] = "error"
+                self.install_state["error"] = str(e)
+                self.install_state["current_step"] = f"Error: {e}"
+                decky.logger.error(f"Decky Yomi: In-UI install exception: {e}")
+
+    async def _run_post_ocr_build_subprocess(
+        self,
+        force: bool = False,
+        base_pct: int = 10,
+        max_pct: int = 96,
+    ) -> tuple[bool, str]:
+        """Run backend/model_builder.py in isolated system Python and stream progress."""
+        python, env = self._installer_runtime()
+        builder_script = os.path.join(BACKEND_DIR, "model_builder.py")
+        threads = clamp_threads(self.config.get("ai_cpu_threads", 2))
+        cmd = [
+            python,
+            "-I",
+            builder_script,
+            "--py-modules", self.py_modules_dir,
+            "--data-dir", self.data_dir,
+            "--build", "all",
+            "--threads", str(threads),
+        ]
+        if force:
+            cmd.append("--force")
+
+        self.install_state["current_step"] = "Building post-OCR dakuten models..."
+        self.install_state["percent"] = base_pct
+        self.install_state["logs"].append(f"Command: {' '.join(cmd)}")
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        self.install_process = proc
+        span = max(1, max_pct - base_pct)
+        mid_pct = base_pct + span // 2
+
+        while True:
+            line_bytes = await proc.stdout.readline()
+            if not line_bytes:
+                break
+            line = line_bytes.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            self._diagnostic("installer.output", "model_builder", message=line[:4000])
+            self.install_state["logs"].append(line)
+            if len(self.install_state["logs"]) > 50:
+                self.install_state["logs"].pop(0)
+            if "Downloading Tatoeba" in line:
+                self.install_state["current_step"] = "Downloading Tatoeba corpus (3.4 MB)..."
+                self.install_state["percent"] = base_pct + max(1, span // 10)
+            elif "Tokenizing" in line:
+                self.install_state["current_step"] = "Building 4-gram dialogue LM..."
+                self.install_state["percent"] = base_pct + max(2, span // 4)
+            elif "Trained LM" in line:
+                self.install_state["current_step"] = "4-gram LM ready! Preparing Micro-CNN..."
+                self.install_state["percent"] = mid_pct
+            elif "Epoch " in line:
+                ep_label = line.split(":", 1)[0].strip()
+                self.install_state["current_step"] = f"Training Dakuten Micro-CNN ({ep_label})..."
+                try:
+                    ep_num = int(ep_label.replace("Epoch", "").strip().split("/")[0])
+                    ep_tot = max(1, int(ep_label.split("/")[1]))
+                    self.install_state["percent"] = min(
+                        max_pct - 1, mid_pct + int(((ep_num / ep_tot) * (max_pct - mid_pct)))
+                    )
+                except Exception:
+                    pass
+            elif "Saved Dakuten Micro-CNN" in line:
+                self.install_state["current_step"] = "Dakuten Micro-CNN saved!"
+                self.install_state["percent"] = max_pct
+
+        await proc.wait()
+        self.install_process = None
+        if proc.returncode == 0:
+            return True, ""
+        tail = self.install_state["logs"][-1] if self.install_state["logs"] else f"rc={proc.returncode}"
+        return False, f"model_builder exited with code {proc.returncode}: {tail}"
+
+    @traced
+    async def _run_post_ocr_build_task(self, force: bool = False):
+        """Background task for building post-OCR LM and Dakuten Micro-CNN models."""
+        try:
+            ok, err_msg = await self._run_post_ocr_build_subprocess(force=force, base_pct=10, max_pct=96)
+            if ok:
+                await self.unload_ai_models()
+                self.install_state["percent"] = 100
+                self.install_state["status"] = "completed"
+                self.install_state["current_step"] = "Post-OCR models built and ready!"
+                decky.logger.info("Decky Yomi: Post-OCR models built successfully!")
+            elif self.install_state.get("error") != "Cancelled by user":
+                self.install_state["status"] = "error"
+                self.install_state["error"] = err_msg
+                self.install_state["current_step"] = "Model build failed. Check logs."
+                decky.logger.error(f"Decky Yomi: Post-OCR model build failed: {err_msg}")
+        except Exception as e:
+            if self.install_state.get("error") != "Cancelled by user":
+                self.install_state["status"] = "error"
+                self.install_state["error"] = str(e)
+                self.install_state["current_step"] = f"Error: {e}"
+                decky.logger.error(f"Decky Yomi: Post-OCR model build exception: {e}")
 
     @traced
     async def get_install_progress(self) -> dict:
