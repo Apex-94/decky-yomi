@@ -1,0 +1,650 @@
+"""Generic game engine detection and reversible live-hook management via /proc.
+
+Inspects a running Steam game (`SteamLaunch AppId=<app_id>`) and its child
+processes to identify the underlying engine (Ren'Py, Unity, RPG Maker,
+Proton/Wine, RetroArch, Godot, or native) and attach reversible live dialogue
+hooks where supported.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import os
+from pathlib import Path
+import re
+import socket
+from typing import Any, Optional
+
+MANAGED_HOOK_MARKER = "# DECKY_YOMI_MANAGED_HOOK"
+HOOK_FILENAME = "yomi_live_hook.rpy"
+
+# Python 2.7 (Ren'Py 6/7) + Python 3.x (Ren'Py 8) compatible live dialogue hook.
+# Tries the private Unix socket first, then falls back to Decky Yomi's loopback
+# HTTP bridge (127.0.0.1:8767) so sandboxed pressure-vessel games work too.
+RENPY_HOOK_SOURCE = """# DECKY_YOMI_MANAGED_HOOK
+# Managed automatically by Decky Yomi while Live Dialogue is enabled.
+init -999 python:
+    import json
+    import os
+    import re
+    import socket
+    import threading
+    import time
+
+    try:
+        import http.client as _yomi_httplib
+    except ImportError:
+        import httplib as _yomi_httplib
+
+    _YOMI_APP_ID = __APP_ID_JSON__
+    _YOMI_SOCK = __SOCK_PATH_JSON__
+    _YOMI_BRIDGE_HOST = "127.0.0.1"
+    _YOMI_BRIDGE_PORT = __BRIDGE_PORT__
+    _YOMI_TAG_RE = re.compile(r"\\{[^}]*\\}")
+
+    def _yomi_to_text(val):
+        if val is None:
+            return ""
+        try:
+            unicode_type = unicode
+        except NameError:
+            unicode_type = str
+        if isinstance(val, unicode_type):
+            return val
+        if isinstance(val, bytes):
+            return val.decode("utf-8", "replace")
+        try:
+            return unicode_type(val)
+        except Exception:
+            return ""
+
+    def _yomi_clean_tags(text):
+        text = _yomi_to_text(text)
+        if not text:
+            return ""
+        return _YOMI_TAG_RE.sub("", text).replace("{{", "{").replace("}}", "}")
+
+    class _YomiRenpyPublisher(object):
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.sock = None
+            self.seq = 0
+            self.state = "cleared"
+            self.text = ""
+            self.started = False
+
+        def _ensure_thread(self):
+            if self.started:
+                return
+            self.started = True
+            t = threading.Thread(target=self._heartbeat_loop)
+            t.daemon = True
+            t.start()
+
+        def _send_http_fallback(self, payload):
+            try:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                conn = _yomi_httplib.HTTPConnection(_YOMI_BRIDGE_HOST, _YOMI_BRIDGE_PORT, timeout=0.8)
+                conn.request("POST", "/push", body=body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                return 200 <= resp.status < 300
+            except Exception:
+                return False
+
+        def _send_unlocked(self, state, text=""):
+            if not _YOMI_APP_ID:
+                return
+            payload = {"seq": self.seq, "state": state}
+            if state == "visible":
+                payload["text"] = text
+            try:
+                if self.sock is None:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(0.8)
+                    s.connect(_YOMI_SOCK)
+                    self.sock = s
+                    self.seq = 0
+                    payload["seq"] = 0
+                raw = (json.dumps(payload, ensure_ascii=False) + "\\n").encode("utf-8")
+                self.sock.sendall(raw)
+                self.seq += 1
+                return
+            except Exception:
+                if self.sock is not None:
+                    try:
+                        self.sock.close()
+                    except Exception:
+                        pass
+                    self.sock = None
+            if self._send_http_fallback({"state": state, "text": text}):
+                self.seq += 1
+
+        def _heartbeat_loop(self):
+            while True:
+                time.sleep(1.0)
+                with self.lock:
+                    if self.state in ("visible", "partial", "cleared"):
+                        self._send_unlocked(self.state, self.text)
+
+        def publish(self, state, text=""):
+            self._ensure_thread()
+            with self.lock:
+                self.state = state
+                self.text = text if state == "visible" else ""
+                self._send_unlocked(self.state, self.text)
+
+    def _yomi_get_config(name, default=None):
+        try:
+            return getattr(config, name)
+        except Exception:
+            return default
+
+    _yomi_pub = _YomiRenpyPublisher()
+    _yomi_current_text = ""
+    _yomi_prev_filter = _yomi_get_config("say_menu_text_filter", None)
+
+    def _yomi_text_filter(s):
+        global _yomi_current_text
+        if _yomi_prev_filter is not None:
+            s = _yomi_prev_filter(s)
+        cleaned = _yomi_clean_tags(s)
+        if cleaned.strip():
+            _yomi_current_text = cleaned
+        return s
+
+    try:
+        config.say_menu_text_filter = _yomi_text_filter
+    except Exception:
+        pass
+
+    def _yomi_char_callback(event, interact=True, **kwargs):
+        global _yomi_current_text
+        if not interact:
+            return
+        if event == "show":
+            what = kwargs.get("what")
+            if what is None:
+                try:
+                    what = getattr(renpy.store, "_last_say_what", None)
+                except Exception:
+                    what = None
+            cleaned = _yomi_clean_tags(what)
+            if cleaned.strip():
+                _yomi_current_text = cleaned
+            _yomi_pub.publish("partial")
+        elif event == "slow_done":
+            if not _yomi_current_text.strip():
+                try:
+                    what = getattr(renpy.store, "_last_say_what", None)
+                except Exception:
+                    what = None
+                _yomi_current_text = _yomi_clean_tags(what)
+            if _yomi_current_text.strip():
+                _yomi_pub.publish("visible", _yomi_current_text)
+        elif event == "end":
+            _yomi_current_text = ""
+            _yomi_pub.publish("cleared")
+
+    _cb_list = _yomi_get_config("character_callbacks", None)
+    if _cb_list is None:
+        _cb_list = _yomi_get_config("all_character_callbacks", None)
+    if _cb_list is not None and _yomi_char_callback not in _cb_list:
+        _cb_list.append(_yomi_char_callback)
+"""
+
+
+@dataclass
+class DetectedGameEngine:
+    app_id: str
+    running: bool = False
+    engine: str = "unknown"
+    engine_detail: str = "Not detected (OCR fallback)"
+    game_pid: int = 0
+    game_dir: str = ""
+    exe_path: str = ""
+    compat_data_path: str = ""
+    proton_wine_bin: str = ""
+    pe_arch: str = ""
+    hook_supported: bool = False
+    hook_installed: bool = False
+    hook_path: str = ""
+    needs_restart: bool = False
+    anti_cheat_detected: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _read_proc_cmdline(pid_dir: Path) -> list[str]:
+    try:
+        raw = (pid_dir / "cmdline").read_bytes()
+    except OSError:
+        return []
+    if not raw:
+        return []
+    return [part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part]
+
+
+def _read_proc_stat_ppid(pid_dir: Path) -> Optional[int]:
+    try:
+        text = (pid_dir / "stat").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    rparen = text.rfind(")")
+    if rparen == -1:
+        return None
+    parts = text[rparen + 2 :].split()
+    if len(parts) < 2:
+        return None
+    try:
+        return int(parts[1])
+    except ValueError:
+        return None
+
+
+def _read_proc_maps(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/maps").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
+def _read_proc_environ(pid: int) -> dict[str, str]:
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return {}
+    env: dict[str, str] = {}
+    for entry in raw.split(b"\x00"):
+        if not entry:
+            continue
+        k, _, v = entry.decode("utf-8", errors="ignore").partition("=")
+        if k:
+            env[k] = v
+    return env
+
+
+def _collect_steam_app_procs(app_id: str, proc_root: Path = Path("/proc")) -> tuple[list[tuple[int, list[str]]], Optional[int]]:
+    """Return all (pid, cmdline) processes belonging to SteamLaunch AppId=<app_id>."""
+    if not app_id or not app_id.isdecimal():
+        return [], None
+
+    children: dict[int, list[int]] = {}
+    cmdlines: dict[int, list[str]] = {}
+    root_pids: list[int] = []
+    marker = f"AppId={app_id}"
+
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        cmd = _read_proc_cmdline(entry)
+        if not cmd:
+            continue
+        cmdlines[pid] = cmd
+        ppid = _read_proc_stat_ppid(entry)
+        if ppid is not None:
+            children.setdefault(ppid, []).append(pid)
+        joined = " ".join(cmd)
+        if marker in joined and ("reaper" in cmd[0] or "SteamLaunch" in joined):
+            root_pids.append(pid)
+
+    if not root_pids:
+        return [], None
+
+    # Walk descendants of the reaper / SteamLaunch root
+    visited: set[int] = set()
+    queue = list(root_pids)
+    tree: list[tuple[int, list[str]]] = []
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited:
+            continue
+        visited.add(cur)
+        if cur in cmdlines:
+            tree.append((cur, cmdlines[cur]))
+        for child in children.get(cur, ()):
+            if child not in visited:
+                queue.append(child)
+    return tree, root_pids[0]
+
+
+def _detect_pe_arch(exe_path: str) -> str:
+    """Return 'x86' or 'x64' for a Windows PE binary, or '' if unknown."""
+    if not exe_path:
+        return ""
+    try:
+        with open(exe_path, "rb") as f:
+            dos = f.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                return ""
+            pe_offset = int.from_bytes(dos[60:64], "little")
+            f.seek(pe_offset)
+            pe_hdr = f.read(6)
+            if len(pe_hdr) < 6 or pe_hdr[:4] != b"PE\x00\x00":
+                return ""
+            machine = int.from_bytes(pe_hdr[4:6], "little")
+            if machine == 0x014C:
+                return "x86"
+            if machine == 0x8664:
+                return "x64"
+    except OSError:
+        return ""
+    return ""
+
+
+_PROTON_WRAPPER_NAMES = frozenset({
+    "reaper",
+    "steam-launch-wrapper",
+    "_v2-entry-point",
+    "srt-bwrap",
+    "pv-adverb",
+    "steam-runtime-launch-client",
+    "steam-runtime-supervisor",
+    "wineserver",
+    "steam.exe",
+    "wineboot.exe",
+    "services.exe",
+    "winedevice.exe",
+    "plugplay.exe",
+    "svchost.exe",
+    "rpcss.exe",
+    "explorer.exe",
+    "tabtip.exe",
+    "conhost.exe",
+    "start.exe",
+    "lunacli32.exe",
+    "lunacli64.exe",
+    "textractorcli.exe",
+})
+
+_ANTI_CHEAT_MARKERS = (
+    ("EasyAntiCheat", "EasyAntiCheat"),
+    ("EasyAntiCheat_EOS", "EasyAntiCheat"),
+    ("BattlEye", "BattlEye"),
+    ("BEService", "BattlEye"),
+    ("XIGNCODE", "XIGNCODE"),
+    ("GameGuard", "nProtect GameGuard"),
+    ("vgc.exe", "Vanguard"),
+)
+
+
+def _is_proton_wrapper_cmd(cmd: list[str]) -> bool:
+    if not cmd:
+        return True
+    base = cmd[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if base in _PROTON_WRAPPER_NAMES:
+        return True
+    if base.startswith("python") and any(a == "proton" or a.endswith("/proton") for a in cmd[1:]):
+        return True
+    return False
+
+
+def _has_live_proton_game_process(tree: list[tuple[int, list[str]]]) -> bool:
+    for _, cmd in tree:
+        if _is_proton_wrapper_cmd(cmd):
+            continue
+        if any(".exe" in part.lower() for part in cmd):
+            return True
+    return False
+
+
+def _detect_anti_cheat(tree: list[tuple[int, list[str]]], game_dir: str) -> str:
+    cmd_blob = " ".join(" ".join(cmd) for _, cmd in tree).lower()
+    for marker, label in _ANTI_CHEAT_MARKERS:
+        if marker.lower() in cmd_blob:
+            return label
+    if game_dir:
+        gdir = Path(game_dir)
+        for marker, label in _ANTI_CHEAT_MARKERS:
+            if (gdir / marker).exists():
+                return label
+    return ""
+
+
+def _extract_proton_paths(tree: list[tuple[int, list[str]]], pe_arch: str = "") -> tuple[str, str]:
+    """Find (proton_wine_bin, host_exe_path) from a Proton launch tree."""
+    proton_root: Optional[Path] = None
+    host_exe = ""
+    for _, cmd in tree:
+        for arg in cmd:
+            if proton_root is None and (arg.endswith("/proton") or arg == "proton"):
+                p = Path(arg).parent
+                if p.exists():
+                    proton_root = p
+            if not host_exe and arg.lower().endswith(".exe") and Path(arg).exists():
+                host_exe = arg
+
+    if not pe_arch and host_exe:
+        pe_arch = _detect_pe_arch(host_exe)
+
+    proton_wine = ""
+    if proton_root is not None:
+        rel_candidates = (
+            ("files/bin/wine64", "dist/bin/wine64", "files/bin/wine", "dist/bin/wine", "bin/wine")
+            if pe_arch == "x64"
+            else ("files/bin/wine", "dist/bin/wine", "bin/wine")
+        )
+        for rel in rel_candidates:
+            candidate = proton_root / rel
+            if candidate.exists():
+                proton_wine = str(candidate)
+                break
+    return proton_wine, host_exe
+
+
+def _extract_game_paths(tree: list[tuple[int, list[str]]]) -> tuple[int, str, str]:
+    """Identify the leaf game PID, executable path, and game directory."""
+    ignore_tokens = (
+        "steam-runtime",
+        "srt-bwrap",
+        "pv-adverb",
+        "reaper",
+        "steam-launch-wrapper",
+        "_v2-entry-point",
+        "pressure-vessel",
+    )
+    best_pid = 0
+    best_exe = ""
+    best_dir = ""
+
+    for pid, cmd in reversed(tree):
+        if not cmd:
+            continue
+        exe = cmd[0]
+        if any(tok in exe for tok in ignore_tokens):
+            # Look inside cmd args for game launch path (.sh / .exe / .py)
+            for arg in reversed(cmd[1:]):
+                if arg.startswith("-") or arg in ("--",):
+                    continue
+                if Path(arg).exists():
+                    p = Path(arg)
+                    best_pid = best_pid or pid
+                    best_exe = str(p)
+                    best_dir = str(p.parent)
+                    break
+            if best_dir:
+                break
+            continue
+
+        best_pid = pid
+        best_exe = exe
+        # Ren'Py launches `<dir>/lib/linux-x86_64/<Game> -EO <dir>/<Game>.py`
+        py_arg = next((a for a in cmd[1:] if a.endswith(".py") and Path(a).exists()), "")
+        if py_arg:
+            best_dir = str(Path(py_arg).parent)
+        else:
+            p = Path(exe)
+            if p.parent.name in ("linux-x86_64", "linux-i686") and p.parent.parent.name == "lib":
+                best_dir = str(p.parent.parent.parent)
+            elif p.exists():
+                best_dir = str(p.parent)
+        if best_dir:
+            break
+
+    return best_pid, best_exe, best_dir
+
+
+def _probe_retroarch_udp(host: str = "127.0.0.1", port: int = 55355) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(0.12)
+        try:
+            sock.sendto(b"VERSION\n", (host, port))
+            data, _ = sock.recvfrom(256)
+            return bool(data.strip())
+        except OSError:
+            return False
+
+
+def detect_game_engine(app_id: str, proc_root: Path = Path("/proc")) -> DetectedGameEngine:
+    """Detect the engine and paths for a running Steam game."""
+    info = DetectedGameEngine(app_id=app_id)
+    tree, _ = _collect_steam_app_procs(app_id, proc_root=proc_root)
+    if not tree:
+        return info
+
+    info.running = True
+    game_pid, exe_path, game_dir = _extract_game_paths(tree)
+    info.game_pid = game_pid
+    info.exe_path = exe_path
+    info.game_dir = game_dir
+
+    env = _read_proc_environ(game_pid) if game_pid else {}
+    info.compat_data_path = env.get("STEAM_COMPAT_DATA_PATH", "")
+
+    cmd_blob = " ".join(" ".join(cmd) for _, cmd in tree).lower()
+    maps_blob = _read_proc_maps(game_pid).lower() if game_pid else ""
+    gdir = Path(game_dir) if game_dir else None
+
+    # 1. Ren'Py
+    if gdir and (gdir / "renpy").is_dir() and (gdir / "game").is_dir():
+        hook_file = gdir / "game" / HOOK_FILENAME
+        info.engine = "renpy"
+        info.engine_detail = "Ren'Py (auto-hook supported)"
+        info.hook_supported = True
+        info.hook_path = str(hook_file)
+        info.hook_installed = hook_file.exists()
+        return info
+
+    # 2. RetroArch
+    if "retroarch" in cmd_blob or "retroarch" in exe_path.lower():
+        udp_ok = _probe_retroarch_udp()
+        info.engine = "retroarch"
+        info.engine_detail = "RetroArch (UDP ready)" if udp_ok else "RetroArch (enable network_cmd_enable)"
+        info.hook_supported = udp_ok
+        return info
+
+    # 3. Unity (native or Proton)
+    if (
+        "unityplayer" in maps_blob
+        or "gameassembly" in maps_blob
+        or (gdir and ((gdir / "UnityPlayer.dll").exists() or (gdir / "GameAssembly.so").exists()))
+    ):
+        backend = "IL2CPP" if ("gameassembly" in maps_blob or (gdir and (gdir / "GameAssembly.so").exists())) else "Mono"
+        info.engine = "unity"
+        info.engine_detail = f"Unity ({backend}) — bridge ready on :8767"
+        return info
+
+    # 4. RPG Maker MV/MZ (NW.js)
+    if gdir and ((gdir / "www" / "data").is_dir() or ((gdir / "data").is_dir() and (gdir / "js").is_dir())):
+        info.engine = "rpgmaker"
+        info.engine_detail = "RPG Maker MV/MZ — bridge ready on :8767"
+        return info
+
+    # 5. Godot
+    if "godot" in cmd_blob or (gdir and any(gdir.glob("*.pck"))):
+        info.engine = "godot"
+        info.engine_detail = "Godot — bridge ready on :8767"
+        return info
+
+    # 6. Proton / Wine Windows game
+    if "wine" in cmd_blob or "proton" in cmd_blob or exe_path.lower().endswith(".exe"):
+        _, host_exe = _extract_proton_paths(tree)
+        if host_exe:
+            info.exe_path = host_exe
+            info.game_dir = str(Path(host_exe).parent)
+        info.pe_arch = _detect_pe_arch(info.exe_path)
+        proton_wine, _ = _extract_proton_paths(tree, pe_arch=info.pe_arch)
+        info.proton_wine_bin = proton_wine
+        info.engine = "proton_win32"
+
+        if not _has_live_proton_game_process(tree):
+            # Only reaper/proton waitforexitandrun/wineserver remain during shutdown.
+            info.running = False
+            info.hook_supported = False
+            info.engine_detail = "Proton/Wine game exiting (OCR fallback)"
+            return info
+
+        anti_cheat = _detect_anti_cheat(tree, info.game_dir)
+        info.anti_cheat_detected = anti_cheat
+        arch_label = f" ({info.pe_arch})" if info.pe_arch else ""
+        if anti_cheat:
+            info.hook_supported = False
+            info.engine_detail = f"Proton/Wine{arch_label} — {anti_cheat} detected (process hook disabled for safety)"
+        else:
+            info.engine_detail = f"Proton/Wine{arch_label} — Manual hook / :8767 bridge"
+            info.hook_supported = bool(proton_wine and info.compat_data_path and info.exe_path)
+        return info
+
+    info.engine = "native"
+    info.engine_detail = "Native Linux game (OCR fallback / :8767 bridge)"
+    return info
+
+
+def install_renpy_hook(
+    game_dir: str,
+    app_id: str,
+    sock_path: str,
+    bridge_port: int = 8767,
+) -> tuple[bool, str]:
+    """Write the managed Ren'Py live dialogue hook into `<game_dir>/game/`."""
+    import json
+
+    game_folder = Path(game_dir) / "game"
+    if not game_folder.is_dir():
+        return False, ""
+    target = game_folder / HOOK_FILENAME
+    if target.exists():
+        try:
+            existing = target.read_text(encoding="utf-8", errors="ignore")
+            if MANAGED_HOOK_MARKER not in existing:
+                return False, str(target)
+        except OSError:
+            return False, str(target)
+
+    content = (
+        RENPY_HOOK_SOURCE
+        .replace("__APP_ID_JSON__", json.dumps(app_id))
+        .replace("__SOCK_PATH_JSON__", json.dumps(sock_path))
+        .replace("__BRIDGE_PORT__", str(int(bridge_port)))
+    )
+    tmp = game_folder / f".{HOOK_FILENAME}.tmp"
+    tmp.write_text(content, encoding="utf-8")
+    try:
+        st = game_folder.stat()
+        os.chown(tmp, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+    os.replace(tmp, target)
+    # Remove any stale compiled bytecode so Ren'Py recompiles the updated hook.
+    rpyc = target.with_suffix(".rpyc")
+    rpyc.unlink(missing_ok=True)
+    return True, str(target)
+
+
+def uninstall_renpy_hook(game_dir: str) -> bool:
+    """Remove only a Decky Yomi-managed Ren'Py hook file and its .rpyc."""
+    game_folder = Path(game_dir) / "game"
+    target = game_folder / HOOK_FILENAME
+    if not target.exists():
+        return False
+    try:
+        content = target.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    if MANAGED_HOOK_MARKER not in content:
+        return False
+    target.unlink(missing_ok=True)
+    target.with_suffix(".rpyc").unlink(missing_ok=True)
+    return True

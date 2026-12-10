@@ -1,0 +1,158 @@
+import ast
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+from backend.engine_detector import (
+    HOOK_FILENAME,
+    MANAGED_HOOK_MARKER,
+    RENPY_HOOK_SOURCE,
+    detect_game_engine,
+    install_renpy_hook,
+    uninstall_renpy_hook,
+)
+
+
+def _make_proc_entry(proc_root: Path, pid: int, ppid: int, cmdline: list[str]) -> None:
+    pdir = proc_root / str(pid)
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "cmdline").write_bytes(b"\x00".join(s.encode("utf-8") for s in cmdline) + b"\x00")
+    (pdir / "stat").write_text(f"{pid} (proc) S {ppid} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n")
+
+
+class EngineDetectorTest(unittest.TestCase):
+    def test_detects_renpy_and_manages_hook_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = root / "proc"
+            game = root / "Game"
+            (game / "renpy").mkdir(parents=True)
+            (game / "game").mkdir(parents=True)
+            launcher = game / "Game.py"
+            launcher.write_text("# renpy launcher")
+            exe = game / "lib" / "linux-x86_64" / "Game"
+            exe.parent.mkdir(parents=True)
+            exe.write_text("")
+
+            _make_proc_entry(proc, 100, 1, ["/bin/reaper", "SteamLaunch", "AppId=3068300", "--", str(launcher)])
+            _make_proc_entry(proc, 101, 100, [str(exe), "-EO", str(launcher)])
+
+            info = detect_game_engine("3068300", proc_root=proc)
+            self.assertTrue(info.running)
+            self.assertEqual(info.engine, "renpy")
+            self.assertTrue(info.hook_supported)
+            self.assertFalse(info.hook_installed)
+            self.assertEqual(info.game_pid, 101)
+            self.assertEqual(info.game_dir, str(game))
+
+            installed, path = install_renpy_hook(info.game_dir, "3068300", "/tmp/3068300.sock", bridge_port=8767)
+            self.assertTrue(installed)
+            hook_file = Path(path)
+            self.assertTrue(hook_file.exists())
+            content = hook_file.read_text(encoding="utf-8")
+            self.assertIn(MANAGED_HOOK_MARKER, content)
+
+            # Extract the `init -999 python:` block and ensure valid Python syntax
+            py_block = textwrap.dedent(content.split("init -999 python:\n", 1)[1])
+            ast.parse(py_block)
+
+            # Simulate Ren'Py 6.16 where config.character_callbacks raises Exception
+            class _LegacyConfig:
+                say_menu_text_filter = None
+                all_character_callbacks = []
+
+                def __getattr__(self, name):
+                    raise Exception(f"config.{name} is not a known configuration variable.")
+
+            class _RenpyMod:
+                class store:
+                    pass
+
+            cfg = _LegacyConfig()
+            ns = {"config": cfg, "renpy": _RenpyMod()}
+            exec(compile(py_block, "yomi_live_hook.rpy", "exec"), ns)
+            self.assertEqual(len(cfg.all_character_callbacks), 1)
+            self.assertIsNotNone(cfg.say_menu_text_filter)
+
+            # Uninstall removes managed file and stale .rpyc
+            rpyc = hook_file.with_suffix(".rpyc")
+            rpyc.write_bytes(b"bytecode")
+            self.assertTrue(uninstall_renpy_hook(info.game_dir))
+            self.assertFalse(hook_file.exists())
+            self.assertFalse(rpyc.exists())
+
+            # Non-managed file must never be overwritten or deleted
+            hook_file.write_text("# user custom file\n")
+            ok2, _ = install_renpy_hook(info.game_dir, "3068300", "/tmp/3068300.sock")
+            self.assertFalse(ok2)
+            self.assertFalse(uninstall_renpy_hook(info.game_dir))
+            self.assertTrue(hook_file.exists())
+
+    def test_detects_unity_rpgmaker_and_proton_engines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = root / "proc"
+
+            # Unity
+            unity_dir = root / "UnityGame"
+            unity_dir.mkdir()
+            (unity_dir / "GameAssembly.so").write_text("")
+            u_exe = unity_dir / "Game.x86_64"
+            u_exe.write_text("")
+            _make_proc_entry(proc, 200, 1, ["/bin/reaper", "SteamLaunch", "AppId=101", "--", str(u_exe)])
+            _make_proc_entry(proc, 201, 200, [str(u_exe)])
+            u_info = detect_game_engine("101", proc_root=proc)
+            self.assertEqual(u_info.engine, "unity")
+            self.assertIn("IL2CPP", u_info.engine_detail)
+
+            # RPG Maker MV/MZ
+            rm_dir = root / "RpgMakerGame"
+            (rm_dir / "www" / "data").mkdir(parents=True)
+            rm_exe = rm_dir / "nw"
+            rm_exe.write_text("")
+            _make_proc_entry(proc, 300, 1, ["/bin/reaper", "SteamLaunch", "AppId=102", "--", str(rm_exe)])
+            _make_proc_entry(proc, 301, 300, [str(rm_exe)])
+            rm_info = detect_game_engine("102", proc_root=proc)
+            self.assertEqual(rm_info.engine, "rpgmaker")
+
+            # Proton / Wine
+            win_dir = root / "ProtonGame"
+            win_dir.mkdir()
+            win_exe = win_dir / "VisualNovel.exe"
+            win_exe.write_text("")
+            _make_proc_entry(proc, 400, 1, ["/bin/reaper", "SteamLaunch", "AppId=103", "--", "proton", "run", str(win_exe)])
+            _make_proc_entry(proc, 401, 400, ["wine64-preloader", str(win_exe)])
+            p_info = detect_game_engine("103", proc_root=proc)
+            self.assertEqual(p_info.engine, "proton_win32")
+            self.assertTrue(p_info.running)
+
+            # Custom Proton dist/bin/wine layout & Proton exiting state (only reaper/steam.exe remain)
+            ge_dir = root / "GE-Proton"
+            (ge_dir / "dist" / "bin").mkdir(parents=True)
+            ge_proton = ge_dir / "proton"
+            ge_proton.write_text("#!/bin/sh\n")
+            ge_wine = ge_dir / "dist" / "bin" / "wine"
+            ge_wine.write_text("")
+            ex_dir = root / "ExitingGame"
+            ex_dir.mkdir()
+            ex_exe = ex_dir / "Game.exe"
+            ex_exe.write_text("")
+            _make_proc_entry(proc, 500, 1, ["/bin/reaper", "SteamLaunch", "AppId=104", "--", str(ge_proton), "waitforexitandrun", str(ex_exe)])
+            _make_proc_entry(proc, 501, 500, ["c:\\windows\\system32\\steam.exe", str(ex_exe)])
+            ex_info = detect_game_engine("104", proc_root=proc)
+            self.assertFalse(ex_info.running)
+            self.assertFalse(ex_info.hook_supported)
+            self.assertEqual(ex_info.proton_wine_bin, str(ge_wine))
+
+            # Anti-cheat detection disables process hooking
+            (ex_dir / "EasyAntiCheat").mkdir()
+            _make_proc_entry(proc, 502, 501, ["D:\\ExitingGame\\Game.exe"])
+            ac_info = detect_game_engine("104", proc_root=proc)
+            self.assertTrue(ac_info.running)
+            self.assertEqual(ac_info.anti_cheat_detected, "EasyAntiCheat")
+            self.assertFalse(ac_info.hook_supported)
+
+
+if __name__ == "__main__":
+    unittest.main()
