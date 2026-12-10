@@ -38,16 +38,41 @@ class LiveDialogueTest(unittest.IsolatedAsyncioTestCase):
         line = "  次の行。　"
         await self.send(1, "visible", line)
         await self.wait_for(lambda: self.source.current() == line)
-        result = await self.plugin.capture_and_analyze(app_id="42")
+
+        # Separated live dialogue RPC returns verbatim text without calling OCR
+        status = await self.plugin.get_live_dialogue_status()
+        self.assertTrue(status["enabled"])
+        self.assertEqual(status["app_id"], "42")
+        self.assertTrue(status["connected"])
+        self.assertTrue(status["has_line"])
+
+        result = await self.plugin.capture_live_dialogue(app_id="42")
+        self.assertTrue(result["available"])
         self.assertEqual((result["raw_text"], result["text_source"]), (line, "live"))
         self.plugin._capture_stable_frame.assert_not_awaited()
-        for kwargs in ({"app_id": "99"}, {"app_id": "42", "region": {"x": 0}}):
-            self.assertIn("error", await self.plugin.capture_and_analyze(**kwargs))
+
+        # capture_and_analyze stays strictly OCR-only even when live source has a line
+        ocr_res = await self.plugin.capture_and_analyze()
+        self.assertIn("error", ocr_res)
+        self.plugin._capture_stable_frame.assert_awaited()
+
+        # Wrong app ID returns available=False
+        wrong_app = await self.plugin.capture_live_dialogue(app_id="99")
+        self.assertFalse(wrong_app["available"])
+        self.assertIn("error", wrong_app)
+
+        # Expired snapshot returns available=False
         with patch("backend.text_source.boot_time", return_value=self.source.deadline + 5):
-            self.assertIn("error", await self.plugin.capture_and_analyze(app_id="42"))
+            expired = await self.plugin.capture_live_dialogue(app_id="42")
+            self.assertFalse(expired["available"])
+            self.assertIn("error", expired)
+
+        # Partial state clears live line
         await self.send(2, "partial")
         await self.wait_for(lambda: self.source.current() is None)
-        self.assertIn("error", await self.plugin.capture_and_analyze(app_id="42"))
+        cleared = await self.plugin.capture_live_dialogue(app_id="42")
+        self.assertFalse(cleared["available"])
+        self.assertIn("error", cleared)
 
     async def test_bad_sequence_invalidates_source_and_allows_reconnect(self):
         await self.send(1, "visible", "続く")
@@ -60,6 +85,46 @@ class LiveDialogueTest(unittest.IsolatedAsyncioTestCase):
         writer.write(b'{"seq":0,"state":"visible","text":"again"}\n')
         await writer.drain()
         await self.wait_for(lambda: self.source.current() == "again")
+        # Switching straight to another game preserves the bridge cleanly
+        prev_status = await self.plugin.get_live_dialogue_status()
+        await self.plugin.update_settings({"live_dialogue_app_id": "99"})
+        switched = await self.plugin.get_live_dialogue_status()
+        self.assertTrue(switched["enabled"])
+        self.assertEqual(switched["app_id"], "99")
+        if prev_status["bridge_port"] > 0:
+            self.assertEqual(switched["bridge_port"], 8767)
+
         await self.plugin.update_settings({"live_dialogue_app_id": ""})
         self.assertFalse(self.source.path.exists())
         self.assertEqual(await asyncio.wait_for(reader.read(), 2), b"")
+
+    async def test_preserves_and_persists_live_dialogue_history(self):
+        # Consecutive identical lines (heartbeats) deduplicate; cleared does not wipe history.
+        await self.send(1, "visible", "一行目。")
+        await self.wait_for(lambda: self.source.current() == "一行目。")
+        await self.send(2, "visible", "一行目。")
+        await self.send(3, "visible", "二行目。")
+        await self.wait_for(lambda: self.source.current() == "二行目。")
+        await self.send(4, "cleared")
+        await self.wait_for(lambda: self.source.current() is None)
+
+        hist = await self.plugin.get_live_dialogue_history("42", 10)
+        self.assertEqual([item["text"] for item in hist["lines"]], ["二行目。", "一行目。"])
+
+        # History survives live_source teardown / reload on disk with private 0600 perms.
+        history_file = self.source.history_path
+        self.assertIsNotNone(history_file)
+        self.assertEqual(history_file.stat().st_mode & 0o777, 0o600)
+        await self.plugin._set_dialogue_source("")
+        persisted = await self.plugin.get_live_dialogue_history("42", 10)
+        self.assertEqual([item["text"] for item in persisted["lines"]], ["二行目。", "一行目。"])
+
+        # Re-enabling app 42 restores the preserved history into the fresh DialogueSource.
+        await self.plugin._set_dialogue_source("42")
+        restored = await self.plugin.get_live_dialogue_history("42", 10)
+        self.assertEqual([item["text"] for item in restored["lines"]], ["二行目。", "一行目。"])
+
+        cleared = await self.plugin.clear_live_dialogue_history("42")
+        self.assertTrue(cleared["ok"])
+        after_clear = await self.plugin.get_live_dialogue_history("42", 10)
+        self.assertEqual(after_clear["lines"], [])
