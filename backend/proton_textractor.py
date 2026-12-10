@@ -64,7 +64,18 @@ KNOWN_APP_HOOK_CODES: dict[str, str] = {
 }
 
 _JP_CHAR_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]")
+_WHITESPACE_RE = re.compile(r"\s+")
 _THREAD_LINE_RE = re.compile(r"^\[([^\]]+)\]\s*(.*)$")
+_WINAPI_HOOK_NAMES = frozenset({
+    "TextOutA", "TextOutW", "ExtTextOutA", "ExtTextOutW",
+    "DrawTextA", "DrawTextW", "DrawTextExA", "DrawTextExW",
+    "GetTextExtentPoint32A", "GetTextExtentPoint32W",
+    "GetTextExtentExPointA", "GetTextExtentExPointW",
+    "GetGlyphOutlineA", "GetGlyphOutlineW",
+    "MultiByteToWideChar", "WideCharToMultiByte",
+    "GetStringTypeA", "GetStringTypeW", "GetStringTypeExA", "GetStringTypeExW",
+    "lstrlenA", "lstrlenW", "lstrcpyA", "lstrcpyW",
+})
 _RUBY_TAG_RE = re.compile(r"\x02\x1c.*?\x02\x1d")
 _END_OPCODE_RE = re.compile(r"\x02[\x1b\x1f%].*$")
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -84,6 +95,7 @@ class TextractorThread:
     hook_name: str
     last_text: str
     jp_hits: int = 0
+    stutter_hits: int = 0
     updates: int = 0
     last_updated_at: float = 0.0
 
@@ -125,11 +137,38 @@ def parse_tasklist_csv(output: str, exe_name: str) -> Optional[int]:
     return None
 
 
-def _score_text(text: str) -> int:
+def _has_hook_stutter(text: str) -> bool:
+    """Detect doubled-char / typewriter-echo hook output (e.g. KiriKiriZ progressive buffer)."""
+    compact = _WHITESPACE_RE.sub("", text)
+    n = len(compact)
+    if n >= 8:
+        adj_dups = sum(1 for a, b in zip(compact, compact[1:]) if a == b)
+        if adj_dups / (n - 1) >= 0.25:
+            return True
+    if n >= 16:
+        bigrams = [compact[i : i + 2] for i in range(n - 1)]
+        if (len(set(bigrams)) / len(bigrams)) < 0.55:
+            return True
+    return False
+
+
+def _hook_bonus(hook_name: str) -> int:
+    if hook_name.startswith("UserHook"):
+        return 200
+    if hook_name and hook_name not in _WINAPI_HOOK_NAMES:
+        return 50
+    return 0
+
+
+def _score_text(text: str, hook_name: str = "") -> int:
     jp = len(_JP_CHAR_RE.findall(text))
     if jp == 0:
         return 0
-    return jp * 10 + min(len(text), 120)
+    if _has_hook_stutter(text):
+        return 1
+    compact = _WHITESPACE_RE.sub("", text)
+    unique_bigrams = len({compact[i : i + 2] for i in range(max(len(compact) - 1, 0))})
+    return jp * 10 + min(unique_bigrams, 80) + _hook_bonus(hook_name)
 
 
 def _ssl_context() -> ssl.SSLContext:
@@ -575,21 +614,40 @@ class ProtonTextractorRunner:
             th.last_text = cleaned
             th.last_updated_at = now
         th.updates += 1
-        if _JP_CHAR_RE.search(cleaned):
+        is_jp = bool(_JP_CHAR_RE.search(cleaned))
+        if is_jp:
             th.jp_hits += 1
+        stuttered = is_jp and _has_hook_stutter(cleaned)
+        if stuttered:
+            th.stutter_hits += 1
 
         if self.selected_thread_id:
             if thread_id == self.selected_thread_id:
                 self._publish_visible(hook_name, cleaned)
             return
 
-        # Auto-select best Japanese thread
-        score = _score_text(cleaned)
+        # Auto-select best clean Japanese thread (never let stuttered glyph hooks hijack)
+        score = _score_text(cleaned, hook_name)
         if score == 0:
             return
         cur = self.threads.get(self.active_thread_id)
-        cur_score = _score_text(cur.last_text) if cur else 0
-        if not self.active_thread_id or thread_id == self.active_thread_id or score >= cur_score:
+        if th.stutter_hits > 0:
+            if cur and cur.stutter_hits == 0 and cur.jp_hits > 0:
+                return
+            score = 1
+        cur_score = (
+            1
+            if (cur and cur.stutter_hits > 0)
+            else (_score_text(cur.last_text, cur.hook_name) if cur else 0)
+        )
+        cur_stale = bool(cur and (now - cur.last_updated_at) > 0.8 and score > 1 and th.stutter_hits == 0)
+        if (
+            not self.active_thread_id
+            or thread_id == self.active_thread_id
+            or (cur and cur.stutter_hits > 0 and th.stutter_hits == 0)
+            or score >= cur_score
+            or (cur_stale and _hook_bonus(hook_name) >= _hook_bonus(cur.hook_name))
+        ):
             self.active_thread_id = thread_id
             self._publish_visible(hook_name, cleaned)
 

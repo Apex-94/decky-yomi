@@ -110,6 +110,27 @@ class ProtonTextractorTest(unittest.TestCase):
                     runner._on_parsed_line("t_alt", "Unity", "一行目\u2028二行目")
                     await asyncio.sleep(0.05)
                     self.assertEqual(source.current(), "一行目\n二行目")
+
+                    # KiriKiriZ doubled/typewriter-stutter glyph hooks must never hijack a clean thread
+                    runner.selected_thread_id = ""
+                    runner.active_thread_id = ""
+                    runner.threads.clear()
+                    runner._on_parsed_line("t_render", "TextRender", "今日も空気が乾いていた。")
+                    await asyncio.sleep(0.03)
+                    self.assertEqual(source.current(), "今日も空気が乾いていた。")
+                    runner._on_parsed_line(
+                        "t_stutter",
+                        "KiriKiriZ",
+                        "今今日日もも空空気気がが乾乾いいてていいたた。。今今日日もも空空気気がが乾乾いいてていいたた。。",
+                    )
+                    runner._on_parsed_line(
+                        "t_prog",
+                        "KiriKiriZ",
+                        "昨昨昨昨昨日昨日昨日も昨日も昨日も、昨日も、昨日も、そ昨日も、そ昨日も、その昨日も、その昨日も、",
+                    )
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(source.current(), "今日も空気が乾いていた。")
+                    self.assertEqual(runner.active_thread_id, "t_render")
                 finally:
                     await runner.stop()
                     await source.stop()
