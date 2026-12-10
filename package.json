@@ -1,8 +1,33 @@
 {
   "name": "decky-yomi",
   "version": "2.2.1",
-  "description": "Japanese learning plugin for Steam Deck",
+  "description": "Japanese learning plugin for Steam Deck — in-game OCR, pop-up dictionary, and Anki vocabulary miner",
   "license": "GPL-3.0-or-later",
+  "homepage": "https://github.com/Apex-94/decky-yomi#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Apex-94/decky-yomi.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Apex-94/decky-yomi/issues"
+  },
+  "keywords": [
+    "steam-deck",
+    "decky-loader",
+    "decky-plugin",
+    "japanese",
+    "japanese-learning",
+    "ocr",
+    "visual-novel",
+    "yomitan",
+    "jmdict",
+    "anki",
+    "meikiocr",
+    "manga-ocr",
+    "furigana",
+    "steamos",
+    "gaming-mode"
+  ],
   "type": "module",
   "scripts": {
     "sim": "node simulator/run.mjs",
