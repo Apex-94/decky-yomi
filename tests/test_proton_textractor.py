@@ -274,6 +274,37 @@ class ProtonTextractorTest(unittest.TestCase):
                 self.assertEqual(cli32.name, "LunaCLI32.exe")
                 self.assertEqual(cli64.name, "LunaCLI64.exe")
 
+    def test_lunahook_cli_download_fallback_validates_pe_header(self):
+        from unittest.mock import patch
+        from backend.proton_textractor import _download_lunahook_cli_asset, _install_lunahook_cli_helpers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "lunahook"
+            dest.mkdir()
+
+            def fake_dl(_url, target, _ctx):
+                target.write_bytes(b"MZ" + b"\x00" * 62)
+
+            with (
+                patch("backend.proton_textractor.shutil.which", return_value=None),
+                patch("backend.proton_textractor._download_lunahook_cli_asset", side_effect=fake_dl),
+            ):
+                _install_lunahook_cli_helpers(dest)
+                self.assertTrue((dest / "LunaCLI32.exe").read_bytes().startswith(b"MZ"))
+                self.assertTrue((dest / "LunaCLI64.exe").read_bytes().startswith(b"MZ"))
+
+            class _BadResp:
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+                def read(self, _n=-1):
+                    return b"not-a-pe-executable"
+
+            with patch("backend.proton_textractor.urllib.request.urlopen", return_value=_BadResp()):
+                with self.assertRaises(ValueError):
+                    _download_lunahook_cli_asset("https://example.com/LunaCLI32.exe", dest / "bad.exe", None)
+
 
 if __name__ == "__main__":
     unittest.main()

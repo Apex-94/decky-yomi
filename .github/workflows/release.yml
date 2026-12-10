@@ -44,6 +44,18 @@ jobs:
       - name: Smoke-test built bundle
         run: node scripts/check-bundle.mjs
 
+      - name: Install mingw-w64 for optional LunaHook CLI release assets
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-i686 gcc-mingw-w64-x86-64
+
+      - name: Build LunaCLI helper release assets (not bundled in plugin ZIP)
+        run: |
+          mkdir -p /tmp/lunacli-assets
+          i686-w64-mingw32-gcc -std=c11 -Os -s -Wall -Wextra -Werror backend/lunahook_cli.c -o /tmp/lunacli-assets/LunaCLI32.exe
+          x86_64-w64-mingw32-gcc -std=c11 -Os -s -Wall -Wextra -Werror backend/lunahook_cli.c -o /tmp/lunacli-assets/LunaCLI64.exe
+          (cd /tmp/lunacli-assets && sha256sum LunaCLI32.exe LunaCLI64.exe > LunaCLI.sha256)
+
       - name: Package clean release ZIP
         shell: bash
         run: |
@@ -71,7 +83,7 @@ jobs:
           (cd "$STAGE" && zip -r "${{ github.workspace }}/${ZIP_NAME}" decky-yomi)
           echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
           unzip -l "${ZIP_NAME}"
-          if unzip -l "${ZIP_NAME}" | grep -qE "secrets\.json|\.test_data|__pycache__|node_modules|docs/|index\.js\.map"; then
+          if unzip -l "${ZIP_NAME}" | grep -qE "secrets\.json|\.test_data|__pycache__|node_modules|docs/|index\.js\.map|\.exe$"; then
             echo "ERROR: Forbidden files found in release ZIP"
             exit 1
           fi
@@ -82,9 +94,13 @@ jobs:
           name: ${{ env.ZIP_NAME }}
           path: ${{ env.ZIP_NAME }}
 
-      - name: Attach ZIP to GitHub Release
+      - name: Attach ZIP and LunaCLI assets to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: ${{ env.ZIP_NAME }}
+          files: |
+            ${{ env.ZIP_NAME }}
+            /tmp/lunacli-assets/LunaCLI32.exe
+            /tmp/lunacli-assets/LunaCLI64.exe
+            /tmp/lunacli-assets/LunaCLI.sha256

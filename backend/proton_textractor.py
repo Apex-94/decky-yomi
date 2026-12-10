@@ -48,6 +48,8 @@ LUNAHOOK_X86_ZIP = (
 )
 LUNAHOOK_MAX_ZIP_BYTES = 90 * 1024 * 1024
 LUNAHOOK_MAX_ENTRY_BYTES = 16 * 1024 * 1024
+LUNA_CLI_RELEASE_BASE = "https://github.com/Apex-94/decky-yomi/releases/latest/download"
+LUNA_CLI_MAX_BYTES = 512 * 1024
 LUNAHOOK_X64_DLLS = (
     "LunaHost64.dll",
     "LunaHook64.dll",
@@ -349,20 +351,34 @@ def _fetch_zip_entries_full(
         tmp_path.unlink(missing_ok=True)
 
 
-def _install_lunahook_cli_helpers(dest_dir: Path) -> None:
-    """Copy bundled `LunaCLI{32,64}.exe` or compile from `backend/lunahook_cli.c`."""
+def _download_lunahook_cli_asset(
+    url: str, target: Path, ctx: ssl.SSLContext
+) -> None:
+    """Download a prebuilt LunaCLI helper from GitHub Releases with PE validation."""
+    req = urllib.request.Request(url, headers={"User-Agent": "decky-yomi/1.0"})
+    with urllib.request.urlopen(req, context=ctx, timeout=60) as resp:
+        blob = resp.read(LUNA_CLI_MAX_BYTES + 1)
+    if len(blob) > LUNA_CLI_MAX_BYTES or not blob.startswith(b"MZ"):
+        raise ValueError(f"Invalid or oversized LunaCLI binary at {url}")
+    target.write_bytes(blob)
+
+
+def _install_lunahook_cli_helpers(
+    dest_dir: Path,
+    ctx: Optional[ssl.SSLContext] = None,
+    release_base: str = LUNA_CLI_RELEASE_BASE,
+) -> None:
+    """Compile `LunaCLI{32,64}.exe` from `backend/lunahook_cli.c`, or use local/release builds."""
     backend_dir = Path(__file__).resolve().parent
     src_c = backend_dir / "lunahook_cli.c"
     specs = (
         ("LunaCLI32.exe", "i686-w64-mingw32-gcc"),
         ("LunaCLI64.exe", "x86_64-w64-mingw32-gcc"),
     )
+    ssl_ctx = ctx or _ssl_context()
     for exe_name, compiler in specs:
         prebuilt = backend_dir / "bin" / exe_name
         target = dest_dir / exe_name
-        if prebuilt.exists():
-            shutil.copy2(prebuilt, target)
-            continue
         cc = shutil.which(compiler)
         if cc and src_c.exists():
             subprocess.run(
@@ -370,6 +386,17 @@ def _install_lunahook_cli_helpers(dest_dir: Path) -> None:
                 check=True,
             )
             continue
+        if prebuilt.exists():
+            shutil.copy2(prebuilt, target)
+            continue
+        if release_base:
+            try:
+                _download_lunahook_cli_asset(f"{release_base.rstrip('/')}/{exe_name}", target, ssl_ctx)
+                continue
+            except Exception as exc:
+                raise FileNotFoundError(
+                    f"Missing {exe_name}: install {compiler} or publish release assets ({exc})"
+                ) from exc
         raise FileNotFoundError(f"Missing {exe_name} and no {compiler} available to build it")
 
 
@@ -400,7 +427,7 @@ def install_lunahook_sync(
             if missing:
                 raise FileNotFoundError(f"Missing LunaHook binaries in archive: {missing}")
 
-        _install_lunahook_cli_helpers(staging)
+        _install_lunahook_cli_helpers(staging, ctx=ctx)
         if dest_dir.exists():
             shutil.rmtree(dest_dir, ignore_errors=True)
         os.replace(staging, dest_dir)
