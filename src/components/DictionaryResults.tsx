@@ -10,7 +10,7 @@ import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { KanjiDetail } from "./KanjiDetail";
 import { GrammarDetail } from "./GrammarDetail";
-import type { AnalysisResult, EngineStatus, Settings } from "../utils/types";
+import type { AnalysisResult, EngineStatus, OcrHint, Settings } from "../utils/types";
 
 import {
   senseChoices,
@@ -23,6 +23,7 @@ import {
 interface DictionaryResultsProps {
   result: AnalysisResult | null;
   onSaveWord?: () => void;
+  onResultUpdate?: (result: AnalysisResult) => void;
   onRetry?: () => void;
   onAdjustRegion?: () => void;
   onOpenSetup?: () => void;
@@ -32,6 +33,7 @@ interface DictionaryResultsProps {
 export const DictionaryResults: FC<DictionaryResultsProps> = ({
   result,
   onSaveWord,
+  onResultUpdate,
   onRetry,
   onAdjustRegion,
   onOpenSetup,
@@ -186,6 +188,60 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
             }}
           >
             {result.raw_text}
+            {(result.soft_hints?.length ?? 0) > 0 && onResultUpdate && (
+              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "6px" }}>
+                {result.soft_hints!.map((hint: OcrHint, hIdx: number) => (
+                  <button
+                    key={hIdx}
+                    type="button"
+                    onClick={async () => {
+                      const nextText =
+                        result.raw_text.slice(0, hint.start) +
+                        hint.replacement +
+                        result.raw_text.slice(hint.end);
+                      try {
+                        const updated = await call<[string, string], AnalysisResult>(
+                          "analyze_text",
+                          nextText,
+                          result.image_path || ""
+                        );
+                        if (updated && !updated.error) {
+                          const delta = hint.replacement.length - (hint.end - hint.start);
+                          const nextHints: OcrHint[] = (result.soft_hints ?? []).map((h) => {
+                            if (h.start === hint.start && h.end === hint.end) {
+                              return {
+                                ...hint,
+                                original: hint.replacement,
+                                replacement: hint.original,
+                                end: hint.start + hint.replacement.length,
+                              };
+                            }
+                            if (h.start >= hint.end) {
+                              return { ...h, start: h.start + delta, end: h.end + delta };
+                            }
+                            return h;
+                          });
+                          onResultUpdate({ ...updated, soft_hints: nextHints });
+                        }
+                      } catch {
+                        // Keep existing results on transient error
+                      }
+                    }}
+                    style={{
+                      fontSize: "11px",
+                      background: "rgba(240, 180, 41, 0.16)",
+                      border: "1px dotted #f0b429",
+                      color: "#f0b429",
+                      borderRadius: "6px",
+                      padding: "2px 8px",
+                      cursor: "pointer",
+                    }}
+                  >
+                    Flip {hint.original} ↔ {hint.replacement}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </PanelSectionRow>
       )}
