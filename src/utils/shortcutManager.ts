@@ -380,10 +380,23 @@ class ShortcutManager {
     }, 450);
 
     try {
-      const result = await call<[region: any, appId: string], AnalysisResult>(
-        "capture_and_analyze",
-        region ?? null, runningAppId()
-      );
+      const appId = runningAppId();
+      let result: AnalysisResult | null = null;
+      if (!region && appId) {
+        const liveResult = await call<[appId: string], AnalysisResult>(
+          "capture_live_dialogue",
+          appId
+        );
+        if (liveResult.available) {
+          result = liveResult;
+        }
+      }
+      if (!result) {
+        result = await call<[region: any], AnalysisResult>(
+          "capture_and_analyze",
+          region ?? null
+        );
+      }
       clearTimeout(loadingRevealTimer);
 
       if (result.error) {

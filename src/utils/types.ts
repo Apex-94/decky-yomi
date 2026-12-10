@@ -65,6 +65,7 @@ export interface WordResult {
 
 /** Full pipeline result from capture_and_analyze */
 export interface AnalysisResult {
+  available?: boolean;
   text_source?: "live";
   raw_text: string;
   words: WordResult[];
@@ -73,9 +74,68 @@ export interface AnalysisResult {
   error?: string;
 }
 
+export interface DetectedGameEngine {
+  app_id: string;
+  running: boolean;
+  engine: string;
+  engine_detail: string;
+  game_pid: number;
+  game_dir: string;
+  exe_path: string;
+  compat_data_path: string;
+  hook_supported: boolean;
+  hook_installed: boolean;
+  hook_path: string;
+  needs_restart: boolean;
+  anti_cheat_detected?: string;
+}
+
+export interface TextractorThreadInfo {
+  thread_id: string;
+  hook_name: string;
+  preview: string;
+  jp_hits: number;
+}
+
+export interface ProtonHookStatus {
+  running: boolean;
+  backend?: string;
+  detected_engine?: string;
+  win_pid: number | null;
+  active_thread_id: string;
+  selected_thread_id: string;
+  last_error: string;
+  threads: TextractorThreadInfo[];
+}
+
+export interface LiveDialogueStatus {
+  enabled: boolean;
+  app_id: string;
+  connected: boolean;
+  has_line: boolean;
+  socket_path: string;
+  bridge_port: number;
+  needs_restart?: boolean;
+  textractor_installed?: boolean;
+  lunahook_installed?: boolean;
+  proton_status?: ProtonHookStatus | null;
+  engine_info?: DetectedGameEngine | null;
+}
+
+export interface LiveDialogueHistoryItem {
+  text: string;
+  ts: number;
+}
+
+export interface LiveDialogueHistoryResponse {
+  app_id: string;
+  lines: LiveDialogueHistoryItem[];
+}
+
 /** Plugin settings */
 export interface Settings {
   live_dialogue_app_id?: string;
+  textractor_hook_codes?: Record<string, string>;
   ocr_mode: "fullscreen" | "bottom_30" | "bottom_40" | "center" | "custom" | "region" | "auto";
   custom_region_x?: number;
   custom_region_y?: number;

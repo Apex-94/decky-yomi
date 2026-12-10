@@ -8,10 +8,17 @@ import {
 } from "@decky/ui";
 import { call } from "../utils/diagnostics";
 import { shortcutManager, resolveRegionBox } from "../utils/shortcutManager";
-import type { Region, Settings, AnalysisResult, EngineStatus } from "../utils/types";
+import type {
+  Region,
+  Settings,
+  AnalysisResult,
+  EngineStatus,
+  LiveDialogueHistoryItem,
+  LiveDialogueHistoryResponse,
+} from "../utils/types";
 
 interface OCRPanelProps {
-  onCapture: (region?: Region) => void;
+  onCapture: (region?: Region, mode?: "auto" | "ocr" | "live") => void;
   loading: boolean;
   text: string;
   setText: (text: string) => void;
@@ -31,6 +38,20 @@ export const OCRPanel: FC<OCRPanelProps> = ({
   const [analyzing, setAnalyzing] = useState(false);
   const [ocrMode, setOcrMode] = useState<string>("bottom_30");
   const [settingsCache, setSettingsCache] = useState<Settings | null>(null);
+  const [liveHistory, setLiveHistory] = useState<LiveDialogueHistoryItem[]>([]);
+
+  const refreshLiveHistory = async (appId?: string) => {
+    try {
+      const res = await call<[appId: string, limit: number], LiveDialogueHistoryResponse>(
+        "get_live_dialogue_history",
+        appId || "",
+        30
+      );
+      setLiveHistory(res?.lines || []);
+    } catch {
+      // Ignore if backend history endpoint isn't ready yet
+    }
+  };
 
   useEffect(() => {
     call<[], Settings>("get_settings")
@@ -40,6 +61,9 @@ export const OCRPanel: FC<OCRPanelProps> = ({
           setOcrMode("bottom_30");
         } else {
           setOcrMode(s.ocr_mode || "bottom_30");
+        }
+        if (s.live_dialogue_app_id) {
+          void refreshLiveHistory(s.live_dialogue_app_id);
         }
       })
       .catch((e) => setError(String(e)));
@@ -58,7 +82,27 @@ export const OCRPanel: FC<OCRPanelProps> = ({
 
   const handleCapture = () => {
     setError("");
-    onCapture();
+    onCapture(undefined, "ocr");
+  };
+
+  const handleCaptureLive = () => {
+    setError("");
+    onCapture(undefined, "live");
+    void refreshLiveHistory(settingsCache?.live_dialogue_app_id || "");
+  };
+
+  const handleSelectHistoryLine = async (line: string) => {
+    if (!line || !manualLookupReady) return;
+    setText(line);
+    setAnalyzing(true);
+    setError("");
+    try {
+      onAnalyze(await call<[string, string, string], AnalysisResult>("analyze_text", line, "", "live"));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setAnalyzing(false);
+    }
   };
 
   const ocrReady = !engineStatus || engineStatus.ocr;
@@ -96,6 +140,49 @@ export const OCRPanel: FC<OCRPanelProps> = ({
             : "🎯 Capture & Analyze"}
         </ButtonItem>
       </PanelSectionRow>
+
+      {settingsCache?.live_dialogue_app_id && (
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            onClick={handleCaptureLive}
+            disabled={loading}
+          >
+            {loading ? "⏳ Reading live stream..." : "⚡ Read Live Dialogue"}
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
+
+      {liveHistory.length > 0 && (
+        <PanelSectionRow>
+          <DropdownItem
+            label={`📜 Dialogue History (${liveHistory.length})`}
+            description="Jump back to any recent live line without re-capturing"
+            rgOptions={[
+              { label: "Select a recent line...", data: "" },
+              ...liveHistory.map((item, idx) => ({
+                label: `${idx === 0 ? "• " : ""}${item.text.replace(/\s+/g, " ").slice(0, 42)}`,
+                data: String(idx),
+              })),
+              { label: "🗑️ Clear History", data: "__clear__" },
+            ]}
+            selectedOption=""
+            onChange={(opt) => {
+              if (opt.data === "__clear__") {
+                void call<[appId: string], { ok: boolean }>(
+                  "clear_live_dialogue_history",
+                  settingsCache?.live_dialogue_app_id || ""
+                ).then(() => setLiveHistory([]));
+                return;
+              }
+              if (opt.data !== "") {
+                const entry = liveHistory[Number(opt.data)];
+                if (entry?.text) void handleSelectHistoryLine(entry.text);
+              }
+            }}
+          />
+        </PanelSectionRow>
+      )}
 
       <PanelSectionRow>
         <ButtonItem

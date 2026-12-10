@@ -98,14 +98,27 @@ export const MainPanel: FC = () => {
     }
   };
 
-  const handleCapture = async (region?: any) => {
+  const handleCapture = async (region?: any, mode: "auto" | "ocr" | "live" = "auto") => {
     setLoading(true);
     setActiveTab("read");
     try {
-      const result = await call<[region: any, appId: string], AnalysisResult>(
-        "capture_and_analyze",
-        region ?? null, runningAppId()
-      );
+      const appId = runningAppId();
+      let result: AnalysisResult | null = null;
+      if (mode === "live" || (mode === "auto" && !region && appId)) {
+        const liveResult = await call<[appId: string], AnalysisResult>(
+          "capture_live_dialogue",
+          appId
+        );
+        if (mode === "live" || liveResult.available) {
+          result = liveResult;
+        }
+      }
+      if (!result) {
+        result = await call<[region: any], AnalysisResult>(
+          "capture_and_analyze",
+          region ?? null
+        );
+      }
       setAnalysisResult(result);
       if (result.raw_text) setText(result.raw_text);
       if (!result.error) {
