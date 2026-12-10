@@ -274,13 +274,18 @@ class ProtonTextractorTest(unittest.TestCase):
                 self.assertEqual(cli32.name, "LunaCLI32.exe")
                 self.assertEqual(cli64.name, "LunaCLI64.exe")
 
-    def test_lunahook_cli_download_fallback_validates_pe_header(self):
+    def test_lunahook_cli_download_fallback_requires_consent_and_validates_pe(self):
         from unittest.mock import patch
-        from backend.proton_textractor import _download_lunahook_cli_asset, _install_lunahook_cli_helpers
+        from backend.proton_textractor import (
+            _download_lunahook_cli_asset,
+            _install_lunahook_cli_helpers,
+            get_lunahook_install_plan,
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
-            dest = Path(tmp) / "lunahook"
-            dest.mkdir()
+            tools_dir = Path(tmp) / "tools"
+            dest = tools_dir / "lunahook"
+            dest.mkdir(parents=True)
 
             def fake_dl(_url, target, _ctx):
                 target.write_bytes(b"MZ" + b"\x00" * 62)
@@ -289,7 +294,19 @@ class ProtonTextractorTest(unittest.TestCase):
                 patch("backend.proton_textractor.shutil.which", return_value=None),
                 patch("backend.proton_textractor._download_lunahook_cli_asset", side_effect=fake_dl),
             ):
-                _install_lunahook_cli_helpers(dest)
+                plan = get_lunahook_install_plan(tools_dir)
+                self.assertEqual(plan["cli_source"], "github_release_asset")
+                self.assertTrue(plan["needs_cli_download"])
+
+                # Without explicit confirmation, neither sync installer nor CLI helper downloads anything
+                gated = install_lunahook_sync(tools_dir, allow_cli_download=False)
+                self.assertFalse(gated["installed"])
+                self.assertTrue(gated["requires_confirmation"])
+                with self.assertRaises(PermissionError):
+                    _install_lunahook_cli_helpers(dest, allow_release_download=False)
+
+                # Explicit consent allows validated download
+                _install_lunahook_cli_helpers(dest, allow_release_download=True)
                 self.assertTrue((dest / "LunaCLI32.exe").read_bytes().startswith(b"MZ"))
                 self.assertTrue((dest / "LunaCLI64.exe").read_bytes().startswith(b"MZ"))
 

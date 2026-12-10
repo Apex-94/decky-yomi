@@ -40,6 +40,7 @@ from backend.engine_detector import (
 from backend.proton_textractor import (
     KNOWN_APP_HOOK_CODES,
     ProtonTextractorRunner,
+    get_lunahook_install_plan,
     install_lunahook_sync,
     install_textractor_sync,
     is_lunahook_installed,
@@ -2046,10 +2047,12 @@ class Plugin:
     def _tools_dir(self) -> Path:
         return Path(self.data_dir) / "tools"
 
-    async def _install_proton_hooker(self, installer_fn, restart_existing: bool = False) -> dict:
+    async def _install_proton_hooker(
+        self, installer_fn, restart_existing: bool = False, **kwargs
+    ) -> dict:
         """Download/install a Proton hooker without ever auto-attaching to processes."""
-        res = await asyncio.to_thread(installer_fn, self._tools_dir())
-        if restart_existing and self.proton_runner:
+        res = await asyncio.to_thread(lambda: installer_fn(self._tools_dir(), **kwargs))
+        if res.get("installed") and restart_existing and self.proton_runner:
             async with self._get_source_lock():
                 if self.proton_runner:
                     await self.proton_runner.stop()
@@ -2097,9 +2100,23 @@ class Plugin:
         return {"ok": True}
 
     @traced
-    async def install_lunahook(self) -> dict:
-        """Download and install LunaHook (250+ engine matchers) for Proton/Wine games."""
-        return await self._install_proton_hooker(install_lunahook_sync, restart_existing=True)
+    async def get_lunahook_install_plan(self) -> dict:
+        """Return which LunaHook files will be downloaded/built before downloading anything."""
+        return await asyncio.to_thread(get_lunahook_install_plan, self._tools_dir())
+
+    @traced
+    async def install_lunahook(self, confirm_download: bool = False) -> dict:
+        """Download and install LunaHook after explicit user confirmation."""
+        if not confirm_download:
+            plan = await asyncio.to_thread(get_lunahook_install_plan, self._tools_dir())
+            return {
+                "installed": False,
+                "requires_confirmation": True,
+                "plan": plan,
+            }
+        return await self._install_proton_hooker(
+            install_lunahook_sync, restart_existing=True, allow_cli_download=True
+        )
 
     @traced
     async def install_textractor(self) -> dict:

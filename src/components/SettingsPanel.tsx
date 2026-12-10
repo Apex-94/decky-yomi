@@ -14,7 +14,14 @@ import { call } from "../utils/diagnostics";
 import { openFilePicker, FileSelectionType, toaster } from "@decky/api";
 import { DownloadManager } from "./DownloadManager";
 import { shortcutManager, resolveRegionBox, runningAppId } from "../utils/shortcutManager";
-import type { AIStatus, CustomDictInfo, EngineStatus, LiveDialogueStatus, Settings } from "../utils/types";
+import type {
+  AIStatus,
+  CustomDictInfo,
+  EngineStatus,
+  LiveDialogueStatus,
+  LunaHookInstallPlan,
+  Settings,
+} from "../utils/types";
 
 interface SettingsPanelProps {
   engineStatus?: EngineStatus | null;
@@ -52,6 +59,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
 
   const [liveStatus, setLiveStatus] = useState<LiveDialogueStatus | null>(null);
   const [installingTextractor, setInstallingTextractor] = useState(false);
+  const [pendingLunaPlan, setPendingLunaPlan] = useState<LunaHookInstallPlan | null>(null);
   const [attachingHook, setAttachingHook] = useState(false);
   const [hookCodeDraft, setHookCodeDraft] = useState("");
 
@@ -67,13 +75,26 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
     }
   };
 
-  const handleInstallLunaHook = async () => {
+  const handleRequestLunaHookPlan = async () => {
+    try {
+      const plan = await call<[], LunaHookInstallPlan>("get_lunahook_install_plan");
+      setPendingLunaPlan(plan);
+    } catch (e) {
+      setImportStatus("Failed to inspect LunaHook install plan: " + String(e));
+    }
+  };
+
+  const handleConfirmInstallLunaHook = async () => {
     setInstallingTextractor(true);
     try {
-      const res = await call<[], { installed?: boolean; warning?: string }>("install_lunahook");
+      const res = await call<[confirmDownload: boolean], { installed?: boolean; requires_confirmation?: boolean; warning?: string }>(
+        "install_lunahook",
+        true
+      );
       if (res?.warning) {
         setImportStatus("LunaHook installed with warning: " + res.warning);
       } else if (res?.installed) {
+        setPendingLunaPlan(null);
         setImportStatus("✅ LunaHook installed. Use Attach Hook when ready on single-player Proton games.");
       }
       await refreshLiveStatus();
@@ -460,11 +481,11 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
             </div>
           </PanelSectionRow>
         )}
-        {liveStatus?.engine_info?.engine === "proton_win32" && !liveStatus.lunahook_installed && (
+        {liveStatus?.engine_info?.engine === "proton_win32" && !liveStatus.lunahook_installed && !pendingLunaPlan && (
           <PanelSectionRow>
             <ButtonItem
               layout="below"
-              onClick={handleInstallLunaHook}
+              onClick={handleRequestLunaHookPlan}
               disabled={installingTextractor}
             >
               {installingTextractor
@@ -474,6 +495,65 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
                   : "⬇️ Install LunaHook Proton Hook (~5 MB)"}
             </ButtonItem>
           </PanelSectionRow>
+        )}
+        {pendingLunaPlan && (
+          <>
+            <PanelSectionRow>
+              <div
+                style={{
+                  fontSize: "11px",
+                  lineHeight: 1.45,
+                  padding: "8px 10px",
+                  borderRadius: "6px",
+                  background: "rgba(255, 255, 255, 0.06)",
+                  border: pendingLunaPlan.needs_cli_download
+                    ? "1px solid rgba(255, 193, 7, 0.55)"
+                    : "1px solid rgba(88, 166, 255, 0.45)",
+                }}
+              >
+                <div style={{ fontWeight: "bold", marginBottom: "4px" }}>
+                  📦 Confirm LunaHook External Downloads
+                </div>
+                <div>
+                  • DLLs (<code>LunaHost/LunaHook x86 &amp; x64</code>) from{" "}
+                  <code>github.com/HIllya51/LunaTranslator</code>
+                </div>
+                {pendingLunaPlan.needs_cli_download ? (
+                  <div style={{ color: "#ffd166", marginTop: "4px" }}>
+                    ⚠️ No local <code>mingw-w64</code> compiler found. Prebuilt CI binaries{" "}
+                    (<code>{pendingLunaPlan.cli_files.join(", ")}</code>) will also be downloaded from{" "}
+                    <code>github.com/Apex-94/decky-yomi/releases</code>.
+                  </div>
+                ) : (
+                  <div style={{ marginTop: "4px" }}>
+                    • CLI helpers (<code>{pendingLunaPlan.cli_files.join(", ")}</code>) will be built locally from{" "}
+                    <code>backend/lunahook_cli.c</code>.
+                  </div>
+                )}
+                <div style={{ marginTop: "4px", color: "#9aa0a6" }}>
+                  Target: <code>{pendingLunaPlan.dest_dir}</code>
+                </div>
+              </div>
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                onClick={handleConfirmInstallLunaHook}
+                disabled={installingTextractor}
+              >
+                {installingTextractor ? "⏳ Downloading & staging..." : "✅ Agree & Download Files"}
+              </ButtonItem>
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                onClick={() => setPendingLunaPlan(null)}
+                disabled={installingTextractor}
+              >
+                ✕ Cancel
+              </ButtonItem>
+            </PanelSectionRow>
+          </>
         )}
         {liveStatus?.enabled &&
           liveStatus.engine_info?.engine === "proton_win32" &&

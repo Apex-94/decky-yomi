@@ -363,12 +363,50 @@ def _download_lunahook_cli_asset(
     target.write_bytes(blob)
 
 
+def get_lunahook_install_plan(
+    tools_dir: Path,
+    x64_url: str = LUNAHOOK_X64_ZIP,
+    x86_url: str = LUNAHOOK_X86_ZIP,
+    release_base: str = LUNA_CLI_RELEASE_BASE,
+) -> dict[str, Any]:
+    """Inspect whether LunaCLI helpers build locally or need CI release-asset downloads."""
+    backend_dir = Path(__file__).resolve().parent
+    src_c = backend_dir / "lunahook_cli.c"
+    specs = (
+        ("LunaCLI32.exe", "i686-w64-mingw32-gcc"),
+        ("LunaCLI64.exe", "x86_64-w64-mingw32-gcc"),
+    )
+    cli_files = [exe for exe, _ in specs]
+    can_compile = src_c.exists() and all(bool(shutil.which(cc)) for _, cc in specs)
+    has_prebuilt = all((backend_dir / "bin" / exe).exists() for exe, _ in specs)
+    if can_compile:
+        cli_source = "local_compile"
+        cli_urls: list[str] = []
+    elif has_prebuilt:
+        cli_source = "local_prebuilt"
+        cli_urls = []
+    else:
+        cli_source = "github_release_asset"
+        base = release_base.rstrip("/")
+        cli_urls = [f"{base}/{exe}" for exe in cli_files] if base else []
+    return {
+        "dest_dir": str(Path(tools_dir) / "lunahook"),
+        "cli_source": cli_source,
+        "needs_cli_download": cli_source == "github_release_asset",
+        "dll_files": [*LUNAHOOK_X64_DLLS, *LUNAHOOK_X86_DLLS],
+        "dll_urls": [x64_url, x86_url],
+        "cli_files": cli_files,
+        "cli_urls": cli_urls,
+    }
+
+
 def _install_lunahook_cli_helpers(
     dest_dir: Path,
     ctx: Optional[ssl.SSLContext] = None,
     release_base: str = LUNA_CLI_RELEASE_BASE,
+    allow_release_download: bool = False,
 ) -> None:
-    """Compile `LunaCLI{32,64}.exe` from `backend/lunahook_cli.c`, or use local/release builds."""
+    """Compile `LunaCLI{32,64}.exe` from `backend/lunahook_cli.c`, or use local/approved CI builds."""
     backend_dir = Path(__file__).resolve().parent
     src_c = backend_dir / "lunahook_cli.c"
     specs = (
@@ -390,6 +428,10 @@ def _install_lunahook_cli_helpers(
             shutil.copy2(prebuilt, target)
             continue
         if release_base:
+            if not allow_release_download:
+                raise PermissionError(
+                    f"User confirmation required to download CI asset {exe_name} from {release_base}"
+                )
             try:
                 _download_lunahook_cli_asset(f"{release_base.rstrip('/')}/{exe_name}", target, ssl_ctx)
                 continue
@@ -404,9 +446,17 @@ def install_lunahook_sync(
     tools_dir: Path,
     x64_url: str = LUNAHOOK_X64_ZIP,
     x86_url: str = LUNAHOOK_X86_ZIP,
+    allow_cli_download: bool = False,
 ) -> dict[str, Any]:
     """Download LunaHook/LunaHost x86 & x64 DLLs from LunaTranslator and stage CLI hosts."""
     tools_dir = Path(tools_dir)
+    plan = get_lunahook_install_plan(tools_dir, x64_url=x64_url, x86_url=x86_url)
+    if plan["needs_cli_download"] and not allow_cli_download:
+        return {
+            "installed": False,
+            "requires_confirmation": True,
+            "plan": plan,
+        }
     dest_dir = tools_dir / "lunahook"
     staging = tools_dir / "lunahook.staging"
     tools_dir.mkdir(parents=True, exist_ok=True)
@@ -427,7 +477,7 @@ def install_lunahook_sync(
             if missing:
                 raise FileNotFoundError(f"Missing LunaHook binaries in archive: {missing}")
 
-        _install_lunahook_cli_helpers(staging, ctx=ctx)
+        _install_lunahook_cli_helpers(staging, ctx=ctx, allow_release_download=allow_cli_download)
         if dest_dir.exists():
             shutil.rmtree(dest_dir, ignore_errors=True)
         os.replace(staging, dest_dir)
