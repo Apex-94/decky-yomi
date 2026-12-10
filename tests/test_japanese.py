@@ -344,3 +344,70 @@ class JapaneseTests(unittest.TestCase):
             [e["senses"][0]["pos"][0] for e in explicit["entries"]],
             ["dict:other_dict", "noun", "dict:pixiv_full"],
         )
+
+    def test_shared_dictionary_cache_across_instances(self):
+        from backend.japanese import JapaneseLookup
+        calls = {"lookup": 0, "char": 0}
+
+        def fake_lookup(term, lookup_chars=False, lookup_ne=False):
+            calls["lookup"] += 1
+            return SimpleNamespace(entries=[SimpleNamespace(
+                idseq=1,
+                kanji_forms=[SimpleNamespace(text="猫")],
+                kana_forms=[SimpleNamespace(text="ねこ", restr=[], pri=True, nokanji=False)],
+                senses=[SimpleNamespace(gloss=["cat"], stagk=[], stagr=[], pos=["noun"], misc=[])],
+            )])
+
+        def fake_get_char(char):
+            calls["char"] += 1
+            return SimpleNamespace(
+                meanings=lambda english_only=True: ["cat"],
+                rm_groups=[SimpleNamespace(
+                    on_readings=[SimpleNamespace(value="ビョウ")],
+                    kun_readings=[SimpleNamespace(value="ねこ")],
+                )],
+            )
+
+        jmdict = SimpleNamespace(lookup=fake_lookup, get_char=fake_get_char)
+        word = {"surface": "猫", "reading": "ねこ", "base": "猫", "base_reading": "ねこ", "pos": "名詞"}
+
+        first = JapaneseLookup(jmdict, lambda t: [], {}).lookup(word)
+        second = JapaneseLookup(jmdict, lambda t: [], {}).lookup(word)
+
+        self.assertEqual(calls["lookup"], 1)
+        self.assertEqual(calls["char"], 1)
+        self.assertEqual(first["entries"][0]["headword"], "猫")
+        self.assertEqual(second["kanji"][0]["character"], "猫")
+
+    def test_custom_dictionaries_cache_invalidates_on_db_update(self):
+        import json
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from backend.japanese import custom_dictionaries
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "custom_dicts.db"
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "CREATE TABLE dict_test (expression TEXT, reading TEXT, tags TEXT, rules TEXT, glossary TEXT, score INTEGER)"
+                )
+                conn.execute(
+                    "INSERT INTO dict_test VALUES (?, ?, ?, ?, ?, ?)",
+                    ("猫", "ねこ", "", "", json.dumps(["first"]), 0),
+                )
+                conn.commit()
+
+            with custom_dictionaries(db_path) as lookup:
+                res1 = lookup("猫")
+                res2 = lookup("猫")
+            self.assertEqual(res1[0]["glossary"], ["first"])
+            self.assertEqual(res2[0]["glossary"], ["first"])
+
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("UPDATE dict_test SET glossary = ? WHERE expression = ?", (json.dumps(["updated"]), "猫"))
+                conn.commit()
+
+            with custom_dictionaries(db_path) as lookup:
+                res3 = lookup("猫")
+            self.assertEqual(res3[0]["glossary"], ["updated"])

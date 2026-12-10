@@ -1,10 +1,13 @@
 """Sentence-local Japanese dictionary lookup and expression matching."""
-from contextlib import closing, contextmanager
+from collections import OrderedDict
+from contextlib import contextmanager
 import json
 import logging
+import os
 import re
 import sqlite3
 import unicodedata
+from weakref import WeakKeyDictionary
 
 try:
     from backend.grammar import explain_word_grammar
@@ -39,53 +42,131 @@ def glossary_text(node):
     return content
 
 
+class _LRUCache:
+    """Bounded in-memory LRU cache for dictionary and kanji lookups."""
+
+    def __init__(self, maxsize=4096):
+        self.maxsize = maxsize
+        self._data = OrderedDict()
+
+    def get(self, key, default=None):
+        if key not in self._data:
+            return default
+        self._data.move_to_end(key)
+        return self._data[key]
+
+    def __contains__(self, key):
+        return key in self._data
+
+    def __getitem__(self, key):
+        self._data.move_to_end(key)
+        return self._data[key]
+
+    def __setitem__(self, key, value):
+        if key in self._data:
+            self._data.move_to_end(key)
+        self._data[key] = value
+        if len(self._data) > self.maxsize:
+            self._data.popitem(last=False)
+
+
+_DICT_CACHES = WeakKeyDictionary()
+_NON_WEAKREF_DICT_CACHES = _LRUCache(maxsize=16)
+_CUSTOM_SCHEMA_CACHE = _LRUCache(maxsize=64)
+_CUSTOM_LOOKUP_CACHE = _LRUCache(maxsize=2048)
+
+
+def _get_dict_caches(dictionary):
+    """Return shared (jmdict, kanji) LRU caches scoped to a dictionary instance."""
+    if dictionary is None:
+        return _LRUCache(), _LRUCache()
+    try:
+        caches = _DICT_CACHES.get(dictionary)
+        if caches is None:
+            caches = (_LRUCache(maxsize=10000), _LRUCache(maxsize=10000))
+            _DICT_CACHES[dictionary] = caches
+        return caches
+    except TypeError:
+        key = id(dictionary)
+        entry = _NON_WEAKREF_DICT_CACHES.get(key)
+        if entry is None or entry[0] is not dictionary:
+            entry = (dictionary, _LRUCache(maxsize=10000), _LRUCache(maxsize=10000))
+            _NON_WEAKREF_DICT_CACHES[key] = entry
+        return entry[1], entry[2]
+
+
 @contextmanager
 def custom_dictionaries(path):
-    """Reuse one connection and the existing expression/reading indexes per sentence."""
+    """Reuse one connection, cached schema metadata, and bounded lookup cache per DB state."""
     if not path.exists():
         yield lambda term, limit=None: []
         return
 
-    with closing(sqlite3.connect(path)) as conn:
-        try:
-            tables = [row[0] for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'dict_*'"
-            ) if row[0].replace("_", "").isalnum()]
-        except sqlite3.DatabaseError as error:
-            logging.getLogger(__name__).warning("Could not read imported dictionaries: %s", error)
-            tables = []
-        tables.sort(key=lambda t: (0 if "pixiv" in t.lower() else 1, t))
-        for table in tables:
-            # Older releases only indexed expressions. Also index their readings.
-            try:
-                conn.execute(f"CREATE INDEX IF NOT EXISTS [idx_{table[5:]}_reading] ON [{table}](reading)")
-            except sqlite3.OperationalError as error:
-                logging.getLogger(__name__).warning("Reading index unavailable for %s: %s", table, error)
+    stat = os.stat(path)
+    db_stamp = (str(path), stat.st_ino, stat.st_mtime_ns, stat.st_size)
+    conn_holder = [None]
+    schema_holder = [_CUSTOM_SCHEMA_CACHE.get(db_stamp)]
 
-        def lookup(term, limit=None):
-            matches = []
+    def _ensure_conn_and_schema():
+        if conn_holder[0] is None:
+            conn_holder[0] = sqlite3.connect(path)
+        conn = conn_holder[0]
+        if schema_holder[0] is None:
+            try:
+                tables = [row[0] for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'dict_*'"
+                ) if row[0].replace("_", "").isalnum()]
+            except sqlite3.DatabaseError as error:
+                logging.getLogger(__name__).warning("Could not read imported dictionaries: %s", error)
+                tables = []
+            tables.sort(key=lambda t: (0 if "pixiv" in t.lower() else 1, t))
+            specs = []
             for table in tables:
+                # Older releases only indexed expressions. Also index their readings.
+                try:
+                    conn.execute(f"CREATE INDEX IF NOT EXISTS [idx_{table[5:]}_reading] ON [{table}](reading)")
+                except sqlite3.OperationalError as error:
+                    logging.getLogger(__name__).warning("Reading index unavailable for %s: %s", table, error)
                 cols = {row[1] for row in conn.execute(f"PRAGMA table_info([{table}])")}
                 tag_col = "tags" if "tags" in cols else "''"
                 rule_col = "rules" if "rules" in cols else "''"
-                rows = conn.execute(
-                    f"SELECT expression, reading, {tag_col}, {rule_col}, glossary, score FROM [{table}] "
-                    "WHERE expression = ? OR reading = ? ORDER BY (expression = ?) DESC, score DESC LIMIT ?",
-                    (term, term, term, -1 if limit is None else limit),
-                )
-                for expression, reading, tags, rules, glossary, score in rows:
-                    definitions = json.loads(glossary)
-                    if not isinstance(definitions, list):
-                        definitions = [definitions]
-                    matches.append({
-                        "dict": table[5:], "expression": expression, "reading": reading,
-                        "tags": tags or "", "rules": rules or "",
-                        "glossary": [glossary_text(g).strip() for g in definitions],
-                        "score": score,
-                    })
-            return matches
+                specs.append((table, tag_col, rule_col))
+            schema_holder[0] = specs
+            _CUSTOM_SCHEMA_CACHE[db_stamp] = specs
+        return conn, schema_holder[0]
 
+    def lookup(term, limit=None):
+        cache_key = (db_stamp, term, limit)
+        cached = _CUSTOM_LOOKUP_CACHE.get(cache_key)
+        if cached is not None:
+            return [dict(m) for m in cached]
+
+        conn, specs = _ensure_conn_and_schema()
+        matches = []
+        for table, tag_col, rule_col in specs:
+            rows = conn.execute(
+                f"SELECT expression, reading, {tag_col}, {rule_col}, glossary, score FROM [{table}] "
+                "WHERE expression = ? OR reading = ? ORDER BY (expression = ?) DESC, score DESC LIMIT ?",
+                (term, term, term, -1 if limit is None else limit),
+            )
+            for expression, reading, tags, rules, glossary, score in rows:
+                definitions = json.loads(glossary)
+                if not isinstance(definitions, list):
+                    definitions = [definitions]
+                matches.append({
+                    "dict": table[5:], "expression": expression, "reading": reading,
+                    "tags": tags or "", "rules": rules or "",
+                    "glossary": [glossary_text(g).strip() for g in definitions],
+                    "score": score,
+                })
+        _CUSTOM_LOOKUP_CACHE[cache_key] = matches
+        return [dict(m) for m in matches]
+
+    try:
         yield lookup
+    finally:
+        if conn_holder[0] is not None:
+            conn_holder[0].close()
 
 
 POS_HINTS = {
@@ -182,8 +263,8 @@ class JapaneseLookup:
         self.show_kanji = settings.get("show_kanji_detail", True)
         self.custom_dict_first = settings.get("custom_dict_priority", True)
         self.dict_priority_order = [str(d) for d in (settings.get("dict_priority_order") or [])]
-        self.cache = {}
-        self.characters = {}
+        self.cache, self.characters = _get_dict_caches(dictionary)
+        self._custom_cache = {}
         self.dictionary_error = None
 
     def candidates(self, term):
@@ -197,8 +278,10 @@ class JapaneseLookup:
                 except (LookupError, RuntimeError) as error:
                     self.dictionary_error = str(error)
                     logging.getLogger(__name__).warning("JMdict unavailable: %s", error)
-            self.cache[term] = entries, self.custom_lookup(term)
-        return self.cache[term]
+            self.cache[term] = entries
+        if term not in self._custom_cache:
+            self._custom_cache[term] = self.custom_lookup(term)
+        return self.cache[term], self._custom_cache[term]
 
     def kanji(self, surface):
         result = []
