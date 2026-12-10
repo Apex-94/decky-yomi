@@ -342,6 +342,12 @@ _PROTON_WRAPPER_NAMES = frozenset({
     "pv-adverb",
     "steam-runtime-launch-client",
     "steam-runtime-supervisor",
+    "fexinterpreter",
+    "fexbash",
+    "box64",
+    "box86",
+    "qemu-x86_64",
+    "qemu-x86_64-static",
     "wineserver",
     "steam.exe",
     "wineboot.exe",
@@ -444,6 +450,9 @@ def _extract_game_paths(tree: list[tuple[int, list[str]]]) -> tuple[int, str, st
         "steam-launch-wrapper",
         "_v2-entry-point",
         "pressure-vessel",
+        "FEXInterpreter",
+        "box64",
+        "box86",
     )
     best_pid = 0
     best_exe = ""
@@ -476,7 +485,7 @@ def _extract_game_paths(tree: list[tuple[int, list[str]]]) -> tuple[int, str, st
             best_dir = str(Path(py_arg).parent)
         else:
             p = Path(exe)
-            if p.parent.name in ("linux-x86_64", "linux-i686") and p.parent.parent.name == "lib":
+            if p.parent.name in ("linux-x86_64", "linux-i686", "linux-aarch64", "linux-arm64") and p.parent.parent.name == "lib":
                 best_dir = str(p.parent.parent.parent)
             elif p.exists():
                 best_dir = str(p.parent)

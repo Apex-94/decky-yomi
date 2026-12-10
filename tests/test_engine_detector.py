@@ -153,6 +153,25 @@ class EngineDetectorTest(unittest.TestCase):
             self.assertEqual(ac_info.anti_cheat_detected, "EasyAntiCheat")
             self.assertFalse(ac_info.hook_supported)
 
+            # ARM64 Ren'Py layout (DroidDeck / aarch64)
+            arm_renpy = root / "ArmRenpy"
+            (arm_renpy / "renpy").mkdir(parents=True)
+            (arm_renpy / "game").mkdir(parents=True)
+            arm_exe = arm_renpy / "lib" / "linux-aarch64" / "ArmGame"
+            arm_exe.parent.mkdir(parents=True)
+            arm_exe.write_text("")
+            _make_proc_entry(proc, 600, 1, ["/bin/reaper", "SteamLaunch", "AppId=105", "--", str(arm_exe)])
+            _make_proc_entry(proc, 601, 600, [str(arm_exe)])
+            arm_info = detect_game_engine("105", proc_root=proc)
+            self.assertEqual(arm_info.engine, "renpy")
+            self.assertEqual(arm_info.game_dir, str(arm_renpy))
+
+            # ARM64 FEXInterpreter wrapper without a live game .exe does not report running
+            _make_proc_entry(proc, 700, 1, ["/bin/reaper", "SteamLaunch", "AppId=106", "--", "FEXInterpreter", str(ge_wine), str(ex_exe)])
+            fex_exit = detect_game_engine("106", proc_root=proc)
+            self.assertFalse(fex_exit.running)
+            self.assertFalse(fex_exit.hook_supported)
+
 
 if __name__ == "__main__":
     unittest.main()

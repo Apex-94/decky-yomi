@@ -459,20 +459,31 @@ def install_textractor_sync(tools_dir: Path, url: str = TEXTRACTOR_RELEASE_ZIP) 
 
 
 def _deck_user_cmd_prefix(wineprefix: Path) -> tuple[list[str], dict[str, str]]:
-    """Run Wine as the `deck` user when PluginLoader executes as root."""
+    """Run Wine as the Wine prefix owner (or `deck`) when PluginLoader executes as root."""
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "WINEPREFIX": str(wineprefix),
         "WINEDEBUG": "-all",
     }
     if os.geteuid() == 0:
-        try:
-            pw = pwd.getpwnam("deck")
+        pw = None
+        for probe in (wineprefix, wineprefix.parent):
+            try:
+                uid = probe.stat().st_uid
+                if uid != 0:
+                    pw = pwd.getpwuid(uid)
+                    break
+            except (OSError, KeyError):
+                continue
+        if pw is None:
+            try:
+                pw = pwd.getpwnam("deck")
+            except KeyError:
+                pw = None
+        if pw is not None:
             env["HOME"] = pw.pw_dir
             env["XDG_RUNTIME_DIR"] = f"/run/user/{pw.pw_uid}"
-            return ["runuser", "-u", "deck", "--"], env
-        except KeyError:
-            pass
+            return ["runuser", "-u", pw.pw_name, "--"], env
     return [], env
 
 
