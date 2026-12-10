@@ -1,0 +1,88 @@
+name: Release Package
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label for dry-run ZIP (e.g. v2.2.2-rc1)'
+        required: false
+        default: 'dry-run'
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Build frontend bundle
+        run: pnpm run build
+
+      - name: Smoke-test built bundle
+        run: node scripts/check-bundle.mjs
+
+      - name: Package clean release ZIP
+        shell: bash
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VERSION="${{ github.ref_name }}"
+          else
+            VERSION="${{ inputs.version || 'dry-run' }}"
+          fi
+          STAGE="/tmp/decky-yomi-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/decky-yomi"
+          git archive HEAD | tar -x -C "$STAGE/decky-yomi"
+          cp -r dist "$STAGE/decky-yomi/dist"
+          rm -rf \
+            "$STAGE/decky-yomi/tests" \
+            "$STAGE/decky-yomi/scripts" \
+            "$STAGE/decky-yomi/simulator" \
+            "$STAGE/decky-yomi/.agents" \
+            "$STAGE/decky-yomi/.github" \
+            "$STAGE/decky-yomi/AGENTS.md" \
+            "$STAGE/decky-yomi/CONTRIBUTING.md" \
+            "$STAGE/decky-yomi/ARCHITECTURE.md"
+          ZIP_NAME="decky-yomi-${VERSION}.zip"
+          (cd "$STAGE" && zip -r "${{ github.workspace }}/${ZIP_NAME}" decky-yomi)
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          unzip -l "${ZIP_NAME}" | grep -E "dist/index\.js|plugin\.json|package\.json|main\.py"
+          if unzip -l "${ZIP_NAME}" | grep -qE "secrets\.json|\.test_data|__pycache__|node_modules"; then
+            echo "ERROR: Forbidden files found in release ZIP"
+            exit 1
+          fi
+
+      - name: Upload release ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ZIP_NAME }}
+
+      - name: Attach ZIP to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ZIP_NAME }}
