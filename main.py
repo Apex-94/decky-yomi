@@ -30,7 +30,22 @@ PY_MODULES = os.path.join(PLUGIN_DIR, "py_modules")
 if os.path.exists(PY_MODULES) and PY_MODULES not in sys.path:
     sys.path.insert(0, PY_MODULES)
 
-from backend.text_source import DialogueSource
+from backend.text_source import DialogueSource, boot_time, load_dialogue_history
+from backend.live_adapters import LoopbackHookBridge
+from backend.engine_detector import (
+    detect_game_engine,
+    install_renpy_hook,
+    uninstall_renpy_hook,
+)
+from backend.proton_textractor import (
+    KNOWN_APP_HOOK_CODES,
+    ProtonTextractorRunner,
+    install_lunahook_sync,
+    install_textractor_sync,
+    is_lunahook_installed,
+    is_proton_hooker_installed,
+    is_textractor_installed,
+)
 from backend.japanese import JapaneseLookup, custom_dictionaries
 from backend.local_ai import (
     LocalSlmExplainer,
@@ -214,6 +229,12 @@ class Plugin:
 
     # ─── State ───────────────────────────────────────────────────
     live_source = None
+    live_bridge = None
+    proton_runner = None
+    _attach_watch_task = None
+    _source_lock = None
+    _managed_hook_game_dir: str = ""
+    _hook_needs_restart: bool = False
     config: dict = {}
     config_path: str = ""
     vocab_db_path: str = ""
@@ -276,6 +297,7 @@ class Plugin:
             await self._set_dialogue_source(self.config.get("live_dialogue_app_id", ""))
         except (ValueError, OSError) as exc:
             decky.logger.warning(f"Live dialogue unavailable: {exc}")
+        self._attach_watch_task = asyncio.get_event_loop().create_task(self._live_attach_watch_loop())
 
         # Initialize vocabulary database
         self._init_vocab_db()
@@ -297,7 +319,9 @@ class Plugin:
     async def _unload(self):
         """Clean up on plugin unload."""
         decky.logger.info("Decky Yomi: Unloading...")
-        await self._set_dialogue_source("")
+        if self._attach_watch_task and not self._attach_watch_task.done():
+            self._attach_watch_task.cancel()
+        await self._set_dialogue_source("", cleanup_hook=False)
         if getattr(self, "controller_monitor", None):
             self.controller_monitor.stop()
         proc = getattr(self, "engine_process", None)
@@ -2019,20 +2043,217 @@ class Plugin:
     #  FULL PIPELINE: CAPTURE → OCR → SEGMENT → LOOKUP
     # ════════════════════════════════════════════════════════════
 
+    def _tools_dir(self) -> Path:
+        return Path(self.data_dir) / "tools"
+
+    async def _install_proton_hooker(self, installer_fn, restart_existing: bool = False) -> dict:
+        """Download/install a Proton hooker without ever auto-attaching to processes."""
+        res = await asyncio.to_thread(installer_fn, self._tools_dir())
+        if restart_existing and self.proton_runner:
+            async with self._get_source_lock():
+                if self.proton_runner:
+                    await self.proton_runner.stop()
+                    self.proton_runner = None
+        return res
+
     @traced
-    async def capture_and_analyze(self, region: dict = None, app_id: str = "") -> dict:
-        """
-        The main entry point called from the frontend.
-        Captures screen → OCR → segments → looks up every word.
-        """
+    async def attach_proton_hook(self, app_id: str = "") -> dict:
+        """Explicitly attach LunaHook/Textractor to a running Proton game (never automatic)."""
+        target_app = (
+            app_id
+            or (self.live_source.path.stem if self.live_source else "")
+            or self.config.get("live_dialogue_app_id", "")
+        )
+        if not target_app or not target_app.isdecimal():
+            return {"ok": False, "error": "No running Steam app ID"}
+        if not is_proton_hooker_installed(self._tools_dir()):
+            return {"ok": False, "error": "Install LunaHook first"}
+        info = await asyncio.to_thread(detect_game_engine, target_app)
+        if info.anti_cheat_detected:
+            return {
+                "ok": False,
+                "error": f"Attach blocked: {info.anti_cheat_detected} detected (anti-cheat safety).",
+            }
+        if not info.running:
+            return {"ok": False, "error": "Target game process is not running"}
+        if info.engine != "proton_win32" or not info.hook_supported:
+            return {"ok": False, "error": info.engine_detail or "Proton process hook unsupported"}
+        if not self.live_source or self.live_source.path.stem != target_app:
+            await self._set_dialogue_source(target_app)
+        if not self.live_source:
+            return {"ok": False, "error": "Live dialogue source unavailable"}
+        runner = await self._ensure_proton_runner(target_app, self.live_source.path, info=info)
+        if runner:
+            return {"ok": True, "status": runner.status(), "error": ""}
+        return {"ok": False, "status": None, "error": self._last_proton_error or "Attach failed"}
+
+    @traced
+    async def detach_proton_hook(self) -> dict:
+        """Explicitly detach any active Proton hook runner from the target process."""
+        async with self._get_source_lock():
+            if self.proton_runner:
+                await self.proton_runner.stop()
+                self.proton_runner = None
+        return {"ok": True}
+
+    @traced
+    async def install_lunahook(self) -> dict:
+        """Download and install LunaHook (250+ engine matchers) for Proton/Wine games."""
+        return await self._install_proton_hooker(install_lunahook_sync, restart_existing=True)
+
+    @traced
+    async def install_textractor(self) -> dict:
+        """Download and install Textractor v5.2.0 for Proton/Wine games."""
+        return await self._install_proton_hooker(install_textractor_sync, restart_existing=False)
+
+    @traced
+    async def send_textractor_hook(self, app_id: str = "", hook_code: str = "") -> dict:
+        """Save and apply a custom Textractor H-code for a Proton game."""
+        code = (hook_code or "").strip()
+        codes = dict(self.config.get("textractor_hook_codes") or {})
+        if app_id:
+            if code:
+                codes[app_id] = code
+            else:
+                codes.pop(app_id, None)
+            self._save_settings({"textractor_hook_codes": codes})
+        runner = self.proton_runner
+        applied = await runner.apply_hook_code(code) if (runner and code) else False
+        return {"ok": True, "applied": applied, "hook_code": code}
+
+    @traced
+    async def select_textractor_thread(self, thread_id: str = "") -> dict:
+        """Select a specific Textractor thread (empty = auto best Japanese)."""
+        runner = self.proton_runner
+        if not runner:
+            return {"ok": False, "error": "Proton hooker not running"}
+        runner.select_thread(thread_id)
+        return {"ok": True, "status": runner.status()}
+
+    @traced
+    async def detect_running_engine(self, app_id: str = "") -> dict:
+        """Detect the engine and live-hook capabilities of a running Steam game."""
+        if not app_id or not app_id.isdecimal():
+            return {"running": False, "engine": "unknown", "engine_detail": "No running game"}
+        return await asyncio.to_thread(lambda: detect_game_engine(app_id).to_dict())
+
+    @traced
+    async def get_live_dialogue_status(self, app_id: str = "") -> dict:
+        """Return live dialogue socket, loopback bridge, and engine status for the UI."""
         source = self.live_source
-        if region is None and source and app_id == source.path.stem:
+        bridge = self.live_bridge
+        target_app = (source.path.stem if source else "") or app_id
+        engine_info = None
+        if target_app and target_app.isdecimal():
+            try:
+                engine_info = await asyncio.to_thread(lambda: detect_game_engine(target_app).to_dict())
+            except Exception:
+                engine_info = None
+
+        if not source:
+            return {
+                "enabled": False,
+                "app_id": "",
+                "connected": False,
+                "has_line": False,
+                "socket_path": "",
+                "bridge_port": 0,
+                "needs_restart": False,
+                "textractor_installed": is_proton_hooker_installed(self._tools_dir()),
+                "lunahook_installed": is_lunahook_installed(self._tools_dir()),
+                "proton_status": None,
+                "engine_info": engine_info,
+            }
+        connected = bool(source.client)
+        if connected:
+            self._hook_needs_restart = False
+        return {
+            "enabled": True,
+            "app_id": source.path.stem,
+            "connected": connected,
+            "has_line": source.current() is not None,
+            "socket_path": str(source.path),
+            "bridge_port": bridge.port if bridge else 0,
+            "needs_restart": bool(self._hook_needs_restart and not connected),
+            "textractor_installed": is_proton_hooker_installed(self._tools_dir()),
+            "lunahook_installed": is_lunahook_installed(self._tools_dir()),
+            "proton_status": self.proton_runner.status() if self.proton_runner else None,
+            "engine_info": engine_info,
+        }
+
+    @traced
+    async def capture_live_dialogue(self, app_id: str = "") -> dict:
+        """Read and analyze the latest line from the active live dialogue source."""
+        source = self.live_source
+        if source and app_id and app_id == source.path.stem:
             line = source.current()
             if line is not None:
                 result = await self.analyze_text(line, source="live")
                 self.latest_result = result
-                return result
+                return {**result, "available": True}
+        if source and app_id == source.path.stem:
+            ttl_left = round(source.deadline - boot_time(), 2)
+            decky.logger.info(
+                f"capture_live_dialogue miss: app={app_id!r} "
+                f"connected={bool(source.client)} "
+                f"has_text={bool(source.text)} "
+                f"ttl={ttl_left} "
+                f"runner={bool(self.proton_runner and self.proton_runner.status().get('running'))}"
+            )
+        return {
+            "available": False,
+            "raw_text": "",
+            "words": [],
+            "error": "No live dialogue available for this game.",
+        }
 
+    def _live_history_path(self, app_id: str) -> Optional[Path]:
+        if app_id and app_id.isascii() and app_id.isdecimal() and len(app_id) <= 20:
+            return Path(self.data_dir, "live-dialogue", f"{app_id}.history.json")
+        return None
+
+    @traced
+    async def get_live_dialogue_history(self, app_id: str = "", limit: int = 30) -> dict:
+        """Return preserved session dialogue lines (newest-first) for the active/requested game."""
+        bounded = max(1, min(int(limit or 30), 100))
+        source = self.live_source
+        target_app = (
+            app_id
+            or (source.path.stem if source else "")
+            or self.config.get("live_dialogue_app_id", "")
+        )
+        if source and target_app == source.path.stem:
+            return {"app_id": target_app, "lines": source.recent_history(bounded)}
+        hpath = self._live_history_path(target_app)
+        if hpath:
+            loaded = load_dialogue_history(hpath, limit=bounded)
+            return {"app_id": target_app, "lines": list(reversed(loaded))[:bounded]}
+        return {"app_id": "", "lines": []}
+
+    @traced
+    async def clear_live_dialogue_history(self, app_id: str = "") -> dict:
+        """Clear preserved live dialogue history for a game."""
+        source = self.live_source
+        target_app = (
+            app_id
+            or (source.path.stem if source else "")
+            or self.config.get("live_dialogue_app_id", "")
+        )
+        if source and target_app == source.path.stem:
+            source.clear_history()
+            return {"ok": True, "app_id": target_app}
+        hpath = self._live_history_path(target_app)
+        if hpath:
+            hpath.unlink(missing_ok=True)
+            return {"ok": True, "app_id": target_app}
+        return {"ok": False, "app_id": ""}
+
+    @traced
+    async def capture_and_analyze(self, region: dict = None) -> dict:
+        """
+        The main OCR entry point called from the frontend.
+        Captures screen → OCR → segments → looks up every word.
+        """
         if region is None:
             region = self.get_configured_region()
 
@@ -2128,7 +2349,13 @@ class Plugin:
         if slm_explainer is None:
             slm_explainer = LocalSlmExplainer()
         endpoint = self.config.get("ai_slm_endpoint", "")
-        history = [h for h in getattr(self, "dialogue_history", []) if h != sentence][-4:]
+        live_ctx = (
+            [entry["text"] for entry in self.live_source.history if entry.get("text") != sentence]
+            if self.live_source
+            else []
+        )
+        manual_ctx = [h for h in getattr(self, "dialogue_history", []) if h != sentence]
+        history = (live_ctx or manual_ctx)[-4:]
         try:
             return await asyncio.to_thread(
                 slm_explainer.explain,
@@ -2720,19 +2947,155 @@ class Plugin:
                 decky.logger.warning(f"Failed to strip legacy key from config.json: {e}")
         decky.logger.info(f"Config loaded: {len(self.config)} keys")
 
-    async def _set_dialogue_source(self, app_id):
+    def _get_source_lock(self) -> asyncio.Lock:
+        if self._source_lock is None:
+            self._source_lock = asyncio.Lock()
+        return self._source_lock
+
+    async def _ensure_proton_runner(
+        self, app_id: str, socket_path: Path, info: Any = None
+    ) -> Optional[ProtonTextractorRunner]:
+        """Attach Textractor lazily when a configured Proton game launches or relaunches."""
+        if not app_id or not app_id.isdecimal():
+            return None
+        async with self._get_source_lock():
+            return await self._ensure_proton_runner_locked(app_id, socket_path, info=info)
+
+    async def _ensure_proton_runner_locked(
+        self, app_id: str, socket_path: Path, info: Any = None
+    ) -> Optional[ProtonTextractorRunner]:
+        if not self.live_source or self.live_source.path.stem != app_id:
+            return None
+        if self.proton_runner:
+            if self.proton_runner.status().get("running"):
+                return self.proton_runner
+            await self.proton_runner.stop()
+            self.proton_runner = None
+        if not is_proton_hooker_installed(self._tools_dir()):
+            return None
+        resolved = info or await asyncio.to_thread(detect_game_engine, app_id)
+        if not (resolved.engine == "proton_win32" and resolved.hook_supported and resolved.running):
+            return None
+        saved_codes = self.config.get("textractor_hook_codes") or {}
+        runner = ProtonTextractorRunner(
+            tools_dir=self._tools_dir(),
+            socket_path=socket_path,
+            wine_bin=resolved.proton_wine_bin,
+            compat_data_path=resolved.compat_data_path,
+            exe_path=resolved.exe_path,
+            pe_arch=resolved.pe_arch,
+            hook_code=str(saved_codes.get(app_id) or KNOWN_APP_HOOK_CODES.get(app_id, "")),
+            log=decky.logger,
+        )
+        if await runner.start():
+            self.proton_runner = runner
+            self._last_proton_error = ""
+            label = "LunaHook" if runner.backend_name == "lunahook" else "Textractor"
+            decky.logger.info(
+                f"Attached {label} ({resolved.pe_arch}) to WinPID {runner.win_pid}"
+            )
+            return runner
+        self._last_proton_error = runner.last_error
+        decky.logger.warning(f"Proton hooker attach skipped: {runner.last_error}")
+        return None
+
+    async def _live_attach_watch_loop(self) -> None:
+        """Clean up an attached Proton hook immediately if the game exits (never auto-attaches)."""
+        try:
+            while True:
+                await asyncio.sleep(2.0)
+                runner = self.proton_runner
+                if not runner:
+                    continue
+                try:
+                    still_running = runner.status().get("running")
+                    source = self.live_source
+                    if still_running and source:
+                        info = await asyncio.to_thread(detect_game_engine, source.path.stem)
+                        if not info.running or not info.hook_supported:
+                            still_running = False
+                    if not still_running:
+                        async with self._get_source_lock():
+                            if self.proton_runner is runner:
+                                await runner.stop()
+                                self.proton_runner = None
+                except Exception as exc:
+                    decky.logger.warning(f"Proton exit watch error: {exc}")
+        except asyncio.CancelledError:
+            pass
+
+    async def _set_dialogue_source(self, app_id, cleanup_hook: bool = True):
+        async with self._get_source_lock():
+            await self._set_dialogue_source_locked(app_id, cleanup_hook=cleanup_hook)
+
+    async def _set_dialogue_source_locked(self, app_id, cleanup_hook: bool = True):
         if not isinstance(app_id, str):
             raise ValueError("Expected a Steam app ID")
         current = self.live_source
+        current_bridge = self.live_bridge
+        current_runner = self.proton_runner
         if current and current.path.stem == app_id:
             return
-        replacement = None
-        if app_id:
-            replacement = DialogueSource(Path(self.data_dir, "live-dialogue"), app_id)
-            await replacement.start()
-        self.live_source = replacement
+        if cleanup_hook and self._managed_hook_game_dir:
+            try:
+                uninstall_renpy_hook(self._managed_hook_game_dir)
+            except OSError as exc:
+                decky.logger.warning(f"Failed to remove previous Ren'Py hook: {exc}")
+            self._managed_hook_game_dir = ""
+        elif not app_id:
+            self._managed_hook_game_dir = ""
+        self._hook_needs_restart = False
+
+        # Stop previous runner, bridge, and socket before binding the new ones.
+        self.live_source = None
+        self.live_bridge = None
+        self.proton_runner = None
+        if current_runner:
+            await current_runner.stop()
+        if current_bridge:
+            await current_bridge.stop()
         if current:
             await current.stop()
+
+        replacement = None
+        replacement_bridge = None
+        if app_id:
+            sock_dir = Path(self.data_dir, "live-dialogue")
+            replacement = DialogueSource(
+                sock_dir,
+                app_id,
+                history_path=self._live_history_path(app_id),
+            )
+            await replacement.start()
+            try:
+                bridge = LoopbackHookBridge(replacement.path, port=8767)
+                await bridge.start()
+                replacement_bridge = bridge
+            except OSError as exc:
+                decky.logger.warning(f"Loopback hook bridge unavailable on 127.0.0.1:8767: {exc}")
+
+            self.live_source = replacement
+            self.live_bridge = replacement_bridge
+            try:
+                info = await asyncio.to_thread(detect_game_engine, app_id)
+                if info.engine == "renpy" and info.game_dir:
+                    was_installed = info.hook_installed
+                    installed, hook_path = install_renpy_hook(
+                        info.game_dir,
+                        app_id,
+                        str(replacement.path),
+                        bridge_port=replacement_bridge.port if replacement_bridge else 8767,
+                    )
+                    if installed:
+                        self._managed_hook_game_dir = info.game_dir
+                        self._hook_needs_restart = bool(info.running and not was_installed)
+                        decky.logger.info(f"Installed Ren'Py live hook at {hook_path}")
+            except Exception as exc:
+                decky.logger.warning(f"Engine auto-hook skipped for {app_id}: {exc}")
+            return
+
+        self.live_source = None
+        self.live_bridge = None
 
     @traced
     async def get_settings(self) -> dict:
@@ -2747,15 +3110,13 @@ class Plugin:
             save_secret_api_key(self._secret_dir(), str(cleaned.pop("ai_slm_api_key") or ""))
         cleaned.pop("ai_slm_api_key_set", None)
         if "live_dialogue_app_id" in cleaned:
-            if not hasattr(self, "_source_lock"):
-                self._source_lock = asyncio.Lock()
-            async with self._source_lock:
+            async with self._get_source_lock():
                 previous = self.config.get("live_dialogue_app_id", "")
-                await self._set_dialogue_source(cleaned["live_dialogue_app_id"])
+                await self._set_dialogue_source_locked(cleaned["live_dialogue_app_id"])
                 try:
                     return self._save_settings(cleaned)
                 except OSError:
-                    await self._set_dialogue_source(previous)
+                    await self._set_dialogue_source_locked(previous)
                     raise
         return self._save_settings(cleaned)
 
