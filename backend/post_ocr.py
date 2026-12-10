@@ -546,3 +546,315 @@ class MeCabDakutenCorrector:
                 )
         return best_proposal
 
+
+# ─── Track 2 (Novel #1 / E4): Top-K Logit Confusion Gating ─────────────────
+
+
+def run_meiki_with_topk(
+    meiki_engine: Any,
+    bgr_image: Any,
+    det_threshold: float = 0.5,
+    rec_threshold: float = 0.1,
+    cand_threshold: float = 0.05,
+    punct_conf_factor: float = 1.0,
+    select_boxes_fn: Optional[Callable[[list[dict], int, int], list[dict]]] = None,
+) -> list[dict[str, Any]]:
+    """Run meikiocr preserving pre-NMS overlapping top-K character candidates per slot."""
+    if not (
+        hasattr(meiki_engine, "run_detection")
+        and hasattr(meiki_engine, "_preprocess_for_recognition")
+        and hasattr(meiki_engine, "_run_recognition_inference")
+    ):
+        return list(meiki_engine.run_ocr(bgr_image) or [])
+
+    import unicodedata
+    import numpy as np
+
+    h_img, w_img = bgr_image.shape[:2]
+    text_boxes = meiki_engine.run_detection(bgr_image, det_threshold) or []
+    if not text_boxes:
+        return []
+    if select_boxes_fn is not None and len(text_boxes) > 1:
+        filtered = select_boxes_fn(text_boxes, w_img, h_img)
+        if filtered:
+            text_boxes = filtered
+
+    results: list[dict[str, Any]] = [{"text": "", "chars": [], "is_vertical": False} for _ in range(len(text_boxes))]
+    h_indices, v_indices = [], []
+    for i, tb in enumerate(text_boxes):
+        x1, y1, x2, y2 = tb["bbox"]
+        if x2 > x1 and y2 > y1:
+            (v_indices if (y2 - y1) > (x2 - x1) else h_indices).append(i)
+
+    max_batch = int(getattr(meiki_engine, "max_batch_size", 8) or 8)
+    for indices, is_vertical in ((h_indices, False), (v_indices, True)):
+        if not indices:
+            continue
+        rec_batch, valid_indices, crop_metadata = meiki_engine._preprocess_for_recognition(
+            bgr_image, text_boxes, indices, is_vertical
+        )
+        if rec_batch is None:
+            continue
+
+        all_l, all_b, all_s = [], [], []
+        for i in range(0, len(rec_batch), max_batch):
+            chunk = rec_batch[i:i + max_batch]
+            lc, bc, sc = meiki_engine._run_recognition_inference(chunk, is_vertical)
+            all_l.append(lc)
+            all_b.append(bc)
+            all_s.append(sc)
+        labels_batch = np.concatenate(all_l, axis=0)
+        boxes_batch = np.concatenate(all_b, axis=0)
+        scores_batch = np.concatenate(all_s, axis=0)
+
+        candidates_by_idx: dict[int, list[dict[str, Any]]] = {}
+        for i, (labels, boxes, scores) in enumerate(zip(labels_batch, boxes_batch, scores_batch)):
+            orig_idx = valid_indices[i]
+            meta = crop_metadata[i]
+            gx1, gy1, gx2, gy2 = meta["orig_bbox"]
+            crop_w, crop_h = gx2 - gx1, gy2 - gy1
+            candidates_by_idx.setdefault(orig_idx, [])
+
+            for lbl, box, scr in zip(labels, boxes, scores):
+                scr_f = float(scr)
+                if scr_f < cand_threshold:
+                    continue
+                char = chr(int(lbl))
+                rx1, ry1, rx2, ry2 = box
+                if not is_vertical:
+                    eff_w = meta["effective_w"]
+                    if rx1 >= eff_w:
+                        continue
+                    rx1, rx2 = min(rx1, eff_w), min(rx2, eff_w)
+                    cx1, cx2 = (rx1 / eff_w) * crop_w, (rx2 / eff_w) * crop_w
+                    cy1, cy2 = (ry1 / 32.0) * crop_h, (ry2 / 32.0) * crop_h
+                    gx1_c, gy1_c = gx1 + int(cx1), gy1 + int(cy1)
+                    gx2_c, gy2_c = gx1 + int(cx2), gy1 + int(cy2)
+                    interval = (gx1_c, gx2_c)
+                else:
+                    eff_h = meta["effective_h"]
+                    if ry1 >= eff_h:
+                        continue
+                    ry1, ry2 = min(ry1, eff_h), min(ry2, eff_h)
+                    cx1, cx2 = (rx1 / 32.0) * crop_w, (rx2 / 32.0) * crop_w
+                    cy1, cy2 = (ry1 / eff_h) * crop_h, (ry2 / eff_h) * crop_h
+                    gx1_c, gy1_c = gx1 + int(cx1), gy1 + int(cy1)
+                    gx2_c, gy2_c = gx1 + int(cx2), gy1 + int(cy2)
+                    if gy2_c <= gy1_c:
+                        continue
+                    interval = (gy1_c, gy2_c)
+
+                candidates_by_idx[orig_idx].append({
+                    "char": char,
+                    "bbox": [gx1_c, gy1_c, gx2_c, gy2_c],
+                    "conf": scr_f,
+                    "interval": interval,
+                })
+
+        overlap_threshold = 0.4
+        eps = 1e-6
+        for orig_idx, candidates in candidates_by_idx.items():
+            for cand in candidates:
+                if cand["char"] != "\ufffd" and punct_conf_factor != 1.0 and unicodedata.category(cand["char"]).startswith("P"):
+                    cand["conf"] *= punct_conf_factor
+
+            # Keep real characters ahead of replacement glyphs during NMS without
+            # dropping uncontested '\ufffd' below rec_threshold (needed to trigger manga-ocr fallback).
+            candidates.sort(key=lambda c: (c["char"] != "\ufffd", c["conf"]), reverse=True)
+            accepted = []
+            for cand in candidates:
+                if cand["conf"] < rec_threshold:
+                    continue
+                i1_c, i2_c = cand["interval"]
+                len_c = i2_c - i1_c + eps
+                is_overlap = False
+                for acc in accepted:
+                    i1_a, i2_a = acc["interval"]
+                    if i1_c >= i2_a or i1_a >= i2_c:
+                        continue
+                    inter = max(0, min(i2_c, i2_a) - max(i1_c, i1_a))
+                    if (inter / min(len_c, i2_a - i1_a + eps)) > overlap_threshold:
+                        is_overlap = True
+                        break
+                if not is_overlap:
+                    accepted.append(cand)
+
+            for acc in accepted:
+                i1_a, i2_a = acc["interval"]
+                len_a = i2_a - i1_a + eps
+                alt_map: dict[str, float] = {acc["char"]: acc["conf"]}
+                for cand in candidates:
+                    i1_c, i2_c = cand["interval"]
+                    if i1_c >= i2_a or i1_a >= i2_c:
+                        continue
+                    inter = max(0, min(i2_c, i2_a) - max(i1_c, i1_a))
+                    if (inter / min(len_a, i2_c - i1_c + eps)) > 0.35:
+                        ch = cand["char"]
+                        if cand["conf"] > alt_map.get(ch, 0.0):
+                            alt_map[ch] = cand["conf"]
+                acc["top_k"] = sorted(alt_map.items(), key=lambda kv: kv[1], reverse=True)[:3]
+
+            accepted.sort(key=lambda c: c["interval"][0])
+            result_chars = [
+                {"char": c["char"], "bbox": c["bbox"], "conf": c["conf"], "top_k": c["top_k"]}
+                for c in accepted
+            ]
+            text = "".join(c["char"] for c in result_chars)
+            if hasattr(meiki_engine, "_fix_swapped_pairs"):
+                text, result_chars = meiki_engine._fix_swapped_pairs(text, result_chars)
+            results[orig_idx] = {"text": text, "chars": result_chars, "is_vertical": is_vertical}
+
+    return results
+
+
+def extract_uncertain_dakuten_positions(
+    chars: list[dict[str, Any]],
+    margin_threshold: float = 0.70,
+    low_conf_threshold: float = 0.85,
+) -> list[dict[str, Any]]:
+    """Flag character positions where top-K logits or low confidence indicate dakuten ambiguity."""
+    flagged = []
+    for idx, ch_info in enumerate(chars):
+        char = ch_info.get("char") or ch_info.get("text") or ""
+        if len(char) != 1 or char not in DAKUTEN_VARIANTS:
+            continue
+        valid_alts = set(DAKUTEN_VARIANTS[char])
+        top_k = ch_info.get("top_k") or ch_info.get("candidates")
+        if top_k and len(top_k) >= 2:
+            # Expect entries like (char, prob) or {"char": ..., "prob": ...}
+            norm_top = []
+            for entry in top_k[:3]:
+                if isinstance(entry, dict):
+                    norm_top.append((str(entry.get("char", "")), float(entry.get("prob", 0.0))))
+                elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                    norm_top.append((str(entry[0]), float(entry[1])))
+            if len(norm_top) >= 2:
+                p1 = norm_top[0][1]
+                alt_probs = [(c, p) for c, p in norm_top[1:] if c in valid_alts]
+                if alt_probs:
+                    alt_char, p2 = max(alt_probs, key=lambda x: x[1])
+                    if (p1 - p2) < margin_threshold:
+                        flagged.append({
+                            "index": idx,
+                            "char": char,
+                            "alternatives": [(alt_char, p2)],
+                            "p1": p1,
+                            "bbox": ch_info.get("bbox"),
+                            "source": "top_k_margin",
+                        })
+                continue
+
+        # Fallback when recognizer only exposes scalar top-1 conf
+        conf = float(ch_info.get("conf", 1.0))
+        if conf < low_conf_threshold:
+            rem = max(1e-4, 1.0 - conf)
+            alts = [(a, rem / len(valid_alts)) for a in DAKUTEN_VARIANTS[char]]
+            flagged.append({
+                "index": idx,
+                "char": char,
+                "alternatives": alts,
+                "p1": conf,
+                "bbox": ch_info.get("bbox"),
+                "source": "low_conf",
+            })
+    return flagged
+
+
+# ─── Track 3 (Approach B + Novel #1 / E5): KenLM Joint Vision-LM Reranker ──
+
+
+class KenLMJointReranker:
+    """Compact KenLM / SQLite Stupid-Backoff LM + OCR logit + Micro-CNN reranker (Track 3 / E5)."""
+
+    def __init__(
+        self,
+        model_path: str = "",
+        tagger: Any = None,
+        lm_scorer: Optional[Callable[[str], float]] = None,
+        lambda_lm: float = 0.50,
+        lambda_pix: float = 0.50,
+        auto_threshold: float = 1.5,
+        hint_threshold: float = 0.5,
+        max_beam: int = 16,
+    ):
+        self.model_path = model_path
+        self.tagger = tagger
+        self._lm_scorer = lm_scorer
+        self._ngram_lm: Optional[DialogueNgramLM] = None
+        self.lambda_lm = lambda_lm
+        self.lambda_pix = lambda_pix
+        self.auto_threshold = auto_threshold
+        self.hint_threshold = hint_threshold
+        self.max_beam = max_beam
+
+        if self._lm_scorer is None and model_path and os.path.exists(model_path):
+            try:
+                lm = DialogueNgramLM(model_path)
+                if lm.available:
+                    self._ngram_lm = lm
+            except Exception:
+                self._ngram_lm = None
+
+    @property
+    def available(self) -> bool:
+        return self._lm_scorer is not None or (self._ngram_lm is not None and self._ngram_lm.available)
+
+    def score_lm(self, text: str) -> float:
+        if self._lm_scorer is not None:
+            return float(self._lm_scorer(text))
+        if self._ngram_lm is None:
+            return 0.0
+        toks = [w.surface for w in self.tagger(text) if w.surface] if self.tagger is not None else list(text)
+        return float(self._ngram_lm.score_tokens(toks))
+
+    def rerank(
+        self,
+        text: str,
+        flagged_positions: list[dict[str, Any]],
+        pixel_log_probs: Optional[dict[int, dict[int, float]]] = None,
+    ) -> list[CorrectionProposal]:
+        if not text or not flagged_positions or not self.available:
+            return []
+
+        # Limit beam growth by sorting flagged positions by narrowest visual margin first
+        ordered = sorted(flagged_positions, key=lambda x: x["p1"] - x["alternatives"][0][1])[:4]
+        base_lm = self.score_lm(text)
+        proposals: list[CorrectionProposal] = []
+
+        for pos in ordered:
+            idx = pos["index"]
+            if idx < 0 or idx >= len(text):
+                continue
+            orig_ch = text[idx]
+            p1 = max(1e-6, float(pos["p1"]))
+            pix_orig = 0.0
+            if pixel_log_probs and idx in pixel_log_probs:
+                pix_orig = pixel_log_probs[idx].get(DIACRITIC_CLASS.get(orig_ch, 0), 0.0)
+            orig_total = math.log10(p1) + self.lambda_pix * pix_orig + self.lambda_lm * base_lm
+
+            best_alt = None
+            best_delta = 0.0
+            for alt_ch, p2 in pos["alternatives"]:
+                cand_text = text[:idx] + alt_ch + text[idx + 1:]
+                cand_lm = self.score_lm(cand_text)
+                pix_alt = 0.0
+                if pixel_log_probs and idx in pixel_log_probs:
+                    pix_alt = pixel_log_probs[idx].get(DIACRITIC_CLASS.get(alt_ch, 0), 0.0)
+                cand_total = math.log10(max(1e-6, float(p2))) + self.lambda_pix * pix_alt + self.lambda_lm * cand_lm
+                delta = cand_total - orig_total
+                if delta > best_delta:
+                    best_delta = delta
+                    best_alt = alt_ch
+
+            if best_alt is not None and best_delta >= self.hint_threshold:
+                tier = "auto" if best_delta >= self.auto_threshold else "hint"
+                proposals.append(CorrectionProposal(
+                    start=idx,
+                    end=idx + 1,
+                    original=orig_ch,
+                    replacement=best_alt,
+                    tier=tier,
+                    reason="kenlm_joint_rerank",
+                    score_delta=round(best_delta, 3),
+                ))
+        return proposals
