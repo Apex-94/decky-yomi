@@ -172,6 +172,19 @@ class EngineDetectorTest(unittest.TestCase):
             self.assertFalse(fex_exit.running)
             self.assertFalse(fex_exit.hook_supported)
 
+            # Bootstrapper Launcher.exe spawning real game binary (e.g. Launcher.exe -> DR1_us.exe)
+            dr_dir = root / "DRGame"
+            dr_dir.mkdir()
+            launcher_exe = dr_dir / "Launcher.exe"
+            real_exe = dr_dir / "DR1_us.exe"
+            launcher_exe.write_text("")
+            real_exe.write_text("")
+            _make_proc_entry(proc, 800, 1, ["/bin/reaper", "SteamLaunch", "AppId=413410", "--", str(ge_proton), "waitforexitandrun", str(launcher_exe)])
+            _make_proc_entry(proc, 801, 800, ["D:\\DRGame\\DR1_us.exe", "-ss", "-d3d"])
+            dr_info = detect_game_engine("413410", proc_root=proc)
+            self.assertTrue(dr_info.running)
+            self.assertEqual(dr_info.exe_path, str(real_exe))
+
 
 if __name__ == "__main__":
     unittest.main()

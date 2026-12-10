@@ -413,6 +413,7 @@ def _extract_proton_paths(tree: list[tuple[int, list[str]]], pe_arch: str = "") 
     """Find (proton_wine_bin, host_exe_path) from a Proton launch tree."""
     proton_root: Optional[Path] = None
     host_exe = ""
+    live_exe_name = ""
     for _, cmd in tree:
         for arg in cmd:
             if proton_root is None and (arg.endswith("/proton") or arg == "proton"):
@@ -421,6 +422,25 @@ def _extract_proton_paths(tree: list[tuple[int, list[str]]], pe_arch: str = "") 
                     proton_root = p
             if not host_exe and arg.lower().endswith(".exe") and Path(arg).exists():
                 host_exe = arg
+
+    # Prefer the live child game .exe over a bootstrapper (e.g. Launcher.exe -> DR1_us.exe).
+    for _, cmd in reversed(tree):
+        if _is_proton_wrapper_cmd(cmd):
+            continue
+        exe_tok = next((part for part in cmd if part.lower().endswith(".exe")), "")
+        if exe_tok:
+            live_exe_name = exe_tok.replace("\\", "/").rsplit("/", 1)[-1]
+            break
+
+    if host_exe and live_exe_name and Path(host_exe).name.lower() != live_exe_name.lower():
+        game_root = Path(host_exe).parent
+        direct = game_root / live_exe_name
+        if direct.is_file():
+            host_exe = str(direct)
+        else:
+            nested = next((p for p in game_root.rglob(live_exe_name) if p.is_file()), None)
+            if nested is not None:
+                host_exe = str(nested)
 
     if not pe_arch and host_exe:
         pe_arch = _detect_pe_arch(host_exe)
