@@ -53,24 +53,25 @@ jobs:
             VERSION="${{ inputs.version || 'dry-run' }}"
           fi
           STAGE="/tmp/decky-yomi-stage"
-          rm -rf "$STAGE"
-          mkdir -p "$STAGE/decky-yomi"
-          git archive HEAD | tar -x -C "$STAGE/decky-yomi"
-          cp -r dist "$STAGE/decky-yomi/dist"
-          rm -rf \
-            "$STAGE/decky-yomi/tests" \
-            "$STAGE/decky-yomi/scripts" \
-            "$STAGE/decky-yomi/simulator" \
-            "$STAGE/decky-yomi/.agents" \
-            "$STAGE/decky-yomi/.github" \
-            "$STAGE/decky-yomi/AGENTS.md" \
-            "$STAGE/decky-yomi/CONTRIBUTING.md" \
-            "$STAGE/decky-yomi/ARCHITECTURE.md"
+          ARCHIVE="/tmp/decky-yomi-archive"
+          rm -rf "$STAGE" "$ARCHIVE"
+          mkdir -p "$STAGE/decky-yomi/dist" "$ARCHIVE"
+          git archive HEAD | tar -x -C "$ARCHIVE"
+          cp -r \
+            "$ARCHIVE/main.py" \
+            "$ARCHIVE/backend" \
+            "$ARCHIVE/defaults" \
+            "$ARCHIVE/plugin.json" \
+            "$ARCHIVE/package.json" \
+            "$ARCHIVE/LICENSE" \
+            "$ARCHIVE/README.md" \
+            "$STAGE/decky-yomi/"
+          cp dist/index.js "$STAGE/decky-yomi/dist/index.js"
           ZIP_NAME="decky-yomi-${VERSION}.zip"
           (cd "$STAGE" && zip -r "${{ github.workspace }}/${ZIP_NAME}" decky-yomi)
           echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
-          unzip -l "${ZIP_NAME}" | grep -E "dist/index\.js|plugin\.json|package\.json|main\.py"
-          if unzip -l "${ZIP_NAME}" | grep -qE "secrets\.json|\.test_data|__pycache__|node_modules"; then
+          unzip -l "${ZIP_NAME}"
+          if unzip -l "${ZIP_NAME}" | grep -qE "secrets\.json|\.test_data|__pycache__|node_modules|docs/|index\.js\.map"; then
             echo "ERROR: Forbidden files found in release ZIP"
             exit 1
           fi
