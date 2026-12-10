@@ -1967,8 +1967,13 @@ class Plugin:
             rgb = np.array(im.convert("RGB"))
         img_h, img_w = rgb.shape[:2]
         bgr = rgb[:, :, ::-1].copy()
-        results = list(meiki_ocr_engine.run_ocr(bgr) or [])
+
+        results = run_meiki_with_topk(meiki_ocr_engine, bgr)
         results = self._filter_background_noise(results)
+        if self.config.get("enable_hud_filter", True):
+            results = filter_hud_and_ui_boxes(results, img_w=img_w, img_h=img_h)
+        if self.config.get("enable_native_2x_dakuten", False):
+            results = recover_dakuten_2x(meiki_ocr_engine, bgr, results)
 
         # In auto-detect mode on fullscreen captures, focus on the clustered dialogue region
         if self.config.get("ocr_mode") == "auto" and len(results) > 1:
@@ -1996,27 +2001,61 @@ class Plugin:
 
         results = self._filter_furigana_boxes(results)
         results = self._order_vertical_boxes(results)
-        lines = []
-        confs = []
-        for item in results:
-            txt = (item.get("text") or "").strip()
-            if txt:
-                lines.append(txt)
-            for ch in item.get("chars") or []:
-                if "conf" in ch:
-                    confs.append(float(ch["conf"]))
+        results = strip_trailing_cursor_artifact(results)
+        joined_text, all_chars = join_ocr_lines_with_chars(results)
+        confs = [float(ch["conf"]) for ch in all_chars if "conf" in ch and ch.get("char") != " "]
         mean_conf = (sum(confs) / len(confs)) if confs else 1.0
         min_conf = min(confs) if confs else 1.0
         return {
-            "text": "".join(lines),
+            "text": joined_text,
             "mean_conf": round(mean_conf, 3),
             "min_conf": round(min_conf, 3),
             "box_count": len(results),
+            "chars": all_chars,
+            "is_vertical": is_vertical_layout(results),
+            "results": results,
+            "img_w": img_w,
+            "img_h": img_h,
         }
 
     def _run_meiki_sync(self, image_path: str) -> str:
         """Run MeikiOCR synchronously on an image file and return joined text."""
         return self._run_meiki_detailed(image_path)["text"]
+
+    def _run_meiki_clahe_retry(self, image_path: str) -> Optional[dict]:
+        """Retry MeikiOCR on a CLAHE luminance-enhanced copy for faint/low-contrast lines."""
+        import tempfile
+        import numpy as np
+        from PIL import Image
+        try:
+            with Image.open(image_path) as im:
+                rgb = np.array(im.convert("RGB"))
+            bgr = rgb[:, :, ::-1].copy()
+            enhanced_bgr = enhance_faint_line_clahe(bgr)
+            enhanced_rgb = enhanced_bgr[:, :, ::-1]
+            fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="decky_yomi_clahe_")
+            os.close(fd)
+            try:
+                Image.fromarray(enhanced_rgb).save(tmp_path)
+                return self._run_meiki_detailed(tmp_path)
+            finally:
+                self._cleanup_file(tmp_path)
+        except Exception as e:
+            decky.logger.warning(f"CLAHE retry skipped: {e}")
+            return None
+
+    def _get_roi_cache(self) -> DialogueROICache:
+        cache = getattr(self, "_roi_cache", None)
+        if cache is None:
+            cache = DialogueROICache(Path(self.data_dir, "roi_cache.json"))
+            self._roi_cache = cache
+        return cache
+
+    async def get_cached_game_roi(self, app_id: str) -> Optional[dict]:
+        return self._get_roi_cache().get_roi(app_id)
+
+    async def reset_game_roi(self, app_id: str) -> dict:
+        return {"reset": self._get_roi_cache().reset_roi(app_id)}
 
     def _should_log_ocr_text(self) -> bool:
         """Return True only when OCR text preview logging is explicitly opted in."""
@@ -2059,6 +2098,39 @@ class Plugin:
             text = sep.join(chunks) if sep else self._merge_ocr_chunks(chunks)
         return text, len(regions)
 
+    def _run_manga_on_boxes(self, image_path: str, boxes: list[dict], engine=None) -> tuple[str, int]:
+        """Run manga-ocr only on tight cropped boxes (avoids full-screen background noise)."""
+        from PIL import Image, ImageEnhance
+        global last_manga_ocr_used
+        active_engine = engine or manga_ocr_engine
+        last_manga_ocr_used = time.monotonic()
+        with Image.open(image_path) as raw_img:
+            img = raw_img.convert("RGB")
+        w, h = img.size
+        chunks = []
+        used = 0
+        for item in boxes:
+            bounds = self._result_box_bounds(item) or item.get("bbox")
+            if not bounds or len(bounds) != 4:
+                continue
+            x1 = max(0, int(bounds[0]) - 6)
+            y1 = max(0, int(bounds[1]) - 6)
+            x2 = min(w, int(bounds[2]) + 6)
+            y2 = min(h, int(bounds[3]) + 6)
+            if x2 <= x1 or y2 <= y1:
+                continue
+            crop = img.crop((x1, y1, x2, y2))
+            if self.config.get("ocr_preprocess", True):
+                try:
+                    crop = ImageEnhance.Contrast(crop).enhance(1.3)
+                except Exception:
+                    pass
+            chunk = (active_engine(crop) or "").strip()
+            used += 1
+            if chunk and not all(c in "・．.。、,，!！?？ー-―… " for c in chunk):
+                chunks.append(chunk)
+        return "".join(chunks), used
+
     @traced
     async def run_ocr(self, image_path: str) -> str:
         """Run Japanese OCR on an image. Returns recognized text."""
@@ -2074,18 +2146,49 @@ class Plugin:
             try:
                 details = await loop.run_in_executor(None, self._run_meiki_detailed, image_path)
                 text = details["text"]
+                self._last_ocr_chars = details.get("chars") or []
+                self._last_ocr_results = details.get("results") or []
+                self._last_ocr_dims = (details.get("img_w", 0), details.get("img_h", 0))
+
+                # Track 5 (E7a): CLAHE contrast boost for faint/low-confidence lines before escalating
+                if (
+                    self.config.get("enable_faint_clahe", True)
+                    and details["box_count"] > 0
+                    and details["mean_conf"] < 0.75
+                ):
+                    clahe_details = await loop.run_in_executor(None, self._run_meiki_clahe_retry, image_path)
+                    if clahe_details and clahe_details["text"] and clahe_details["mean_conf"] > details["mean_conf"] + 0.03:
+                        details = clahe_details
+                        text = details["text"]
+                        self._last_ocr_chars = details.get("chars") or []
+                        self._last_ocr_results = details.get("results") or []
+
+                vertical_escalate = (
+                    self.config.get("enable_lazy_vertical_manga_ocr", True)
+                    and details.get("is_vertical", False)
+                    and details["mean_conf"] < 0.85
+                )
+                has_replacement = "\ufffd" in text
                 low_conf = details["box_count"] > 0 and (not text or details["mean_conf"] < 0.55)
-                if low_conf and self.config.get("auto_ocr_fallback", True):
+                if (low_conf or vertical_escalate or has_replacement) and self.config.get("auto_ocr_fallback", True):
                     fallback_engine = await loop.run_in_executor(None, self._load_manga_ocr_sync)
                     if fallback_engine is not None:
-                        fb_text, fb_regions = await loop.run_in_executor(
-                            None, self._run_manga_ocr_sync, image_path, fallback_engine
-                        )
+                        v_boxes = [r for r in (details.get("results") or []) if r.get("is_vertical")]
+                        if vertical_escalate and v_boxes:
+                            fb_text, fb_regions = await loop.run_in_executor(
+                                None, self._run_manga_on_boxes, image_path, v_boxes, fallback_engine
+                            )
+                        else:
+                            fb_text, fb_regions = await loop.run_in_executor(
+                                None, self._run_manga_ocr_sync, image_path, fallback_engine
+                            )
                         if fb_text and fb_text.strip():
                             decky.logger.info(
                                 f"Low MeikiOCR confidence ({details['mean_conf']}); escalated to manga-ocr ({fb_regions} regions)"
                             )
                             text = fb_text
+                            self._last_ocr_chars = []
+                            self._last_ocr_results = []
                 if self.config.get("auto_copy_clipboard", False) and text:
                     try:
                         subprocess.run(["wl-copy", text], check=False)
@@ -2214,13 +2317,24 @@ class Plugin:
     # ════════════════════════════════════════════════════════════
 
     @traced
-    async def capture_and_analyze(self, region: dict = None) -> dict:
+    async def capture_and_analyze(self, region: dict = None, app_id: str = "") -> dict:
         """
         The main entry point called from the frontend.
         Captures screen → OCR → segments → looks up every word.
         """
+        used_cached_roi = False
         if region is None:
-            region = self.get_configured_region()
+            if (
+                app_id
+                and self.config.get("enable_roi_cache", False)
+                and self.config.get("ocr_mode") == "auto"
+            ):
+                cached = self._get_roi_cache().get_roi(app_id)
+                if cached:
+                    region = cached
+                    used_cached_roi = True
+            if region is None:
+                region = self.get_configured_region()
 
         # Step 1: Capture into a request-private file (optionally waiting for animation to settle)
         image_path = await self._capture_stable_frame(region)
@@ -2230,6 +2344,16 @@ class Plugin:
         try:
             # Step 2: OCR from the request-private file
             raw_text = await self.run_ocr(image_path)
+            if (
+                app_id
+                and not used_cached_roi
+                and self.config.get("enable_roi_cache", False)
+                and self.config.get("ocr_mode") == "auto"
+            ):
+                dims = getattr(self, "_last_ocr_dims", (0, 0))
+                last_res = getattr(self, "_last_ocr_results", None)
+                if last_res and dims[0] > 0 and dims[1] > 0:
+                    self._get_roi_cache().update_from_capture(app_id, last_res, dims[0], dims[1])
             published_path = self._publish_latest_capture(image_path)
             if raw_text.startswith("ERROR"):
                 return {"error": raw_text}
@@ -2259,6 +2383,58 @@ class Plugin:
             return {"error": "No text detected. Try a smaller region or enter text manually."}
         if getattr(sys, "frozen", False):
             return await self._worker_call("analyze_text", raw_text, image_path)
+
+        ocr_fixes = []
+        soft_hints = []
+        if self.config.get("enable_mecab_dakuten_fix", True) or self.config.get("enable_kenlm_rerank", False):
+            global kenlm_reranker, dakuten_micro_cnn
+            klm_path = self._resolve_model_asset("kenlm_model_path", ("ja_dialogue.klm", "ja_dialogue_lm.db"))
+            if self.config.get("enable_kenlm_rerank", False) and klm_path:
+                if kenlm_reranker is None or kenlm_reranker.model_path != klm_path:
+                    kenlm_reranker = KenLMJointReranker(model_path=klm_path, tagger=morphological_tagger)
+            cnn_path = self._resolve_model_asset("dakuten_cnn_model_path", ("dakuten_cnn.onnx", "dakuten_cnn.npz"))
+            if self.config.get("enable_dakuten_cnn", False) and cnn_path:
+                if dakuten_micro_cnn is None or dakuten_micro_cnn.onnx_path != cnn_path:
+                    dakuten_micro_cnn = DakutenMicroCNN(onnx_path=cnn_path)
+            bgr_img = None
+            if (
+                self.config.get("enable_dakuten_cnn", False)
+                and dakuten_micro_cnn is not None
+                and dakuten_micro_cnn.available
+                and image_path
+                and os.path.exists(image_path)
+            ):
+                try:
+                    import numpy as np
+                    from PIL import Image
+                    with Image.open(image_path) as im:
+                        bgr_img = np.array(im.convert("RGB"))[:, :, ::-1].copy()
+                except Exception:
+                    bgr_img = None
+            dict_exists = None
+            if dictionary_engine is not None:
+                def _dict_exists(term: str) -> bool:
+                    try:
+                        return bool(dictionary_engine.lookup(term, lookup_chars=False, lookup_ne=False).entries)
+                    except Exception:
+                        return False
+                dict_exists = _dict_exists
+            post = apply_post_ocr_corrections(
+                raw_text,
+                tagger=morphological_tagger,
+                chars=getattr(self, "_last_ocr_chars", None),
+                bgr_image=bgr_img,
+                dictionary_exists=dict_exists,
+                kenlm_reranker=kenlm_reranker if self.config.get("enable_kenlm_rerank", False) else None,
+                dakuten_cnn=dakuten_micro_cnn if self.config.get("enable_dakuten_cnn", False) else None,
+                enable_mecab_fix=bool(self.config.get("enable_mecab_dakuten_fix", True)),
+                enable_soft_hints=bool(self.config.get("enable_soft_hints", True)),
+            )
+            raw_text = post["text"]
+            ocr_fixes = post["applied_fixes"]
+            soft_hints = post["soft_hints"]
+            self._last_ocr_chars = None
+
         words = (await self.segment_text(raw_text) if self.config.get("auto_segment", True)
                  else [{"surface": raw_text, "reading": "", "lemma": raw_text, "pos": "unknown"}])
 
@@ -2277,12 +2453,17 @@ class Plugin:
             if len(history) > 5:
                 del history[:-5]
 
-        return {
+        payload = {
             "raw_text": raw_text,
             "words": results,
             "image_path": image_path,
             "timestamp": datetime.now().isoformat(),
         }
+        if ocr_fixes:
+            payload["ocr_fixes"] = ocr_fixes
+        if soft_hints:
+            payload["soft_hints"] = soft_hints
+        return payload
 
     @traced
     async def get_ai_status(self) -> dict:
@@ -2324,7 +2505,7 @@ class Plugin:
                 grammar,
                 endpoint,
                 self.config.get("ai_slm_model", ""),
-                12.0,
+                25.0 if mode == "sentence" else 12.0,
                 self._get_api_key(),
                 history,
                 mode,
