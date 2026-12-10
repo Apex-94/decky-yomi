@@ -1,5 +1,11 @@
+import { Router } from "@decky/ui";
 import { call } from "@decky/api";
 import type { AnalysisResult, Settings } from "./types";
+
+export function runningAppId(): string {
+  const id = Router?.MainRunningApp?.appid;
+  return id ? String(id) : "";
+}
 
 export interface RegionPreview {
   visible: boolean;
@@ -374,9 +380,9 @@ class ShortcutManager {
     }, 450);
 
     try {
-      const result = await call<[region: any], AnalysisResult>(
+      const result = await call<[region: any, appId: string], AnalysisResult>(
         "capture_and_analyze",
-        region ?? null
+        region ?? null, runningAppId()
       );
       clearTimeout(loadingRevealTimer);
 

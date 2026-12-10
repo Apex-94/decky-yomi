@@ -65,6 +65,7 @@ export interface WordResult {
 
 /** Full pipeline result from capture_and_analyze */
 export interface AnalysisResult {
+  text_source?: "live";
   raw_text: string;
   words: WordResult[];
   image_path: string;
@@ -74,6 +75,7 @@ export interface AnalysisResult {
 
 /** Plugin settings */
 export interface Settings {
+  live_dialogue_app_id?: string;
   ocr_mode: "fullscreen" | "bottom_30" | "bottom_40" | "center" | "custom" | "region" | "auto";
   custom_region_x?: number;
   custom_region_y?: number;

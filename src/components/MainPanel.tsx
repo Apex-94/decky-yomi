@@ -9,7 +9,7 @@ import {
 } from "@decky/ui";
 import { call, trace } from "../utils/diagnostics";
 import { toaster } from "@decky/api";
-import { resolveRegionBox, shortcutManager } from "../utils/shortcutManager";
+import { resolveRegionBox, runningAppId, shortcutManager } from "../utils/shortcutManager";
 import { OCRPanel } from "./OCRPanel";
 import { DictionaryResults } from "./DictionaryResults";
 import { VocabList } from "./VocabList";
@@ -102,9 +102,9 @@ export const MainPanel: FC = () => {
     setLoading(true);
     setActiveTab("read");
     try {
-      const result = await call<[region: any], AnalysisResult>(
+      const result = await call<[region: any, appId: string], AnalysisResult>(
         "capture_and_analyze",
-        region ?? null
+        region ?? null, runningAppId()
       );
       setAnalysisResult(result);
       if (result.raw_text) setText(result.raw_text);

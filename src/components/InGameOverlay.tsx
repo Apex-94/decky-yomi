@@ -610,6 +610,7 @@ const OverlayResultsCard: FC = () => {
             }}
           >
             <div style={{ flex: 1, minWidth: 0 }}>
+              {state.result.text_source === "live" && <small>Game dialogue</small>}
               <SentenceStrip
                 rawText={state.result.raw_text}
                 words={words}

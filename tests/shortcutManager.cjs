@@ -31,6 +31,7 @@ const api = {};
 vm.runInNewContext(outputText, {
   exports: api,
   require: name => {
+    if (name === "@decky/ui") return { Router: {} };
     assert.equal(name, "@decky/api");
     return { call };
   },

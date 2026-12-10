@@ -30,6 +30,7 @@ PY_MODULES = os.path.join(PLUGIN_DIR, "py_modules")
 if os.path.exists(PY_MODULES) and PY_MODULES not in sys.path:
     sys.path.insert(0, PY_MODULES)
 
+from backend.text_source import DialogueSource
 from backend.japanese import JapaneseLookup, custom_dictionaries
 from backend.local_ai import (
     LocalSlmExplainer,
@@ -212,6 +213,7 @@ class Plugin:
     """Decky Yomi — Japanese Learning Plugin Backend"""
 
     # ─── State ───────────────────────────────────────────────────
+    live_source = None
     config: dict = {}
     config_path: str = ""
     vocab_db_path: str = ""
@@ -270,6 +272,11 @@ class Plugin:
         # Load config
         self._load_config()
 
+        try:
+            await self._set_dialogue_source(self.config.get("live_dialogue_app_id", ""))
+        except (ValueError, OSError) as exc:
+            decky.logger.warning(f"Live dialogue unavailable: {exc}")
+
         # Initialize vocabulary database
         self._init_vocab_db()
 
@@ -290,6 +297,7 @@ class Plugin:
     async def _unload(self):
         """Clean up on plugin unload."""
         decky.logger.info("Decky Yomi: Unloading...")
+        await self._set_dialogue_source("")
         if getattr(self, "controller_monitor", None):
             self.controller_monitor.stop()
         proc = getattr(self, "engine_process", None)
@@ -2012,11 +2020,19 @@ class Plugin:
     # ════════════════════════════════════════════════════════════
 
     @traced
-    async def capture_and_analyze(self, region: dict = None) -> dict:
+    async def capture_and_analyze(self, region: dict = None, app_id: str = "") -> dict:
         """
         The main entry point called from the frontend.
         Captures screen → OCR → segments → looks up every word.
         """
+        source = self.live_source
+        if region is None and source and app_id == source.path.stem:
+            line = source.current()
+            if line is not None:
+                result = await self.analyze_text(line, source="live")
+                self.latest_result = result
+                return result
+
         if region is None:
             region = self.get_configured_region()
 
@@ -2051,12 +2067,13 @@ class Plugin:
         return getattr(self, "latest_result", None) or {"raw_text": "", "words": []}
 
     @traced
-    async def analyze_text(self, raw_text: str, image_path: str = "") -> dict:
-        raw_text = raw_text.strip()
-        if not raw_text:
+    async def analyze_text(self, raw_text: str, image_path: str = "", source: str = "ocr") -> dict:
+        if source != "live":
+            raw_text = raw_text.strip()
+        if not raw_text.strip():
             return {"error": "No text detected. Try a smaller region or enter text manually."}
         if getattr(sys, "frozen", False):
-            return await self._worker_call("analyze_text", raw_text, image_path)
+            return await self._worker_call("analyze_text", raw_text, image_path, source)
         words = (await self.segment_text(raw_text) if self.config.get("auto_segment", True)
                  else [{"surface": raw_text, "reading": "", "lemma": raw_text, "pos": "unknown"}])
 
@@ -2076,6 +2093,7 @@ class Plugin:
                 del history[:-5]
 
         return {
+            **({"text_source": "live"} if source == "live" else {}),
             "raw_text": raw_text,
             "words": results,
             "image_path": image_path,
@@ -2702,6 +2720,20 @@ class Plugin:
                 decky.logger.warning(f"Failed to strip legacy key from config.json: {e}")
         decky.logger.info(f"Config loaded: {len(self.config)} keys")
 
+    async def _set_dialogue_source(self, app_id):
+        if not isinstance(app_id, str):
+            raise ValueError("Expected a Steam app ID")
+        current = self.live_source
+        if current and current.path.stem == app_id:
+            return
+        replacement = None
+        if app_id:
+            replacement = DialogueSource(Path(self.data_dir, "live-dialogue"), app_id)
+            await replacement.start()
+        self.live_source = replacement
+        if current:
+            await current.stop()
+
     @traced
     async def get_settings(self) -> dict:
         """Return current settings without exposing stored API secrets."""
@@ -2714,11 +2746,26 @@ class Plugin:
         if "ai_slm_api_key" in cleaned:
             save_secret_api_key(self._secret_dir(), str(cleaned.pop("ai_slm_api_key") or ""))
         cleaned.pop("ai_slm_api_key_set", None)
-        self.config.update(cleaned)
+        if "live_dialogue_app_id" in cleaned:
+            if not hasattr(self, "_source_lock"):
+                self._source_lock = asyncio.Lock()
+            async with self._source_lock:
+                previous = self.config.get("live_dialogue_app_id", "")
+                await self._set_dialogue_source(cleaned["live_dialogue_app_id"])
+                try:
+                    return self._save_settings(cleaned)
+                except OSError:
+                    await self._set_dialogue_source(previous)
+                    raise
+        return self._save_settings(cleaned)
+
+    def _save_settings(self, cleaned):
+        updated = {**self.config, **cleaned}
         try:
             with open(self.config_path, "w") as f:
-                json.dump(self.config, f, indent=2)
+                json.dump(updated, f, indent=2)
         except Exception as e:
             decky.logger.error(f"Failed to save config: {e}")
             raise
+        self.config = updated
         return {**self.config, "ai_slm_api_key_set": bool(self._get_api_key())}

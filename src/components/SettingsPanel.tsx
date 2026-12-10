@@ -13,7 +13,7 @@ import {
 import { call } from "../utils/diagnostics";
 import { openFilePicker, FileSelectionType, toaster } from "@decky/api";
 import { DownloadManager } from "./DownloadManager";
-import { shortcutManager, resolveRegionBox } from "../utils/shortcutManager";
+import { shortcutManager, resolveRegionBox, runningAppId } from "../utils/shortcutManager";
 import type { AIStatus, CustomDictInfo, EngineStatus, Settings } from "../utils/types";
 
 interface SettingsPanelProps {
@@ -302,6 +302,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
     );
   }
 
+  const appId = runningAppId();
   return (
     <>
       {/* ── Hardware Controls & Shortcuts ── */}
@@ -323,6 +324,18 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
               updateSetting("hotkey_trigger", opt.data);
               shortcutManager.refreshSettings();
             }}
+          />
+        </PanelSectionRow>
+      </PanelSection>
+
+      <PanelSection title="Live dialogue">
+        <PanelSectionRow>
+          <ToggleField
+            label="Use a game-provided dialogue stream"
+            description={appId ? "Use a local adapter for this game. Missing lines use OCR." : "Start a game to enable its dialogue adapter."}
+            checked={!!appId && settings.live_dialogue_app_id === appId}
+            disabled={!appId || saving}
+            onChange={(enabled) => updateSetting("live_dialogue_app_id", enabled ? appId : "")}
           />
         </PanelSectionRow>
       </PanelSection>
