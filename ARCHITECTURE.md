@@ -6,41 +6,46 @@ This document covers the high-level system architecture and low-level module des
 
 ## 1. High-Level Design (HLD)
 
-Decky Yomi runs across three isolated execution boundaries on SteamOS:
+Decky Yomi runs across three isolated execution boundaries on SteamOS (`x86_64`) and Linux ARM64 (`aarch64`):
 
-1. **Steam CEF UI (`src/`)**: TypeScript/React bundle loaded by Decky Loader inside Steam's Chromium Embedded Framework (`SP` / QAM). It renders both the Quick Access Menu panel and the global in-game overlay.
-2. **Decky Plugin Backend (`main.py`)**: Python async backend hosted inside Decky's frozen `PluginLoader` process (PyInstaller). Handles configuration, SQLite persistence, screen capture, hardware button polling, and dependency management.
-3. **Standalone Engine Worker (`backend/engine_worker.py`)**: A separate `/usr/bin/python3 -I` child process that isolates heavy ML/NLP dependencies (`meikiocr`, `onnxruntime`, `manga-ocr`, `torch`, `fugashi`, `jamdict`) installed in `~/homebrew/settings/decky-yomi/py_modules` from Decky's frozen runtime.
+1. **Steam CEF UI (`src/`)**: TypeScript/React bundle loaded by Decky Loader inside Steam's Chromium Embedded Framework (`SP` / Quick Access Menu). It renders the QAM tabs (`Read`, `Vocab`, `Settings`, `Setup`) and the global `DeckyYomiOverlay` modal.
+2. **Decky Plugin Backend (`main.py`)**: Python async backend hosted inside Decky's frozen `PluginLoader` process (PyInstaller). Handles configuration and secret storage, SQLite persistence, screen capture, hardware/shared-memory controller polling, optional AI contextual explanations, and dependency management.
+3. **Standalone Engine Worker (`backend/engine_worker.py`)**: A separate `/usr/bin/python3 -I` child process that isolates heavy ML/NLP dependencies (`meikiocr`, `onnxruntime`, `manga-ocr`, `torch`, `fugashi`, `unidic-lite`, `jamdict`) installed in `~/homebrew/settings/decky-yomi/py_modules` from Decky's frozen runtime.
 
 ```mermaid
 flowchart TD
     Game["Game / Visual Novel (Gamescope)"]
-    HW["Steam Deck Controller (/dev/hidraw*)"]
+    HW["Controller Input (/dev/hidraw* or DroidDeck RBIF)"]
     UI["Steam CEF Frontend (React / @decky/ui)"]
     Backend["Decky Backend (main.py in PluginLoader)"]
     Worker["Engine Worker (standalone python3 -I)"]
+    AI["Optional AI Endpoint (Ollama / OpenAI-compatible)"]
     Store["Local Storage (settings/decky-yomi/)"]
 
-    HW -->|"64-byte HID packets"| Backend
+    HW -->|"HID packets / RBIF ring"| Backend
     UI -->|"Decky RPC (call)"| Backend
-    Game -->|"PipeWire / ffmpeg x11grab"| Backend
+    Game -->|"PipeWire / ffmpeg / grim / spectacle"| Backend
     Backend -->|"newline JSON stdin/stdout"| Worker
-    Worker -->|"py_modules + HF models"| Store
-    Backend -->|"config.json, vocab.db, custom_dicts.db, diagnostics.jsonl"| Store
+    Backend -->|"HTTPS / local HTTP"| AI
+    Worker -->|"py_modules, OCR models, LM/CNN models, roi_cache.json"| Store
+    Backend -->|"config.json, secrets.json, vocab.db, custom_dicts.db, diagnostics.jsonl"| Store
 ```
 
 ### Key Design Decisions
 
-- **Worker isolation (`engine_worker.py`)**: Decky's `PluginLoader` runs as a frozen binary whose `sys.executable` points to `PluginLoader` rather than system Python. Running `MeikiOCR`, `MangaOcr`, `fugashi`, and `jamdict` inside a dedicated `/usr/bin/python3 -I` subprocess avoids ABI/library collisions and keeps `PluginLoader` startup fast.
-- **Private installer environment**: Dependency installation bootstraps a private `venv`/`ensurepip` (`installer-venv`) using `/usr/bin/python3 -I` with `TMPDIR` inside `~/homebrew/settings/decky-yomi/installer-tmp`, preventing RAM-backed `/tmp` exhaustion.
-- **Hardware HID shortcut polling**: Steam consumes controller events before browser listeners see them during gameplay, so `ControllerButtonMonitor` reads raw HID packets directly from `/dev/hidraw*` (`:1.2` interface) to detect rear grip holds (`L4`/`R4`/`L5`/`R5`).
+- **Worker isolation (`backend/engine_worker.py`)**: Decky's `PluginLoader` runs as a frozen binary whose `sys.executable` points to `PluginLoader` rather than system Python. Running `MeikiOCR`, `MangaOcr`, `fugashi`, `jamdict`, and post-OCR models inside a dedicated `/usr/bin/python3 -I` subprocess avoids ABI/library collisions and keeps `PluginLoader` startup fast.
+- **Lazy heavy-model lifecycle**: `MeikiOCR` (ONNX) is loaded eagerly, whereas `MangaOcr` (PyTorch ViT) is deferred when `ocr_engine == "meikiocr"` and only lazy-loaded on explicit fallback or vertical low-confidence escalation, then automatically unloaded after `ai_idle_unload_seconds` (`120s` default) to conserve Steam Deck unified RAM.
+- **Zero-compile post-OCR recovery (`backend/post_ocr.py`, `backend/ngram_lm.py`, `backend/dakuten_cnn.py`)**: Combines per-game persistent dialogue ROI caching (`DialogueROICache`), HUD/UI box filtering, native-resolution 2× Lanczos dakuten re-reads, deterministic MeCab span-merging (`MeCabDakutenCorrector`), a read-only SQLite 4-gram Stupid-Backoff / optional KenLM reranker (`DialogueNgramLM`), and a 32×32 pure-NumPy / ONNX `DakutenMicroCNN` classifier—avoiding C++ build toolchains on SteamOS while surfacing uncertain edits as non-destructive `soft_hints`.
+- **Private installer environment**: Dependency installation bootstraps a private `venv` (`installer-venv`, falling back to `--without-pip` + hash-verified `get-pip.py` when `ensurepip` is missing) using `/usr/bin/python3 -I` with `TMPDIR` inside `~/homebrew/settings/decky-yomi/installer-tmp` and hash-pinned CPU PyTorch wheels (`x86_64` and `aarch64`), preventing RAM-backed `/tmp` exhaustion.
+- **Hardware HID & RBIF shortcut polling**: Steam consumes controller events before browser listeners see them during gameplay, so `ControllerButtonMonitor` reads raw HID packets from `/dev/hidraw*` (`:1.2` interface) on Steam Deck or DroidDeck's `RBIF`/`IMU1` shared-memory input ring on ARM64 to detect rear grip holds (`L4`/`R4`/`L5`/`R5`).
 - **Native modal input trapping**: When the interactive overlay opens, `InGameOverlay` opens a native Steam `showModal` (`ModalRoot` + `Focusable`) on `GamepadUI_Full_Root` (`SP`), keeping `ABXY` and D-Pad presses inside the overlay rather than forwarding them to the game underneath.
+- **Secret isolation**: API keys for optional AI dialogue explanations are stored exclusively via `DECKY_YOMI_API_KEY` or owner-only `0600` `secrets.json`, never persisted in `config.json` or returned in `get_settings()`.
 
 ---
 
 ## 2. Low-Level Design (LLD)
 
-### 2.1 Capture, OCR, and Lookup Sequence
+### 2.1 Capture, OCR, Post-OCR, and Lookup Sequence
 
 ```mermaid
 sequenceDiagram
@@ -55,71 +60,123 @@ sequenceDiagram
     SM->>PY: "get_hidraw_button_state() every 80ms"
     PY-->>SM: "{ success: true, buttons: ['L4'] }"
     SM->>SM: "Hide badge/guide, wait 90ms for clean frame"
-    SM->>PY: "capture_and_analyze(null)"
-    PY->>PY: "capture_screen() -> PipeWire / ffmpeg -> _crop_image()"
+    SM->>PY: "capture_and_analyze(region, app_id)"
+    PY->>PY: "Optional DialogueROICache lookup + _capture_stable_frame()"
     Note over SM,UI: "Loading modal shown at 450ms if still running"
-    PY->>EW: "run_ocr(capture.png)"
+    PY->>EW: "run_ocr(capture-<uuid>.png)"
+    EW->>EW: "MeikiOCR + top-K + HUD filter + 2x dakuten + CLAHE / lazy manga_ocr"
     EW-->>PY: "Recognized Japanese string"
-    PY->>EW: "analyze_text(raw_text, image_path)"
-    EW-->>PY: "Expression spans, components, and ranked dictionary entries"
+    PY->>EW: "analyze_text(raw_text, capture.png)"
+    EW->>EW: "apply_post_ocr_corrections() -> segment_text() -> JapaneseLookup + grammar"
+    EW-->>PY: "AnalysisResult (words, grammar, ocr_fixes, soft_hints)"
     PY-->>SM: "AnalysisResult"
     SM->>UI: "showModal(OverlayModalHost)"
-    User->>SM: "D-Pad / L1 / R1 / A / Y / B"
-    SM->>UI: "OverlayAction events"
+    User->>SM: "D-Pad / L1 / R1 / A / X / Y / B"
+    SM->>UI: "OverlayAction events (+ optional explain_grammar_ai)"
 ```
 
-### 2.2 Frontend Components (`src/`)
+### 2.2 Frontend Components & Utilities (`src/`)
 
 | File | Responsibility |
 | --- | --- |
-| `src/index.tsx` | Registers QAM panel (`MainPanel`), global overlay (`routerHook.addGlobalComponent("DeckyYomiOverlay", InGameOverlay)`), diagnostics, and `shortcutManager.start()`. |
-| `src/utils/shortcutManager.ts` | Polls `get_hidraw_button_state` every `80ms`; manages `L4` hold trigger (`380ms`), `regionPreview` timer (`4.5s` or pinned), `30s` inactivity auto-dismiss, and edge-triggered/repeat `OverlayAction` dispatch (`prev_word`, `next_word`, `prev_defined`, `next_defined`, `prev_entry`, `next_entry`, `save_word`, `recapture`, `dismiss`). |
-| `src/components/InGameOverlay.tsx` | Renders `#decky-yomi-region-guide` (`UIComposition.Notification`) and the holding badge; opens Steam's `showModal` (`ModalRoot` + `Focusable`) with `OverlayResultsCard` when `state.visible` is true. |
-| `src/components/MainPanel.tsx` | 2-column QAM navigation (`OCR`, `Results`, `Vocab`, `Settings`, `Setup`), engine readiness banner, and toast notifications. |
-| `src/components/OCRPanel.tsx` | Region preset dropdown, manual capture trigger, preview guide trigger, and manual Japanese text lookup (`analyze_text`). |
-| `src/components/SettingsPanel.tsx` | Configures `ocr_engine` (`meikiocr` / `manga_ocr`), `hotkey_trigger`, region presets, custom box sliders (`X`, `Y`, `W`, `H`) with 16:10 mini-preview and screen helper toggle, display toggles, and Yomitan `.zip` import. |
-| `src/components/DictionaryResults.tsx` | Word-by-word cards inside QAM with readings, POS badges, `KanjiDetail`, and deduplicated `save_word`. |
+| `src/index.tsx` | Registers QAM panel (`MainPanel` inside `DiagnosticBoundary`), global overlay (`routerHook.addGlobalComponent("DeckyYomiOverlay", InGameOverlay)`), `alwaysRender: true`, diagnostics, and `shortcutManager.start()`. |
+| `src/utils/shortcutManager.ts` | Polls `get_hidraw_button_state` every `80ms`; resolves active `app_id` and capture region presets (`resolveRegionBox`); manages `L4`/`R4`/`L5`/`R5`/`SELECT` hold trigger (`380ms`), `regionPreview` timer (`4.5s` or pinned), inactivity auto-dismiss (`30s` overlay / `120s` Details), and edge-triggered/repeat `OverlayAction` dispatch (`prev_word`, `next_word`, `prev_defined`, `next_defined`, `prev_entry`, `next_entry`, `save_word`, `toggle_details`, `back`, `recapture`, `dismiss`). |
+| `src/components/InGameOverlay.tsx` | Renders `#decky-yomi-region-guide` (`UIComposition.Notification`) and the holding badge; opens Steam's `showModal` (`ModalRoot` + `Focusable`) when `state.visible` is true; handles word/sense navigation, saving, interactive `soft_hints` toggling, kanji/component details, and `GrammarDetail`. |
+| `src/components/MainPanel.tsx` | 4-tab QAM navigation (`Read`, `Vocab`, `Settings`, `Setup`), engine readiness polling (`700ms` while loading), auto-routing to `Setup` when core components are missing, and quick-result toast notifications. |
+| `src/components/OCRPanel.tsx` | Region preset dropdown, manual capture trigger, preview guide trigger, and editable Japanese text lookup (`analyze_text`). |
+| `src/components/DictionaryResults.tsx` | Word-by-word cards inside QAM with surface readings, POS badges, interactive `soft_hints` swapping, `KanjiDetail`, `GrammarDetail`, error recovery actions (`classifyAnalysisError`), and deduplicated sense saving. |
+| `src/components/GrammarDetail.tsx` | Renders deterministic morphology/grammar notes and triggers on-demand contextual `explain_grammar_ai` explanations (word or full-sentence mode) inside Details or QAM. |
+| `src/components/KanjiDetail.tsx` | Displays per-kanji character breakdown (onyomi, kunyomi, stroke count, meanings). |
 | `src/components/VocabList.tsx` | Paginated (`50` per page) vocabulary browser with delete and `.tsv` export. |
-| `src/components/DownloadManager.tsx` | Polls `get_components_status` (`1.5s` interval while installing), shows progress/logs, and triggers `start_install` / `cancel_install`. |
+| `src/components/SettingsPanel.tsx` | Configures `ocr_engine` (`meikiocr` / `manga_ocr`), `hotkey_trigger`, region presets, custom box sliders (`X`, `Y`, `W`, `H`) + auto-detect region (`detect_dialogue_region`) + trackpad drag selection, post-OCR flags (`enable_hud_filter`, `enable_roi_cache` + `reset_game_roi`, `enable_mecab_dakuten_fix`, `enable_native_2x_dakuten`, `enable_kenlm_rerank`, `enable_dakuten_cnn`, `enable_faint_clahe`, `enable_lazy_vertical_manga_ocr`, `enable_soft_hints`), Yomitan `.zip` import, one-click Pixiv download (`download_pixiv_dict`), custom dictionary priority ordering, and AI endpoint/model configuration (`list_ai_models`, masked API key input). |
+| `src/components/DownloadManager.tsx` | Polls `get_components_status` (`1.5s` interval while installing), shows progress/logs for core packages and optional post-OCR models, and triggers `start_install` (`all`, individual components, or `post_ocr_models`) / `cancel_install`. |
+| `src/components/DiagnosticBoundary.tsx` | React error boundary wrapping `MainPanel` and reporting uncaught UI errors to diagnostics. |
 | `src/utils/diagnostics.ts` | Wraps `@decky/api` `call` with timed RPC tracing, localStorage breadcrumb buffer (`max 100`), error/rejection listeners, and batched `log_frontend` flushing every `2s`. |
+| `src/utils/readings.ts` | Computes display surface readings (`surfaceReading`), stripping redundant katakana/hiragana matches. |
+| `src/utils/vocabulary.ts` | Shared `entryChoices`, `senseChoices`, `senseSaveKey`, and `saveSenseChoice` / `saveUnknownWord` helpers used by both QAM and the in-game overlay. |
+| `src/utils/errors.ts` | Classifies analysis/capture errors (`classifyAnalysisError`) into `missing_engine`, `empty_text`, `ocr_failed`, or `capture_failed` for actionable UI recovery. |
+| `src/utils/types.ts` | Shared TypeScript interfaces (`AnalysisResult`, `OcrHint`, `WordResult`, `GrammarInfo`, `Settings`, `AIStatus`, `EngineStatus`, `ComponentsStatus`, etc.). |
 
 ### 2.3 Backend Modules (`main.py` & `backend/`)
 
-#### Screen Capture (`main.py`)
-`capture_screen(region)` resolves `region` from `get_configured_region()` if `None`, then tries capture providers in order:
-1. `_capture_pipewire`: `gst-launch-1.0 -e pipewiresrc do-timestamp=true num-buffers=5 ! videoconvert ! pngenc snapshot=true ! filesink location=...` (with `runuser -u deck --` when UID is `0` and `XDG_RUNTIME_DIR=/run/user/1000`).
-2. `_capture_ffmpeg`: iterates `_get_candidate_displays()` (`:1` first for game display, then `:2..:5`, then `:0`).
-3. `_capture_grim` and `_capture_spectacle` fallbacks.
-
-`_crop_image(path, region)` converts percentage (`0..100`) or pixel coordinates to clamped `(x, y, w, h)` bounds and saves in-place via Pillow.
+#### Screen Capture & Frame Lifecycle (`main.py`)
+`capture_and_analyze(region, app_id)` resolves `region` from `DialogueROICache` when `enable_roi_cache` is enabled and `ocr_mode == "auto"` (or falls back to `get_configured_region()`), then calls `_capture_stable_frame(region)`:
+- When `stable_capture` is enabled, polls up to 2 extra frames (`0.09s` apart) until `160x90` grayscale mean absolute difference (`_frame_mad`) drops to `<= 1.2`.
+- Each capture writes to a request-private `capture-<uuid>.png` file (later atomically published via `os.replace` to `capture.png` for diagnostics and cleaned up in `finally`), preventing concurrent capture races.
+- Capture providers are tried in order:
+  1. `_capture_pipewire`: `gst-launch-1.0 -e pipewiresrc do-timestamp=true num-buffers=5 ! videoconvert ! pngenc snapshot=true ! filesink location=...` (with `runuser -u deck --` when UID is `0` and the `deck` user exists, plus `XDG_RUNTIME_DIR=/run/user/1000`).
+  2. `_capture_ffmpeg`: iterates `_get_candidate_displays()` (`:1` first for game display, then `:2..:5`, then `:0`).
+  3. `_capture_grim` and `_capture_spectacle` fallbacks.
+- `_crop_image(path, region)` converts percentage (`0..100`) or pixel coordinates to clamped `(x, y, w, h)` bounds and saves in-place via Pillow.
 
 #### OCR Dispatch & Splitting (`main.py`, `backend/engine_worker.py`)
-`engine_worker.py` communicates over newline-delimited JSON on `stdin`/`stdout` (redirecting `stdout` to `stderr` so library logs never corrupt protocol JSON). Allowed methods: `_init_engines`, `get_engine_status`, `run_ocr`, `analyze_text`, `segment_text`, `lookup_word`. Sentence analysis uses `backend/japanese.py` to match contiguous UniDic spans and rank dictionary entries inside the worker.
+`engine_worker.py` communicates over newline-delimited JSON on `stdin`/`stdout` (redirecting `stdout` to `stderr` so library logs never corrupt protocol JSON). Allowed worker methods: `_init_engines`, `get_engine_status`, `run_ocr`, `segment_text`, `analyze_text`, `lookup_word`, `detect_dialogue_region`, `get_ai_status`, `download_ai_reranker`, `unload_ai_models`.
 
-- **Primary (`meikiocr`)**: `_run_meiki_sync` converts the cropped image to BGR (`numpy`) and calls `MeikiOCR(provider="CPUExecutionProvider").run_ocr(bgr)`. It runs text detection (`meiki.text.detect.v0.1.960x544.onnx`) and horizontal/vertical recognition (`meiki.text.rec.v0.960x32.onnx` / `vertical.32x480.onnx`) directly without manual chunking.
-- **Fallback (`manga_ocr`)**: If `ocr_engine == "manga_ocr"` (or `meiki_ocr_engine is None`), `_split_ocr_regions` adapts wide/fullscreen crops for `manga-ocr`'s `224x224` ViT input:
-  - Tall frames (`h > 360`): `_detect_text_boxes_2d` locates text blocks via gradient (`gx`/`gy > 18`), `MaxFilter(9)`, and 4x downsampled horizontal dilation connected components.
-  - Dialogue strips: counts crisp horizontal stroke transitions (`gx >= 38`, `row_trans >= 16`, merge gap `<= 2px`), trims columns (`gx >= 38`), and slices wide lines (`w > h * 3.8`) at column-energy valleys before `1.3x` contrast enhancement and `_merge_ocr_chunks` overlap stitching.
+- **Primary (`meikiocr`)**: `_run_meiki_detailed` converts the cropped image to BGR (`numpy`) and invokes:
+  1. `run_meiki_with_topk` (`backend/post_ocr.py`): runs `meikiocr` detection + recognition while retaining pre-NMS overlapping top-3 character candidates (`top_k`) per slot for downstream confusion gating.
+  2. `_filter_background_noise` and `filter_hud_and_ui_boxes` (`enable_hud_filter`): strips low-Japanese-ratio labels, numeric stat counters (`HP`/`MP`/`Lv`), VN menu strings (`UI_LABEL_STOPLIST`), and isolated top/right RPG sidebar fragments.
+  3. `recover_dakuten_2x` (`enable_native_2x_dakuten`): re-reads horizontal lines with dakuten-uncertain characters (`top_k` margin `< 0.70` or low conf) on a `2x` Lanczos-upscaled crop and accepts dakuten-only substitutions with higher confidence.
+  4. In `ocr_mode == "auto"`, `select_dialogue_region` (`backend/local_ai.py`) clusters detected text boxes to isolate the active dialogue window, followed by `_filter_furigana_boxes` and `_order_vertical_boxes` (right-to-left for vertical columns).
+  5. **Faint-line CLAHE retry (`enable_faint_clahe`)**: if `mean_conf < 0.75`, `_run_meiki_clahe_retry` enhances luminance via `enhance_faint_line_clahe` (LAB-space CLAHE `clipLimit=2.5`) and adopts the retry if `mean_conf` improves by `> 0.03`.
+- **Lazy / Fallback (`manga_ocr`)**:
+  - Triggered when `ocr_engine == "manga_ocr"`, `meiki_ocr_engine is None`, `auto_ocr_fallback` triggers (`mean_conf < 0.55` or empty text), or `enable_lazy_vertical_manga_ocr` triggers on vertical frames (`is_vertical_layout` and `mean_conf < 0.65`).
+  - `_run_manga_on_boxes` crops detected vertical boxes directly (`boxes_to_ocr_crops`); `_run_manga_ocr_sync` uses `_split_ocr_regions` (`_detect_text_boxes_2d` on frames `h > 360` or stroke-transition splitting + column-valley slicing on wide strips `w > h * 3.8`) before `1.3x` contrast enhancement and `_merge_ocr_chunks` overlap stitching.
+  - `_maybe_unload_idle_ai()` releases `manga_ocr_engine` after `ai_idle_unload_seconds` when `ocr_engine != "manga_ocr"`.
 
-#### Controller HID Protocol (`backend/controller_monitor.py`)
-`ControllerButtonMonitor` scans `/sys/class/hidraw/hidraw*/device/uevent` for Valve VID `0x28DE` and PID `0x1205` (Steam Deck) or `0x12FB` (InputPlumber), preferring interface `:1.2`. On start it sends `CLEAR_DIGITAL_MAPPINGS` (`0x81` via `HIDIOCSFEATURE`), then reads 64-byte packets in a daemon thread:
-- `ButtonsL` (`data[8:12]`, uint32 LE): `DPAD_*`, `A/B/X/Y`, `L1/R1`, `L2/R2`, `L3/R3`, `L5/R5`, `SELECT/START/STEAM`, pad touches.
-- `ButtonsH` (`data[12:16]`, uint32 LE): `L4` (`0x0200`), `R4` (`0x0400`), `QAM` (`0x00040000`).
+#### Post-OCR Caching & Correction Pipeline (`backend/post_ocr.py`, `backend/ngram_lm.py`, `backend/dakuten_cnn.py`)
+`analyze_text` runs `apply_post_ocr_corrections` prior to final segmentation and dictionary lookup:
+1. **`DialogueROICache` (`roi_cache.json`)**: Learns per-`app_id` dialogue coordinates in `ocr_mode == "auto"` by comparing quantized (`2%` grid) box signatures across captures to separate changing dialogue from static HUD labels, locking the ROI after `min_observations` (`2` by default).
+2. **`MeCabDakutenCorrector` (`enable_mecab_dakuten_fix`)**: Scans unknown kana tokens (`>= 2` chars) and adjacent short hiragana pairs (`<= 3` chars each, total `>= 3` chars) and tests single-character dakuten/handakuten flips that merge into a single known non-proper-noun UniDic content word (`動詞`, `形容詞`, `形状詞`, `副詞`, `名詞`) present in JMDict with improved Viterbi cost (`tier="auto"`, `reason="mecab_span_merge"`).
+3. **`KenLMJointReranker` + `DialogueNgramLM` (`enable_kenlm_rerank`)**: Inspects slots flagged by `extract_uncertain_dakuten_positions` (top-K margin `< 0.70` or `conf < 0.85`) plus declarative `Noun + か + 無い/ない/ある/いる/でき/出来` patterns. Scores candidates with:
+   $$\text{Score} = \log_{10}(p_{\text{ocr}}) + \lambda_{\text{pix}} \cdot \text{pixel\_log\_prob} + \lambda_{\text{lm}} \cdot \text{LM}(\text{tokens})$$
+   using either a compiled `kenlm` model (`.klm`) or `DialogueNgramLM` against a read-only SQLite 4-gram Stupid-Backoff table (`ja_dialogue_lm.db`, `alpha=0.4`, `8,192`-entry LRU cache).
+4. **`DakutenMicroCNN` (`enable_dakuten_cnn`)**: 32×32 3-class CNN (`none`, `dakuten`, `handakuten`) with `Conv2d(1→16, 3×3) → MaxPool → Conv2d(16→24, 3×3) → MaxPool → Conv2d(24→32, 3×3) → QuadAvgPool(2×2) → Linear(128→3)` executed via pure NumPy (`.npz`) or ONNX Runtime (`.onnx`). Supplies `pixel_log_probs` for cropped character bounding boxes during `KenLMJointReranker.rerank`.
+5. **Two-tier policy**: Proposals with `score_delta >= 1.5` (or deterministic `mecab_span_merge`) are applied silently as `ocr_fixes` (`tier="auto"`). Proposals with `0.5 <= score_delta < 1.5` are returned as `soft_hints` (`tier="hint"`) for one-click user confirmation without mutating the sentence.
+
+#### Morphology, Grammar, and Dictionary Lookup (`backend/japanese.py`, `backend/grammar.py`)
+- `segment_text` tokenizes text with `fugashi` + `unidic-lite`, recording `surface`, `reading`, `lemma`, `base`, `base_reading`, `pos`, and character offsets.
+- `JapaneseLookup` (`backend/japanese.py`) matches contiguous UniDic spans (idioms/expressions like `気をつけて` and inflections like `行った` / `帰っちゃった`), guarded by `_syntactic_allows_phrase` and `_entry_supports_phrase` to prevent false particle merges. Queries both JMDict/KANJIDIC2 (`jamdict`) and SQLite custom dictionaries (`custom_dicts.db`), ranking entries by exact match, reading alignment, and `dict_priority_order`.
+- **Bounded LRU caches (`_LRUCache`)**: `10,000` entries each for JMDict and KANJIDIC2 per dictionary instance, `2,048` entries for custom dictionary lookups, and `64` entries for custom table schema metadata.
+- `explain_word_grammar` (`backend/grammar.py`) generates deterministic explanations for particles (`PARTICLE_ROLES`), verb/adjective inflections, spoken contractions (`ちゃう` / `ちゃった`), and passive/potential ambiguity (`られる`).
+
+#### Optional AI Contextual Explainer (`backend/local_ai.py`)
+- `LocalSlmExplainer` validates endpoints via `_validate_endpoint` (allowing `https://` or `http://` restricted to loopback, `.local`, and RFC1918 private LAN addresses) and verifies TLS using `find_ca_bundle()` (`SSL_CERT_FILE`, `certifi`, or system CA bundles).
+- Supports Ollama (`/api/generate`, `/api/tags`) and OpenAI-compatible (`/v1/chat/completions`, `/v1/models`) APIs using `DECKY_YOMI_API_KEY` or `0600 secrets.json`.
+- `build_prompt` grounds explanations in the current sentence, up to 4 previous sentences from `dialogue_history`, UniDic morphology, and verified dictionary glosses for either `mode="word"` or `mode="sentence"` breakdowns, enforcing Japanese script with parenthetical furigana and no romaji.
+
+#### Controller Input (`backend/controller_monitor.py`)
+`ControllerButtonMonitor` supports two backends:
+1. **Steam Deck HID (`/dev/hidraw*`)**: Scans `/sys/class/hidraw/hidraw*/device/uevent` for Valve VID `0x28DE` and PID `0x1205` (Steam Deck) or `0x12FB` (InputPlumber), preferring `:1.2`. Sends `CLEAR_DIGITAL_MAPPINGS` (`0x81` via `HIDIOCSFEATURE`), then reads 64-byte packets:
+   - `ButtonsL` (`data[8:12]`, uint32 LE): `DPAD_*`, `A/B/X/Y`, `L1/R1`, `L2/R2`, `L3/R3`, `L5/R5`, `SELECT/START/STEAM`, pad touches.
+   - `ButtonsH` (`data[12:16]`, uint32 LE): `L4` (`0x0200`), `R4` (`0x0400`), `QAM` (`0x00040000`).
+2. **DroidDeck Shared-Memory Ring (`RBIF` / `IMU1`)**: When no matching `/dev/hidraw*` device exists, locates `fakeinput-rings/ring0` (`/dev/shm` or `/run`), performs seqlock reads over the `RBIF` header (`+0x28`) and `IMU1` tail (`+0x18068`) for `A/B/X/Y`, `L1/R1`, `L3/R3`, `L4/R4`, `L5/R5`, `SELECT`, `START`, `STEAM`, `QAM`, and pad touches.
 
 #### Persistence & Diagnostics (`~/homebrew/settings/decky-yomi/`)
-- **`config.json`**: Merged on startup with `defaults/config.json`.
+- **`config.json`**: Merged on startup with `defaults/config.json`; any legacy `ai_slm_api_key` field is automatically migrated to `secrets.json` and stripped.
+- **`secrets.json`**: `0600` owner-only JSON storing `ai_slm_api_key`.
+- **`roi_cache.json`**: Per-Steam-`app_id` learned or manually locked dialogue ROI rectangles.
+- **`models/`**: Optional local model assets (`ja_dialogue_lm.db` / `ja_dialogue.klm`, `dakuten_cnn.npz` / `dakuten_cnn.onnx`).
 - **`vocab.db`**:
   - `vocabulary(id INTEGER PRIMARY KEY AUTOINCREMENT, word TEXT NOT NULL, reading TEXT, meaning TEXT, pos TEXT, context_sentence TEXT, game_name TEXT, created_at TEXT, review_count INTEGER, last_reviewed TEXT)` with `idx_vocab_word`.
-  - Deduplicated in `save_word` on `(word, reading, meaning)`; exported to `vocab_export.tsv` (tab-delimited).
-- **`custom_dicts.db`**: Each imported Yomitan `.zip` creates table `dict_<safe_name>(expression, reading, tags, rules, score, glossary, sequence, extra)` indexed on `expression` and `reading`.
-- **`diagnostics.jsonl`**: `RotatingFileHandler` (`2 MB`, `3` backups) recording backend `@traced` spans, worker stderr, and batched frontend breadcrumbs. `get_hidraw_button_state` is intentionally untraced to prevent poll log rotation.
+  - Deduplicated in `save_word` on `(word, reading, meaning)`; exported to `vocab_export.tsv` or formula-escaped `vocab_export_safe.tsv` (`spreadsheet_safe_export`).
+- **`custom_dicts.db`**: Each imported Yomitan `.zip` (enforcing `512 MiB` archive, `1,000` entry, `32 MiB` member, `4 GiB` total, and `1,500,000` term limits) creates table `dict_<safe_name>(expression, reading, tags, rules, score, glossary, sequence, extra)` indexed on `expression` and `reading`. Also populated via one-click `download_pixiv_dict`.
+- **`diagnostics.jsonl`**: `RotatingFileHandler` (`2 MB`, `3` backups) recording backend `@traced` spans, worker stderr, and batched frontend breadcrumbs. `get_hidraw_button_state` is intentionally untraced to prevent poll log rotation, and OCR text snippets are omitted unless `log_ocr_text` or `DECKY_YOMI_LOG_OCR_TEXT=1` is set.
 
 ### 2.4 Backend RPC Surface (`Plugin` in `main.py`)
 
 | Category | Methods |
 | --- | --- |
-| Pipeline | `capture_screen`, `run_ocr`, `segment_text`, `lookup_word`, `capture_and_analyze`, `analyze_text`, `get_latest_result` |
+| Capture & OCR | `capture_screen`, `run_ocr`, `detect_dialogue_region`, `get_cached_game_roi`, `reset_game_roi` |
+| Analysis & Lookup | `segment_text`, `lookup_word`, `capture_and_analyze`, `analyze_text`, `get_latest_result` |
+| AI & Memory | `get_ai_status`, `unload_ai_models`, `explain_grammar_ai`, `list_ai_models` |
 | Input | `get_hidraw_button_state`, `start_trackpad_selection` |
 | Vocabulary | `save_word`, `get_vocab_list`, `get_vocab_count`, `delete_word`, `export_vocab_csv` |
-| Dictionaries | `import_yomitan_dict`, `lookup_custom_dict` |
+| Dictionaries | `import_yomitan_dict`, `lookup_custom_dict`, `download_pixiv_dict`, `get_custom_dicts`, `delete_custom_dict` |
 | Setup & Config | `get_engine_status`, `get_components_status`, `start_install`, `get_install_progress`, `cancel_install`, `get_settings`, `update_settings`, `log_frontend` |
+
+### 2.5 Simulator, Training, and Evaluation Tooling (`simulator/`, `scripts/`)
+
+- **Desktop Gaming Mode Simulator (`simulator/`)**: `simulator/run.mjs` builds and watches the Rollup plugin bundle and spawns `simulator/server.py` (loopback HTTP/RPC bridge + screenshot-backed capture shims in `simulator/bin/`). `simulator/decky.js`, `simulator/screen.js`, and `simulator/host.js` emulate Decky Loader's plugin lifecycle, `alwaysRender`, `UIComposition`, `showModal`, game/overlay input focus, and keyboard/gamepad triggers, with an automated WebKit regression suite (`simulator/smoke.py`, `simulator/smoke.js`, invoked via `npm run sim:test`).
+- **Offline Model & Evaluation Scripts (`scripts/`, `backend/model_builder.py`)**:
+  - `backend/model_builder.py` (shared with `scripts/train_dakuten_cnn.py` and `scripts/train_ngram_lm.py`, also invoked in-UI during Setup via `start_install("all" | "post_ocr_models")`): Builds `dakuten_cnn.npz` (synthetic font renders) and `ja_dialogue_lm.db` (pruned 4-gram SQLite LM from Tatoeba) atomically into `<data_dir>/models/`.
+  - `scripts/eval_ocr_accuracy.py`, `scripts/eval_post_ocr.py`, `scripts/bench_neural_ceiling.py`: Benchmark OCR character recall, Dakuten Error Rate (DER), False-Positive Rewrite Rate (FPRR), latency, and peak RSS across post-OCR configurations.
