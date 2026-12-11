@@ -7,7 +7,8 @@ hooks where supported.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -196,13 +197,25 @@ init -999 python:
 
 @dataclass
 class DetectedGameEngine:
+    """Composable runtime + framework capability profile for a running game.
+
+    Separating `runtime` (how the binary executes: Proton/Wine, native Linux,
+    RetroArch) from `framework` (the engine inside: Ren'Py, Unity, RPG Maker,
+    Godot, unknown) prevents framework detection from shadowing Proton/Wine
+    hooking—for example, a Windows Unity VN running under Proton gets *both*
+    `lunahook` and `loopback_bridge` in `providers` instead of losing LunaHook.
+    """
     app_id: str
     running: bool = False
     engine: str = "unknown"
     engine_detail: str = "Not detected (OCR fallback)"
+    runtime: str = "unknown"          # proton_x64 | proton_x86 | proton | native_linux | retroarch | unknown
+    framework: str = "unknown"        # renpy | unity_mono | unity_il2cpp | rpgmaker | godot | unknown
+    providers: list[str] = field(default_factory=lambda: ["ocr"])
     game_pid: int = 0
     game_dir: str = ""
     exe_path: str = ""
+    exe_fingerprint: str = ""         # "<file_size>:<sha256_first_64kb[:16]>" for patch-safe hook caching
     compat_data_path: str = ""
     proton_wine_bin: str = ""
     pe_arch: str = ""
@@ -332,6 +345,26 @@ def _detect_pe_arch(exe_path: str) -> str:
     except OSError:
         return ""
     return ""
+
+
+def compute_exe_fingerprint(exe_path: str) -> str:
+    """Compute a fast (<1 ms) binary fingerprint: `<size>:<sha256_head_64kb[:16]>`.
+
+    Used to key cached hook profiles (`hook_profiles.json`) so a Steam game
+    update automatically invalidates stale memory RVAs / H-codes instead of
+    injecting an outdated address that could crash the process.
+    """
+    if not exe_path:
+        return ""
+    try:
+        p = Path(exe_path)
+        size = p.stat().st_size
+        with open(p, "rb") as fh:
+            head = fh.read(65536)
+        digest = hashlib.sha256(head).hexdigest()[:16]
+        return f"{size}:{digest}"
+    except OSError:
+        return ""
 
 
 _PROTON_WRAPPER_NAMES = frozenset({
@@ -527,7 +560,19 @@ def _probe_retroarch_udp(host: str = "127.0.0.1", port: int = 55355) -> bool:
 
 
 def detect_game_engine(app_id: str, proc_root: Path = Path("/proc")) -> DetectedGameEngine:
-    """Detect the engine and paths for a running Steam game."""
+    """Detect decoupled runtime + framework capabilities for a running Steam game.
+
+    Discovery runs in three independent phases so no engine check shadows another:
+      1. Runtime probe: determines whether the process executes under Proton/Wine,
+         RetroArch, or native Linux, and resolves Wine binary, PE arch, binary
+         fingerprint, and anti-cheat presence.
+      2. Framework probe: inspects process memory maps and game directory layout
+         for Ren'Py, Unity (Mono/IL2CPP), RPG Maker MV/MZ, or Godot.
+      3. Provider composition: builds the ordered list of compatible live-text
+         providers (e.g., `["lunahook", "loopback_bridge", "ocr"]` for a Windows
+         Unity game under Proton) while preserving legacy `engine` / `hook_supported`
+         fields for existing UI and callers.
+    """
     info = DetectedGameEngine(app_id=app_id)
     tree, _ = _collect_steam_app_procs(app_id, proc_root=proc_root)
     if not tree:
@@ -544,51 +589,15 @@ def detect_game_engine(app_id: str, proc_root: Path = Path("/proc")) -> Detected
 
     cmd_blob = " ".join(" ".join(cmd) for _, cmd in tree).lower()
     maps_blob = _read_proc_maps(game_pid).lower() if game_pid else ""
-    gdir = Path(game_dir) if game_dir else None
 
-    # 1. Ren'Py
-    if gdir and (gdir / "renpy").is_dir() and (gdir / "game").is_dir():
-        hook_file = gdir / "game" / HOOK_FILENAME
-        info.engine = "renpy"
-        info.engine_detail = "Ren'Py (auto-hook supported)"
-        info.hook_supported = True
-        info.hook_path = str(hook_file)
-        info.hook_installed = hook_file.exists()
-        return info
-
-    # 2. RetroArch
-    if "retroarch" in cmd_blob or "retroarch" in exe_path.lower():
-        udp_ok = _probe_retroarch_udp()
-        info.engine = "retroarch"
-        info.engine_detail = "RetroArch (UDP ready)" if udp_ok else "RetroArch (enable network_cmd_enable)"
-        info.hook_supported = udp_ok
-        return info
-
-    # 3. Unity (native or Proton)
-    if (
-        "unityplayer" in maps_blob
-        or "gameassembly" in maps_blob
-        or (gdir and ((gdir / "UnityPlayer.dll").exists() or (gdir / "GameAssembly.so").exists()))
-    ):
-        backend = "IL2CPP" if ("gameassembly" in maps_blob or (gdir and (gdir / "GameAssembly.so").exists())) else "Mono"
-        info.engine = "unity"
-        info.engine_detail = f"Unity ({backend}) — bridge ready on :8767"
-        return info
-
-    # 4. RPG Maker MV/MZ (NW.js)
-    if gdir and ((gdir / "www" / "data").is_dir() or ((gdir / "data").is_dir() and (gdir / "js").is_dir())):
-        info.engine = "rpgmaker"
-        info.engine_detail = "RPG Maker MV/MZ — bridge ready on :8767"
-        return info
-
-    # 5. Godot
-    if "godot" in cmd_blob or (gdir and any(gdir.glob("*.pck"))):
-        info.engine = "godot"
-        info.engine_detail = "Godot — bridge ready on :8767"
-        return info
-
-    # 6. Proton / Wine Windows game
-    if "wine" in cmd_blob or "proton" in cmd_blob or exe_path.lower().endswith(".exe"):
+    # ── Phase 1: Runtime probe (Proton/Wine vs RetroArch vs Native Linux) ──
+    is_proton = (
+        "wine" in cmd_blob
+        or "proton" in cmd_blob
+        or exe_path.lower().endswith(".exe")
+    )
+    proton_hook_ready = False
+    if is_proton:
         _, host_exe = _extract_proton_paths(tree)
         if host_exe:
             info.exe_path = host_exe
@@ -596,30 +605,145 @@ def detect_game_engine(app_id: str, proc_root: Path = Path("/proc")) -> Detected
         info.pe_arch = _detect_pe_arch(info.exe_path)
         proton_wine, _ = _extract_proton_paths(tree, pe_arch=info.pe_arch)
         info.proton_wine_bin = proton_wine
-        info.engine = "proton_win32"
+        info.runtime = f"proton_{info.pe_arch}" if info.pe_arch else "proton"
 
+        # If only Proton wrapper/reaper/wineserver remain, the game is exiting.
         if not _has_live_proton_game_process(tree):
-            # Only reaper/proton waitforexitandrun/wineserver remain during shutdown.
             info.running = False
+            info.engine = "proton_win32"
             info.hook_supported = False
+            info.providers = ["ocr"]
             info.engine_detail = "Proton/Wine game exiting (OCR fallback)"
             return info
 
         anti_cheat = _detect_anti_cheat(tree, info.game_dir)
         info.anti_cheat_detected = anti_cheat
-        arch_label = f" ({info.pe_arch})" if info.pe_arch else ""
-        if anti_cheat:
-            info.hook_supported = False
-            info.engine_detail = f"Proton/Wine{arch_label} — {anti_cheat} detected (process hook disabled for safety)"
+        proton_hook_ready = bool(
+            not anti_cheat
+            and proton_wine
+            and info.compat_data_path
+            and info.exe_path
+        )
+    elif "retroarch" in cmd_blob or "retroarch" in exe_path.lower():
+        info.runtime = "retroarch"
+    else:
+        info.runtime = "native_linux"
+
+    info.exe_fingerprint = compute_exe_fingerprint(info.exe_path)
+    gdir = Path(info.game_dir) if info.game_dir else None
+
+    # ── Phase 2: Framework probe (independent of Runtime) ──────────────────
+    if gdir and (gdir / "renpy").is_dir() and (gdir / "game").is_dir():
+        info.framework = "renpy"
+    elif (
+        "unityplayer" in maps_blob
+        or "gameassembly" in maps_blob
+        or (
+            gdir
+            and (
+                (gdir / "UnityPlayer.dll").exists()
+                or (gdir / "GameAssembly.dll").exists()
+                or (gdir / "GameAssembly.so").exists()
+            )
+        )
+    ):
+        is_il2cpp = (
+            "gameassembly" in maps_blob
+            or (gdir is not None and ((gdir / "GameAssembly.dll").exists() or (gdir / "GameAssembly.so").exists()))
+        )
+        info.framework = "unity_il2cpp" if is_il2cpp else "unity_mono"
+    elif gdir and ((gdir / "www" / "data").is_dir() or ((gdir / "data").is_dir() and (gdir / "js").is_dir())):
+        info.framework = "rpgmaker"
+    elif "godot" in cmd_blob or (gdir and any(gdir.glob("*.pck"))):
+        info.framework = "godot"
+    else:
+        info.framework = "unknown"
+
+    # ── Phase 3: Provider composition & backward-compatible summary ────────
+    providers: list[str] = []
+
+    if info.framework == "renpy" and gdir is not None:
+        hook_file = gdir / "game" / HOOK_FILENAME
+        info.engine = "renpy"
+        info.hook_supported = True
+        info.hook_path = str(hook_file)
+        info.hook_installed = hook_file.exists()
+        providers.append("renpy_hook")
+        if proton_hook_ready:
+            providers.append("lunahook")
+        providers.extend(["loopback_bridge", "ocr"])
+        info.providers = providers
+        info.engine_detail = "Ren'Py (auto-hook supported)"
+        return info
+
+    if info.runtime == "retroarch":
+        udp_ok = _probe_retroarch_udp()
+        info.engine = "retroarch"
+        info.hook_supported = udp_ok
+        info.providers = ["retroarch_udp", "ocr"] if udp_ok else ["ocr"]
+        info.engine_detail = "RetroArch (UDP ready)" if udp_ok else "RetroArch (enable network_cmd_enable)"
+        return info
+
+    if info.framework in ("unity_mono", "unity_il2cpp"):
+        backend = "IL2CPP" if info.framework == "unity_il2cpp" else "Mono"
+        info.engine = "unity"
+        if proton_hook_ready:
+            # Windows Unity under Proton: LunaHook supports Mono/IL2CPP hooks
+            # dynamically AND the :8767 loopback bridge remains available.
+            info.hook_supported = True
+            providers.extend(["lunahook", "loopback_bridge", "ocr"])
+            arch_label = f"/{info.pe_arch}" if info.pe_arch else ""
+            info.engine_detail = f"Unity ({backend}, Proton{arch_label}) — LunaHook + :8767 bridge"
         else:
+            providers.extend(["loopback_bridge", "heap_scanner", "ocr"])
+            if info.anti_cheat_detected:
+                info.engine_detail = f"Unity ({backend}) — {info.anti_cheat_detected} detected (process hook disabled)"
+            else:
+                info.engine_detail = f"Unity ({backend}) — bridge ready on :8767"
+        info.providers = providers
+        return info
+
+    if info.framework == "rpgmaker":
+        info.engine = "rpgmaker"
+        if proton_hook_ready:
+            info.hook_supported = True
+            providers.extend(["lunahook", "loopback_bridge", "ocr"])
+            info.engine_detail = "RPG Maker MV/MZ (Proton) — LunaHook + :8767 bridge"
+        else:
+            providers.extend(["loopback_bridge", "heap_scanner", "ocr"])
+            info.engine_detail = "RPG Maker MV/MZ — bridge ready on :8767"
+        info.providers = providers
+        return info
+
+    if info.framework == "godot":
+        info.engine = "godot"
+        if proton_hook_ready:
+            info.hook_supported = True
+            providers.extend(["lunahook", "loopback_bridge", "ocr"])
+            info.engine_detail = "Godot (Proton) — LunaHook + :8767 bridge"
+        else:
+            providers.extend(["loopback_bridge", "heap_scanner", "ocr"])
+            info.engine_detail = "Godot — bridge ready on :8767"
+        info.providers = providers
+        return info
+
+    if is_proton:
+        info.engine = "proton_win32"
+        arch_label = f" ({info.pe_arch})" if info.pe_arch else ""
+        if info.anti_cheat_detected:
+            info.hook_supported = False
+            info.providers = ["ocr"]
+            info.engine_detail = f"Proton/Wine{arch_label} — {info.anti_cheat_detected} detected (process hook disabled for safety)"
+        else:
+            info.hook_supported = proton_hook_ready
+            info.providers = ["lunahook", "loopback_bridge", "ocr"] if proton_hook_ready else ["loopback_bridge", "ocr"]
             info.engine_detail = f"Proton/Wine{arch_label} — Manual hook / :8767 bridge"
-            info.hook_supported = bool(proton_wine and info.compat_data_path and info.exe_path)
         return info
 
     info.engine = "native"
+    info.providers = ["loopback_bridge", "heap_scanner", "ocr"]
     info.engine_detail = "Native Linux game (OCR fallback / :8767 bridge)"
     return info
-
 
 def install_renpy_hook(
     game_dir: str,

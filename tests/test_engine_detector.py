@@ -2,6 +2,7 @@ import ast
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from backend.engine_detector import (
@@ -184,6 +185,65 @@ class EngineDetectorTest(unittest.TestCase):
             dr_info = detect_game_engine("413410", proc_root=proc)
             self.assertTrue(dr_info.running)
             self.assertEqual(dr_info.exe_path, str(real_exe))
+
+
+
+    def test_proton_unity_is_not_shadowed_and_gets_lunahook_and_fingerprint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc_root = root / "proc"
+            proton_dir = root / "Proton"
+            wine_bin = proton_dir / "files" / "bin" / "wine64"
+            wine_bin.parent.mkdir(parents=True)
+            wine_bin.write_bytes(b"#!/bin/sh\n")
+
+            game_dir = root / "UnityVN"
+            game_dir.mkdir(parents=True)
+            exe_path = game_dir / "UnityVN.exe"
+            # Minimal valid PE x64 header so _detect_pe_arch returns "x64"
+            pe = bytearray(256)
+            pe[0:2] = b"MZ"
+            pe[60:64] = (64).to_bytes(4, "little")
+            pe[64:68] = b"PE\x00\x00"
+            pe[68:70] = (0x8664).to_bytes(2, "little")
+            exe_path.write_bytes(bytes(pe))
+            (game_dir / "UnityPlayer.dll").write_bytes(b"dll")
+            (game_dir / "GameAssembly.dll").write_bytes(b"il2cpp")
+
+            compat_dir = root / "compatdata" / "999999"
+            (compat_dir / "pfx").mkdir(parents=True)
+
+            # Build fake /proc tree: reaper (100) -> proton (101) -> UnityVN.exe (102)
+            def mkproc(pid, ppid, cmd, env=None):
+                p = proc_root / str(pid)
+                p.mkdir(parents=True)
+                (p / "cmdline").write_bytes(b"\x00".join(c.encode() for c in cmd) + b"\x00")
+                (p / "stat").write_text(f"{pid} (proc) S {ppid} 1 1 0\n", encoding="utf-8")
+                if env:
+                    (p / "environ").write_bytes(
+                        b"\x00".join(f"{k}={v}".encode() for k, v in env.items()) + b"\x00"
+                    )
+
+            mkproc(100, 1, ["/usr/bin/reaper", "SteamLaunch", "AppId=999999", "--"])
+            mkproc(101, 100, ["python3", str(proton_dir / "proton"), "waitforexitandrun", str(exe_path)])
+            mkproc(
+                102,
+                101,
+                [f"Z:\\UnityVN\\UnityVN.exe"],
+                env={"STEAM_COMPAT_DATA_PATH": str(compat_dir)},
+            )
+
+            with patch("backend.engine_detector._read_proc_environ", return_value={"STEAM_COMPAT_DATA_PATH": str(compat_dir)}):
+                info = detect_game_engine("999999", proc_root=proc_root)
+
+            self.assertTrue(info.running)
+            self.assertEqual(info.engine, "unity")
+            self.assertEqual(info.runtime, "proton_x64")
+            self.assertEqual(info.framework, "unity_il2cpp")
+            self.assertTrue(info.hook_supported)
+            self.assertIn("lunahook", info.providers)
+            self.assertIn("loopback_bridge", info.providers)
+            self.assertTrue(info.exe_fingerprint.startswith("256:"))
 
 
 if __name__ == "__main__":
