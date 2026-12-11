@@ -18,6 +18,7 @@ import urllib.request
 import hashlib
 import zipfile
 import gc
+from typing import Any, Optional
 
 # Add plugin directory and vendored modules to path before importing submodules
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -38,6 +39,7 @@ from backend.engine_detector import (
     uninstall_renpy_hook,
 )
 from backend.proton_textractor import (
+    HookProfileStore,
     KNOWN_APP_HOOK_CODES,
     ProtonTextractorRunner,
     get_lunahook_install_plan,
@@ -236,6 +238,7 @@ class Plugin:
     _source_lock = None
     _managed_hook_game_dir: str = ""
     _hook_needs_restart: bool = False
+    _prev_advance_pressed: bool = False
     config: dict = {}
     config_path: str = ""
     vocab_db_path: str = ""
@@ -2079,7 +2082,13 @@ class Plugin:
             }
         if not info.running:
             return {"ok": False, "error": "Target game process is not running"}
-        if info.engine != "proton_win32" or not info.hook_supported:
+        # Decoupled runtime x framework check: allow LunaHook/Textractor on any
+        # Proton game (including Proton Unity/RPG Maker/Godot), not just unknown Win32.
+        proton_capable = (
+            info.hook_supported
+            and (info.engine == "proton_win32" or "lunahook" in (info.providers or ()))
+        )
+        if not proton_capable:
             return {"ok": False, "error": info.engine_detail or "Proton process hook unsupported"}
         if not self.live_source or self.live_source.path.stem != target_app:
             await self._set_dialogue_source(target_app)
@@ -2136,6 +2145,14 @@ class Plugin:
             self._save_settings({"textractor_hook_codes": codes})
         runner = self.proton_runner
         applied = await runner.apply_hook_code(code) if (runner and code) else False
+        if app_id and code:
+            info = await asyncio.to_thread(detect_game_engine, app_id)
+            self._hook_profile_store().save(
+                app_id,
+                exe_fingerprint=info.exe_fingerprint,
+                exe_name=Path(info.exe_path).name if info.exe_path else "",
+                hook_code=code,
+            )
         return {"ok": True, "applied": applied, "hook_code": code}
 
     @traced
@@ -2145,7 +2162,24 @@ class Plugin:
         if not runner:
             return {"ok": False, "error": "Proton hooker not running"}
         runner.select_thread(thread_id)
+        # Persist the verified thread choice (with exe_fingerprint + ASLR-stable hook_name)
+        app_id = self.live_source.path.stem if self.live_source else ""
+        if app_id and thread_id:
+            th = runner.threads.get(thread_id)
+            self._hook_profile_store().save(
+                app_id,
+                exe_fingerprint=runner.exe_fingerprint,
+                exe_name=runner.exe_name,
+                thread_id=thread_id,
+                hook_name=th.hook_name if th else "",
+                speaker_thread_id=runner.speaker_thread_id,
+            )
         return {"ok": True, "status": runner.status()}
+
+    def _hook_profile_store(self) -> HookProfileStore:
+        """Return the atomic per-game learned hook profile store (`hook_profiles.json`)."""
+        base = Path(self.data_dir or "/tmp")
+        return HookProfileStore(base / "hook_profiles.json")
 
     @traced
     async def detect_running_engine(self, app_id: str = "") -> dict:
@@ -2286,6 +2320,29 @@ class Plugin:
             if raw_text.startswith("ERROR"):
                 return {"error": raw_text}
 
+            # Automatic fuzzy OCR tie-breaker: if a Proton hooker is attached with
+            # 2+ unverified candidate threads, cross-check them against this live OCR
+            # read (dakuten-folded bigram containment) to lock the true dialogue thread.
+            runner = self.proton_runner
+            if (
+                runner is not None
+                and raw_text.strip()
+                and not runner.selected_thread_id
+                and len(runner.threads) >= 2
+            ):
+                matched = runner.match_thread_with_ocr(raw_text)
+                app_id = self.live_source.path.stem if self.live_source else ""
+                if matched and app_id:
+                    th = runner.threads.get(matched)
+                    self._hook_profile_store().save(
+                        app_id,
+                        exe_fingerprint=runner.exe_fingerprint,
+                        exe_name=runner.exe_name,
+                        thread_id=matched,
+                        hook_name=th.hook_name if th else "",
+                        speaker_thread_id=runner.speaker_thread_id,
+                    )
+
             result = await self.analyze_text(raw_text, published_path)
             self.latest_result = result
             return result
@@ -2296,6 +2353,11 @@ class Plugin:
         """Return currently pressed controller buttons (including L4/R4/L5/R5)."""
         if getattr(self, "controller_monitor", None) and self.controller_monitor.running:
             buttons = list(self.controller_monitor.get_pressed_buttons())
+            # Edge-triggered dialogue-advance signal for causal Proton thread correlation
+            adv_now = any(b in ("A", "SOUTH", "R1") for b in buttons)
+            if adv_now and not self._prev_advance_pressed and self.proton_runner is not None:
+                self.proton_runner.record_advance_event()
+            self._prev_advance_pressed = adv_now
             return {"success": True, "buttons": buttons}
         return {"success": False, "buttons": []}
 
@@ -2991,9 +3053,21 @@ class Plugin:
         if not is_proton_hooker_installed(self._tools_dir()):
             return None
         resolved = info or await asyncio.to_thread(detect_game_engine, app_id)
-        if not (resolved.engine == "proton_win32" and resolved.hook_supported and resolved.running):
+        proton_capable = (
+            resolved.running
+            and resolved.hook_supported
+            and (resolved.engine == "proton_win32" or "lunahook" in (resolved.providers or ()))
+        )
+        if not proton_capable:
             return None
+        # Look up patch-safe learned profile (invalidated automatically if exe_fingerprint changed)
+        profile = self._hook_profile_store().get(app_id, exe_fingerprint=resolved.exe_fingerprint) or {}
         saved_codes = self.config.get("textractor_hook_codes") or {}
+        resolved_hook_code = str(
+            saved_codes.get(app_id)
+            or profile.get("hook_code")
+            or KNOWN_APP_HOOK_CODES.get(app_id, "")
+        )
         runner = ProtonTextractorRunner(
             tools_dir=self._tools_dir(),
             socket_path=socket_path,
@@ -3001,7 +3075,10 @@ class Plugin:
             compat_data_path=resolved.compat_data_path,
             exe_path=resolved.exe_path,
             pe_arch=resolved.pe_arch,
-            hook_code=str(saved_codes.get(app_id) or KNOWN_APP_HOOK_CODES.get(app_id, "")),
+            exe_fingerprint=resolved.exe_fingerprint,
+            selected_thread_id=str(profile.get("thread_id") or ""),
+            preferred_hook_name=str(profile.get("hook_name") or ""),
+            hook_code=resolved_hook_code,
             log=decky.logger,
         )
         if await runner.start():
@@ -3088,7 +3165,7 @@ class Plugin:
                 bridge = LoopbackHookBridge(replacement.path, port=8767)
                 await bridge.start()
                 replacement_bridge = bridge
-            except OSError as exc:
+            except (ImportError, OSError) as exc:
                 decky.logger.warning(f"Loopback hook bridge unavailable on 127.0.0.1:8767: {exc}")
 
             self.live_source = replacement

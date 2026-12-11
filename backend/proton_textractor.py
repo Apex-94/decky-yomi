@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+from collections import deque
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import json
 import io
 import logging
 import os
@@ -24,6 +26,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+import unicodedata
 import zipfile
 import zlib
 from typing import Any, Optional
@@ -78,21 +81,173 @@ _WINAPI_HOOK_NAMES = frozenset({
     "GetStringTypeA", "GetStringTypeW", "GetStringTypeExA", "GetStringTypeExW",
     "lstrlenA", "lstrlenW", "lstrcpyA", "lstrcpyW",
 })
+# Generic multi-engine markup & control-byte stripping patterns:
+# - Chunsoft/428 inline ruby/opcode markers (..., [%])
+# - HTML / Unity RichText / ruby tags (<color=...>, <b>, <rt>...</rt>, <size=...>)
+# - Ren'Py / engine brace tags ({w}, {color=#fff}, etc.) while preserving Japanese 「」『』（）【】
 _RUBY_TAG_RE = re.compile(r"\x02\x1c.*?\x02\x1d")
 _END_OPCODE_RE = re.compile(r"\x02[\x1b\x1f%].*$")
-_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
-
+_HTML_RT_RE = re.compile(r"<rt\b[^>]*>.*?</rt>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9_-]{0,15}(?:[\s=][^<>]{0,48})?>")
+_BRACE_TAG_RE = re.compile(r"\{[^{}]{1,40}\}")
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
+_NON_CONTENT_RE = re.compile(r"[\s\u3000「」『』（）()【】\[\]、。.,!！?？…・―ー―:;\"'~～]+")
 
 def _clean_extracted_text(raw: str) -> str:
-    """Strip inline dialogue bytecode/ruby markers and restore LunaHook line breaks."""
+    """Generic multi-engine text sanitizer for live hook streams.
+
+    Strips binary script opcodes, furigana `<rt>` annotations, Unity/HTML rich
+    text tags, brace formatting codes, and non-printable control characters
+    while preserving real Japanese dialogue punctuation and line breaks.
+    """
     text = _END_OPCODE_RE.sub("", raw)
     text = _RUBY_TAG_RE.sub("", text)
+    text = _HTML_RT_RE.sub("", text)
+    text = _HTML_TAG_RE.sub("", text)
+    text = _BRACE_TAG_RE.sub("", text)
     text = _CTRL_CHAR_RE.sub("", text)
     return text.replace("\u2028", "\n").strip()
 
 
+def _fold_dakuten(text: str) -> str:
+    """Normalize text for fuzzy OCR-to-hook matching by folding dakuten/handakuten.
+
+    Decomposes kana via Unicode NFD and strips combining voiced/semi-voiced
+    marks (U+3099, U+309A) along with punctuation/whitespace. This makes
+    MeikiOCR's #1 error mode (`時間か無い` vs `時間が無い`) match at 1.00
+    without ever affecting the exact hooked string returned to the user.
+    """
+    stripped = _NON_CONTENT_RE.sub("", text or "")
+    decomposed = unicodedata.normalize("NFD", stripped)
+    return "".join(ch for ch in decomposed if ch not in ("\u3099", "\u309a"))
+
+
+def dakuten_folded_bigram_containment(ocr_text: str, candidate_text: str) -> float:
+    """Return [0.0, 1.0] bigram containment between noisy OCR and a hook thread.
+
+    Containment (`|A & B| / min(|A|, |B|)`) is preferred over Jaccard because
+    OCR may miss a speaker nameplate or clip the end of a wrapped line while
+    still matching the visible dialogue thread strongly (~0.85–0.98 vs <0.10
+    for background/UI threads).
+    """
+    a = _fold_dakuten(ocr_text)
+    b = _fold_dakuten(candidate_text)
+    if not a or not b:
+        return 0.0
+    if len(a) < 2 or len(b) < 2:
+        return 1.0 if (a in b or b in a) else 0.0
+    bg_a = {a[i : i + 2] for i in range(len(a) - 1)}
+    bg_b = {b[i : i + 2] for i in range(len(b) - 1)}
+    denom = min(len(bg_a), len(bg_b))
+    if denom == 0:
+        return 0.0
+    return len(bg_a & bg_b) / denom
+
+
+class HookProfileStore:
+    """Atomic, patch-safe per-game hook profile cache (`hook_profiles.json`).
+
+    Replaces hardcoded `KNOWN_APP_HOOK_CODES` with self-learning profiles keyed
+    by Steam `app_id`. Each profile records `exe_fingerprint` (`size:sha256_64k`);
+    if a Steam update changes the game binary, `get()` automatically ignores the
+    stale hook code so Decky Yomi never injects an outdated RVA.
+    """
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    def _load_all(self) -> dict[str, dict[str, Any]]:
+        if not self.path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception as exc:
+            logger.warning("Failed to load hook profiles %s: %s", self.path.name, exc)
+            return {}
+
+    def _save_all(self, data: dict[str, dict[str, Any]]) -> None:
+        try:
+            self.path.parent.mkdir(mode=0o700, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+        except Exception as exc:
+            logger.warning("Failed to save hook profiles %s: %s", self.path.name, exc)
+
+    def get(self, app_id: str, exe_fingerprint: str = "") -> Optional[dict[str, Any]]:
+        """Return cached profile for `app_id`, invalidating stale binary fingerprints."""
+        if not app_id:
+            return None
+        entry = self._load_all().get(app_id)
+        if not isinstance(entry, dict):
+            return None
+        saved_fp = str(entry.get("exe_fingerprint") or "")
+        # If both fingerprints are known and disagree, the game binary was patched;
+        # invalidate the cached RVA/hook_code rather than risking a crash.
+        if exe_fingerprint and saved_fp and saved_fp != exe_fingerprint:
+            logger.info(
+                "Invalidating stale hook profile for app %s (fingerprint %s -> %s)",
+                app_id, saved_fp, exe_fingerprint,
+            )
+            return None
+        return entry
+
+    def save(
+        self,
+        app_id: str,
+        *,
+        exe_fingerprint: Optional[str] = None,
+        exe_name: Optional[str] = None,
+        hook_code: Optional[str] = None,
+        thread_id: Optional[str] = None,
+        hook_name: Optional[str] = None,
+        speaker_thread_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Persist a verified hook/thread profile atomically with 0600 permissions.
+
+        Every optional field defaults to `None` so partial updates (e.g. saving a
+        hook code from `send_textractor_hook`) never clobber previously learned
+        fields like `speaker_thread_id` or `exe_fingerprint`.
+        """
+        data = self._load_all()
+        existing = data.get(app_id) if isinstance(data.get(app_id), dict) else {}
+        entry = dict(existing)
+        if exe_fingerprint is not None and exe_fingerprint != "":
+            entry["exe_fingerprint"] = exe_fingerprint
+        else:
+            entry.setdefault("exe_fingerprint", "")
+        if exe_name is not None and exe_name != "":
+            entry["exe_name"] = exe_name
+        else:
+            entry.setdefault("exe_name", "")
+        if hook_code is not None:
+            entry["hook_code"] = hook_code
+        else:
+            entry.setdefault("hook_code", "")
+        if thread_id is not None:
+            entry["thread_id"] = thread_id
+        else:
+            entry.setdefault("thread_id", "")
+        if hook_name is not None:
+            entry["hook_name"] = hook_name
+        else:
+            entry.setdefault("hook_name", "")
+        if speaker_thread_id is not None:
+            entry["speaker_thread_id"] = speaker_thread_id
+        else:
+            entry.setdefault("speaker_thread_id", "")
+        entry["updated_at"] = round(time.time(), 2)
+        data[app_id] = entry
+        self._save_all(data)
+        return entry
+
+
 @dataclass
 class TextractorThread:
+    """Per-thread rolling telemetry used by the causal dialogue correlator."""
     thread_id: str
     hook_name: str
     last_text: str
@@ -100,6 +255,15 @@ class TextractorThread:
     stutter_hits: int = 0
     updates: int = 0
     last_updated_at: float = 0.0
+    # Causal button-advance correlation counters (populated by `record_advance_event`)
+    burst_count: int = 0
+    causal_burst_hits: int = 0
+    unique_burst_count: int = 0
+    last_burst_text: str = ""
+    last_burst_at: float = 0.0
+    matched_advance_ids: set[int] = field(default_factory=set)
+    # Fuzzy OCR tie-breaker score (0.0 if not yet verified against screen OCR)
+    ocr_match_score: float = 0.0
 
 
 def parse_textractor_line(line: str) -> Optional[tuple[str, str, str]]:
@@ -125,18 +289,30 @@ def parse_textractor_line(line: str) -> Optional[tuple[str, str, str]]:
 
 
 def parse_tasklist_csv(output: str, exe_name: str) -> Optional[int]:
-    """Find the Windows PID for `exe_name` from `tasklist /FO CSV /NH` output."""
+    """Find the Windows PID for `exe_name` from `tasklist /FO CSV /NH` output.
+
+    Uses exact case-insensitive basename matching first and only falls back to
+    truncated 25-char tasklist column matching (Windows `tasklist` truncates
+    image names at 25 chars) when the candidate name is >= 24 chars, preventing
+    short launcher names from accidentally matching unrelated processes.
+    """
     target = exe_name.lower()
+    exact_pid: Optional[int] = None
+    truncated_pid: Optional[int] = None
     reader = csv.reader(io.StringIO(output))
     for row in reader:
         if len(row) < 2:
             continue
         name = row[0].strip().lower()
         pid_str = row[1].strip()
-        if name == target or target.startswith(name.removesuffix(".exe")):
-            if pid_str.isdecimal():
-                return int(pid_str)
-    return None
+        if not pid_str.isdecimal():
+            continue
+        pid = int(pid_str)
+        if name == target:
+            exact_pid = pid
+        elif len(name) >= 24 and target.startswith(name.removesuffix(".exe")):
+            truncated_pid = pid
+    return exact_pid if exact_pid is not None else truncated_pid
 
 
 def _has_hook_stutter(text: str) -> bool:
@@ -163,16 +339,18 @@ def _hook_bonus(hook_name: str) -> int:
 
 
 def _score_text(text: str, hook_name: str = "") -> int:
+    """Base linguistic quality score for a single Japanese candidate utterance."""
     jp = len(_JP_CHAR_RE.findall(text))
     if jp == 0:
         return 0
     if _has_hook_stutter(text):
         return 1
     compact = _WHITESPACE_RE.sub("", text)
+    # Penalize massive script-preload blobs (>240 chars) so they don't beat real dialogue.
+    if len(compact) > 240:
+        return 5 + _hook_bonus(hook_name) // 4
     unique_bigrams = len({compact[i : i + 2] for i in range(max(len(compact) - 1, 0))})
     return jp * 10 + min(unique_bigrams, 80) + _hook_bonus(hook_name)
-
-
 def _ssl_context() -> ssl.SSLContext:
     try:
         import certifi
@@ -576,7 +754,9 @@ class ProtonTextractorRunner:
         compat_data_path: str,
         exe_path: str,
         pe_arch: str = "x86",
+        exe_fingerprint: str = "",
         selected_thread_id: str = "",
+        preferred_hook_name: str = "",
         hook_code: str = "",
         prefer_backend: str = "auto",
         log: Any = None,
@@ -586,23 +766,33 @@ class ProtonTextractorRunner:
         self.wine_bin = wine_bin
         self.wineprefix = Path(compat_data_path) / "pfx"
         self.exe_name = Path(exe_path).name
+        self.exe_fingerprint = exe_fingerprint
         self.cli_path, self.backend_name = resolve_proton_hook_cli(
             self.tools_dir, pe_arch or "x86", prefer_backend=prefer_backend
         )
         self.selected_thread_id = selected_thread_id
+        # ASLR-stable hook name fallback (raw thread_id addresses shift across launches)
+        self.preferred_hook_name = preferred_hook_name
         self.hook_code = hook_code.strip()
         self.log = log or logger
 
         self.win_pid: Optional[int] = None
         self.threads: dict[str, TextractorThread] = {}
         self.active_thread_id: str = selected_thread_id
+        self.speaker_thread_id: str = ""
         self.detected_engine: str = ""
         self.last_error: str = ""
         self._last_published_text: str = ""
+        # Rolling queue of `(advance_seq, monotonic_ts)` recorded when the player
+        # presses Confirm/Advance (A / R1 / Enter), used for causal thread locking.
+        self._advance_events: deque[tuple[int, float]] = deque(maxlen=16)
+        self._advance_seq: int = 0
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._tasks: list[asyncio.Task] = []
         self._running = False
         self._initial_hook_sent = False
+        self._stdout_decoder = codecs.getincrementaldecoder("utf-16-le")(errors="replace")
+        self._stdout_buf: str = ""
 
     async def _find_windows_pid(self) -> Optional[int]:
         prefix, env = _deck_user_cmd_prefix(self.wineprefix)
@@ -621,6 +811,25 @@ class ProtonTextractorRunner:
         decoded = out.decode("utf-8", errors="ignore")
         return parse_tasklist_csv(decoded, self.exe_name)
 
+    async def _readline_utf16(self, timeout: float = 3.0) -> Optional[str]:
+        """Read one UTF-16LE line from `_proc.stdout`, preserving leftover bytes in `_stdout_buf`."""
+        if not self._proc or not self._proc.stdout:
+            return None
+        deadline = time.monotonic() + timeout
+        while "\n" not in self._stdout_buf:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            try:
+                chunk = await asyncio.wait_for(self._proc.stdout.read(4096), timeout=rem)
+            except asyncio.TimeoutError:
+                return None
+            if not chunk:
+                return None
+            self._stdout_buf += self._stdout_decoder.decode(chunk)
+        line, self._stdout_buf = self._stdout_buf.split("\n", 1)
+        return line.strip("\r")
+
     async def start(self) -> bool:
         if not self.cli_path.exists():
             self.last_error = f"{self.cli_path.name} not installed"
@@ -629,13 +838,10 @@ class ProtonTextractorRunner:
             self.last_error = "Proton wine binary or prefix missing"
             return False
 
-        win_pid = await self._find_windows_pid()
-        if win_pid is None:
-            self.last_error = f"Could not find Windows PID for {self.exe_name}"
-            return False
-        self.win_pid = win_pid
-
         prefix, env = _deck_user_cmd_prefix(self.wineprefix)
+        self._stdout_decoder = codecs.getincrementaldecoder("utf-16-le")(errors="replace")
+        self._stdout_buf = ""
+
         cmd = [*prefix, self.wine_bin, str(self.cli_path)]
         self._proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -646,9 +852,52 @@ class ProtonTextractorRunner:
         )
         self._running = True
         self._initial_hook_sent = False
-        if self._proc.stdin:
-            self._proc.stdin.write(f"attach -P{win_pid}\n".encode("utf-16-le"))
+
+        # Negotiate `attach-exe` capability from the CLI's Usage banner so older
+        # prebuilt LunaCLI binaries (and TextractorCLI) transparently fall back
+        # to `_find_windows_pid` + `attach -P<pid>` instead of exiting on unknown syntax.
+        banner = await self._readline_utf16(timeout=3.0) or ""
+        supports_attach_exe = (
+            self.backend_name == "lunahook"
+            and bool(self.exe_name)
+            and "attach-exe" in banner
+        )
+
+        if supports_attach_exe and self._proc.stdin:
+            self._proc.stdin.write(f"attach-exe {self.exe_name}\n".encode("utf-16-le"))
             await self._proc.stdin.drain()
+            # Wait synchronously for `resolved_pid:<pid>` (or error) so `self.win_pid`
+            # is populated before start() returns and failures are surfaced immediately.
+            probe_deadline = time.monotonic() + 3.0
+            while time.monotonic() < probe_deadline:
+                line = await self._readline_utf16(timeout=max(0.1, probe_deadline - time.monotonic()))
+                if line is None:
+                    break
+                if "LunaHook: resolved_pid:" in line:
+                    pid_tok = line.split("LunaHook: resolved_pid:", 1)[1].strip()
+                    if pid_tok.isdecimal():
+                        self.win_pid = int(pid_tok)
+                        break
+                if "attach-exe failed" in line:
+                    self.last_error = f"Could not find Windows PID for {self.exe_name}"
+                    await self.stop()
+                    return False
+                if "pipe connected" in line:
+                    break
+            if self.win_pid is None:
+                self.last_error = f"Could not resolve Windows PID for {self.exe_name}"
+                await self.stop()
+                return False
+        else:
+            win_pid = await self._find_windows_pid()
+            if win_pid is None:
+                self.last_error = f"Could not find Windows PID for {self.exe_name}"
+                await self.stop()
+                return False
+            self.win_pid = win_pid
+            if self._proc.stdin:
+                self._proc.stdin.write(f"attach -P{win_pid}\n".encode("utf-16-le"))
+                await self._proc.stdin.drain()
 
         self._tasks = [
             asyncio.create_task(self._read_loop()),
@@ -665,6 +914,18 @@ class ProtonTextractorRunner:
         await self._proc.stdin.drain()
         return True
 
+    def record_advance_event(self, ts: Optional[float] = None) -> int:
+        """Record a player dialogue-advance input (e.g. A / R1 / Enter press).
+
+        Opens a `[+20 ms, +600 ms]` causal window; threads that consistently
+        emit *new, non-stuttered* Japanese lines inside these windows while
+        staying quiet when idle are promoted automatically over HUD/preload
+        threads without requiring OCR or manual thread selection.
+        """
+        self._advance_seq += 1
+        self._advance_events.append((self._advance_seq, time.monotonic() if ts is None else ts))
+        return self._advance_seq
+
     def select_thread(self, thread_id: str) -> None:
         self.selected_thread_id = thread_id
         self.active_thread_id = thread_id
@@ -672,20 +933,109 @@ class ProtonTextractorRunner:
         if th and th.last_text.strip():
             self.publisher.publish("visible", th.last_text)
 
-    def _on_parsed_line(self, thread_id: str, hook_name: str, text: str) -> None:
+    def match_thread_with_ocr(self, ocr_text: str, min_containment: float = 0.55) -> Optional[str]:
+        """Fuzzy tie-breaker: lock the thread matching visible screen OCR text.
+
+        Uses dakuten-folded character-bigram containment so ~15-20% OCR errors
+        (e.g. `時間か無い` vs `時間が無い`) still match the true dialogue thread
+        at ~0.85-1.00 while rejecting hidden/UI/preload threads (<0.10).
+        Once locked, the exact hooked text from memory is published—never OCR.
+        """
+        if not ocr_text or not ocr_text.strip():
+            return None
+        best_id: Optional[str] = None
+        best_score = 0.0
+        for tid, th in self.threads.items():
+            if th.stutter_hits > 0 or not th.last_text.strip():
+                continue
+            sim = dakuten_folded_bigram_containment(ocr_text, th.last_text)
+            th.ocr_match_score = round(sim, 3)
+            if sim > best_score:
+                best_score = sim
+                best_id = tid
+        if best_id and best_score >= min_containment:
+            self.selected_thread_id = best_id
+            self.active_thread_id = best_id
+            th = self.threads[best_id]
+            self._publish_visible(th.hook_name, th.last_text)
+            return best_id
+        return None
+
+    def _thread_rank_score(self, th: TextractorThread, now: float) -> float:
+        """Compute composite universal rank for a candidate hook thread.
+
+        Combines:
+          1. Base linguistic quality (Japanese char count, bigram diversity,
+             non-stutter, penalty on >240-char scene-preload dumps).
+          2. Causal button-advance correlation (precision * recall across recent
+             `record_advance_event` inputs—heavily rewards threads that fire
+             exclusively when the player advances dialogue).
+          3. Fuzzy OCR verification boost if `match_thread_with_ocr` ran.
+        """
+        base = float(_score_text(th.last_text, th.hook_name))
+        if base <= 1.0 or th.stutter_hits > 0:
+            return 1.0 if base > 0 else 0.0
+
+        # Penalize noisy HUD/timer threads that repeat identical text over and over
+        uniqueness = (th.unique_burst_count / th.burst_count) if th.burst_count > 0 else 1.0
+        if th.burst_count >= 4 and uniqueness < 0.35:
+            return 2.0
+
+        # Causal button-advance correlation (active when player presses exist in last 30s)
+        recent_adv = [ev for ev in self._advance_events if (now - ev[1]) <= 30.0]
+        causal_bonus = 0.0
+        if recent_adv and th.burst_count > 0:
+            precision = th.causal_burst_hits / th.burst_count
+            recent_ids = {ev[0] for ev in recent_adv}
+            recall = len(th.matched_advance_ids & recent_ids) / len(recent_ids)
+            # Strong bonus when a thread fires *specifically* on player advances
+            causal_bonus = 400.0 * precision * recall + 120.0 * precision
+
+        # Fuzzy OCR verification tie-breaker (when invoked)
+        ocr_bonus = 600.0 * th.ocr_match_score if th.ocr_match_score >= 0.55 else 0.0
+        return base * (0.5 + 0.5 * uniqueness) + causal_bonus + ocr_bonus
+
+    def _detect_speaker_pair(self, thread_id: str, th: TextractorThread, now: float) -> bool:
+        """Detect if `th` is a short speaker-name thread paired with the active dialogue body.
+
+        Many VN engines (Kirikiri, BGI, Artemis, Unity VNs) emit the speaker
+        nameplate (`黒沢みさき`) and dialogue body (`ほらほら、時間が無い…`)
+        on two separate threads within <=120 ms on the exact same advance.
+        Returning True prevents the short nameplate from hijacking `active_thread_id`.
+        """
+        if not self.active_thread_id or thread_id == self.active_thread_id:
+            return False
+        cur = self.threads.get(self.active_thread_id)
+        if not cur or cur.stutter_hits > 0:
+            return False
+        txt = th.last_text.strip()
+        cur_txt = cur.last_text.strip()
+        looks_short_name = (
+            1 <= len(txt) <= 10
+            and txt[-1] not in "。、！!？?」』…―"
+            and len(cur_txt) > max(10, len(txt))
+            and abs(now - cur.last_updated_at) <= 0.15
+        )
+        if looks_short_name:
+            self.speaker_thread_id = thread_id
+            return True
+        return False
+
+    def _on_parsed_line(self, thread_id: str, hook_name: str, text: str, now: Optional[float] = None) -> None:
         cleaned = _clean_extracted_text(text)
         if not cleaned:
             return
         had_controls = cleaned != text.strip()
-        now = time.monotonic()
+        ts = time.monotonic() if now is None else now
 
         th = self.threads.get(thread_id)
+        is_progressive_extension = False
         if th is None:
             th = TextractorThread(
                 thread_id=thread_id,
                 hook_name=hook_name,
                 last_text=cleaned,
-                last_updated_at=now,
+                last_updated_at=ts,
             )
             if len(self.threads) < 32:
                 self.threads[thread_id] = th
@@ -695,12 +1045,18 @@ class ProtonTextractorRunner:
                 had_controls
                 and len(cleaned) < len(th.last_text)
                 and th.last_text.endswith(cleaned)
-                and (now - th.last_updated_at) < 5.0
+                and (ts - th.last_updated_at) < 5.0
             ):
                 th.updates += 1
                 return
+            # Typewriter burst coalescing: if the same thread extends its previous
+            # prefix within 250 ms (`こん` -> `こんに` -> `こんにちは`), treat it
+            # as the same logical burst rather than double-counting bursts.
+            if (ts - th.last_updated_at) <= 0.25 and cleaned.startswith(th.last_text):
+                is_progressive_extension = True
             th.last_text = cleaned
-            th.last_updated_at = now
+            th.last_updated_at = ts
+
         th.updates += 1
         is_jp = bool(_JP_CHAR_RE.search(cleaned))
         if is_jp:
@@ -709,36 +1065,84 @@ class ProtonTextractorRunner:
         if stuttered:
             th.stutter_hits += 1
 
+        # Update burst & causal advance telemetry once per logical utterance burst
+        if is_jp and not is_progressive_extension:
+            th.burst_count += 1
+            if cleaned != th.last_burst_text:
+                th.unique_burst_count += 1
+            th.last_burst_text = cleaned
+            th.last_burst_at = ts
+            # Check if this burst landed inside `[+20 ms, +600 ms]` of a player advance
+            for adv_id, adv_ts in reversed(self._advance_events):
+                delta = ts - adv_ts
+                if 0.02 <= delta <= 0.60:
+                    th.causal_burst_hits += 1
+                    th.matched_advance_ids.add(adv_id)
+                    break
+                if delta > 0.60:
+                    break
+
+        # ASLR-resilient profile restore: if a cached `selected_thread_id` is from a
+        # prior launch whose address shifted under ASLR, re-lock cleanly by `preferred_hook_name`.
+        if (
+            self.preferred_hook_name
+            and hook_name == self.preferred_hook_name
+            and th.stutter_hits == 0
+            and is_jp
+            and (not self.selected_thread_id or self.selected_thread_id not in self.threads)
+        ):
+            self.selected_thread_id = thread_id
+            self.active_thread_id = thread_id
+
         if self.selected_thread_id:
             if thread_id == self.selected_thread_id:
                 self._publish_visible(hook_name, cleaned)
             return
 
-        # Auto-select best clean Japanese thread (never let stuttered glyph hooks hijack)
-        score = _score_text(cleaned, hook_name)
-        if score == 0:
+        # Auto-select best clean Japanese thread (never let stuttered glyph hooks
+        # or paired short speaker-nameplate threads hijack the dialogue body).
+        base_score = _score_text(cleaned, hook_name)
+        if base_score == 0:
             return
+        if self._detect_speaker_pair(thread_id, th, ts):
+            return
+
         cur = self.threads.get(self.active_thread_id)
         if th.stutter_hits > 0:
             if cur and cur.stutter_hits == 0 and cur.jp_hits > 0:
                 return
-            score = 1
-        cur_score = (
-            1
-            if (cur and cur.stutter_hits > 0)
-            else (_score_text(cur.last_text, cur.hook_name) if cur else 0)
+
+        cand_rank = self._thread_rank_score(th, ts)
+        cur_rank = self._thread_rank_score(cur, ts) if cur else 0.0
+        cur_stale = bool(cur and (ts - cur.last_updated_at) > 0.8 and cand_rank > 2.0 and th.stutter_hits == 0)
+
+        # If a previously selected thread was actually a short speaker nameplate
+        # and a longer dialogue body arrives within 150 ms, promote the body and
+        # remember the previous thread as `speaker_thread_id`.
+        replacing_short_speaker = bool(
+            cur
+            and thread_id != self.active_thread_id
+            and 1 <= len(cur.last_text.strip()) <= 10
+            and cur.last_text.strip()[-1] not in "。、！!？?」』…―"
+            and len(cleaned) > max(10, len(cur.last_text.strip()))
+            and abs(ts - cur.last_updated_at) <= 0.15
+            and th.stutter_hits == 0
         )
-        cur_stale = bool(cur and (now - cur.last_updated_at) > 0.8 and score > 1 and th.stutter_hits == 0)
+        if replacing_short_speaker:
+            self.speaker_thread_id = self.active_thread_id
+            self.active_thread_id = thread_id
+            self._publish_visible(hook_name, cleaned)
+            return
+
         if (
             not self.active_thread_id
             or thread_id == self.active_thread_id
             or (cur and cur.stutter_hits > 0 and th.stutter_hits == 0)
-            or score >= cur_score
+            or cand_rank >= cur_rank
             or (cur_stale and _hook_bonus(hook_name) >= _hook_bonus(cur.hook_name))
         ):
             self.active_thread_id = thread_id
             self._publish_visible(hook_name, cleaned)
-
     def _publish_visible(self, hook_name: str, text: str) -> None:
         tag = "LunaHook" if self.backend_name == "lunahook" else "Textractor"
         ok = self.publisher.publish("visible", text)
@@ -750,45 +1154,25 @@ class ProtonTextractorRunner:
 
     async def _read_loop(self) -> None:
         assert self._proc and self._proc.stdout
-        decoder = codecs.getincrementaldecoder("utf-16-le")(errors="replace")
-        buf = ""
+        decoder = self._stdout_decoder
+        buf = self._stdout_buf
+        self._stdout_buf = ""
         try:
             while self._running:
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    await self._handle_stdout_line(line)
+                    if not self._running:
+                        break
+                if not self._running:
+                    break
                 chunk = await self._proc.stdout.read(4096)
                 if not chunk:
                     break
                 buf += decoder.decode(chunk)
-                while "\n" in buf:
-                    line, buf = buf.split("\n", 1)
-                    if "Textractor:" in line or "LunaHook:" in line:
-                        tag = "LunaHook" if "LunaHook:" in line else "Textractor"
-                        if "LunaHook: engine:" in line:
-                            self.detected_engine = line.split("LunaHook: engine:", 1)[1].strip()
-                        if (
-                            "pipe connected" in line
-                            or "process disconnected" in line
-                            or "engine:" in line
-                            or "UserHook" in line
-                            or "failed" in line.lower()
-                            or "error" in line.lower()
-                        ):
-                            self.log.info(f"[{tag}] {line.strip()}")
-                        if "process disconnected" in line:
-                            self._running = False
-                            break
-                        if (
-                            "pipe connected" in line
-                            and self.hook_code
-                            and not self._initial_hook_sent
-                        ):
-                            self._initial_hook_sent = True
-                            await self.apply_hook_code(self.hook_code)
-                    parsed = parse_textractor_line(line)
-                    if parsed:
-                        if parsed[0] not in self.threads:
-                            tag = "LunaHook" if self.backend_name == "lunahook" else "Textractor"
-                            self.log.info(f"[{tag}] Discovered thread {parsed[1]} ({parsed[0]})")
-                        self._on_parsed_line(*parsed)
+            while "\n" in buf and self._running:
+                line, buf = buf.split("\n", 1)
+                await self._handle_stdout_line(line)
         except asyncio.CancelledError:
             pass
         except Exception as exc:
@@ -801,6 +1185,43 @@ class ProtonTextractorRunner:
                 except Exception:
                     pass
             self.publisher.close()
+
+    async def _handle_stdout_line(self, line: str) -> None:
+
+        if "Textractor:" in line or "LunaHook:" in line:
+            tag = "LunaHook" if "LunaHook:" in line else "Textractor"
+            if "LunaHook: engine:" in line:
+                self.detected_engine = line.split("LunaHook: engine:", 1)[1].strip()
+            if "LunaHook: resolved_pid:" in line:
+                pid_tok = line.split("LunaHook: resolved_pid:", 1)[1].strip()
+                if pid_tok.isdecimal():
+                    self.win_pid = int(pid_tok)
+
+            if (
+                "pipe connected" in line
+                or "process disconnected" in line
+                or "engine:" in line
+                or "UserHook" in line
+                or "failed" in line.lower()
+                or "error" in line.lower()
+            ):
+                self.log.info(f"[{tag}] {line.strip()}")
+            if "process disconnected" in line:
+                self._running = False
+                return
+            if (
+                "pipe connected" in line
+                and self.hook_code
+                and not self._initial_hook_sent
+            ):
+                self._initial_hook_sent = True
+                await self.apply_hook_code(self.hook_code)
+        parsed = parse_textractor_line(line)
+        if parsed:
+            if parsed[0] not in self.threads:
+                tag = "LunaHook" if self.backend_name == "lunahook" else "Textractor"
+                self.log.info(f"[{tag}] Discovered thread {parsed[1]} ({parsed[0]})")
+            self._on_parsed_line(*parsed)
 
     async def _heartbeat_loop(self) -> None:
         try:
@@ -823,6 +1244,7 @@ class ProtonTextractorRunner:
             "win_pid": self.win_pid,
             "active_thread_id": self.active_thread_id,
             "selected_thread_id": self.selected_thread_id,
+            "speaker_thread_id": self.speaker_thread_id,
             "last_error": self.last_error,
             "threads": [
                 {

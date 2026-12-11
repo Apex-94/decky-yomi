@@ -260,11 +260,16 @@ class ProtonTextractorTest(unittest.TestCase):
                             got[base] = len(data)
                 return got
 
+            def fake_install_cli(dest_dir, ctx=None, release_base="", allow_release_download=False):
+                for name in ("LunaCLI32.exe", "LunaCLI64.exe"):
+                    (dest_dir / name).write_bytes(b"MZ" + b"\x00" * 64)
+
             with (
                 patch("backend.proton_textractor._fetch_zip_entries_range", side_effect=fake_range_fails),
                 patch("backend.proton_textractor._fetch_zip_entries_full", side_effect=fake_full),
+                patch("backend.proton_textractor._install_lunahook_cli_helpers", side_effect=fake_install_cli),
             ):
-                res = install_lunahook_sync(tools_dir, x64_url="https://example.com/x64.zip", x86_url="https://example.com/x86.zip")
+                res = install_lunahook_sync(tools_dir, x64_url="https://example.com/x64.zip", x86_url="https://example.com/x86.zip", allow_cli_download=True)
                 self.assertTrue(res["installed"])
                 self.assertTrue(is_lunahook_installed(tools_dir))
                 cli32, backend32 = resolve_proton_hook_cli(tools_dir, "x86")
@@ -321,6 +326,95 @@ class ProtonTextractorTest(unittest.TestCase):
             with patch("backend.proton_textractor.urllib.request.urlopen", return_value=_BadResp()):
                 with self.assertRaises(ValueError):
                     _download_lunahook_cli_asset("https://example.com/LunaCLI32.exe", dest / "bad.exe", None)
+
+
+
+    def test_universal_causal_correlator_speaker_pairing_fuzzy_ocr_and_profiles(self):
+        from backend.proton_textractor import (
+            HookProfileStore,
+            _clean_extracted_text,
+            dakuten_folded_bigram_containment,
+        )
+
+        # 1. Generic tag cleaner strips Danganronpa <CLT 4>/<CLT>, Unity <color>, and <rt> ruby
+        self.assertEqual(
+            _clean_extracted_text("<CLT 4>モノパッドは壊したらいけない\u2028<CLT>"),
+            "モノパッドは壊したらいけない",
+        )
+        self.assertEqual(
+            _clean_extracted_text("<color=#fff>「<ruby>時間<rt>じかん</rt></ruby>が無い」</color>"),
+            "「時間が無い」",
+        )
+
+        # 2. Dakuten-folded fuzzy containment handles OCR dakuten drop (時間か無い vs 時間が無い)
+        self.assertEqual(
+            dakuten_folded_bigram_containment("ほらほら、時間か無いんだからっ！", "ほらほら、時間が無いんだからっ！"),
+            1.0,
+        )
+        self.assertLess(
+            dakuten_folded_bigram_containment("ほらほら、時間か無いんだからっ！", "システムメニュー設定"),
+            0.1,
+        )
+
+        # 3. Causal button-advance correlation defeats HUD spammer & pairs speaker nameplate
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = ProtonTextractorRunner(
+                tools_dir=Path(tmp) / "tools",
+                socket_path=Path(tmp) / "123.sock",
+                wine_bin="/usr/bin/wine",
+                compat_data_path=tmp,
+                exe_path="/game/Test.exe",
+                exe_fingerprint="1024:aaaa",
+            )
+            # HUD thread spams identical Japanese text while idle (outside advance windows)
+            for t in (1.0, 1.5, 2.0, 2.5, 3.0):
+                runner._on_parsed_line("hud_tid", "TextOutW", "現在地：学園前広場", now=t)
+
+            # Player presses A at t=10.0 and t=15.0; speaker + dialogue threads fire causally
+            runner.record_advance_event(ts=10.0)
+            runner._on_parsed_line("spk_tid", "SpeakerHook", "黒沢みさき", now=10.08)
+            runner._on_parsed_line("dlg_tid", "DialogueHook", "ほらほら、時間が無いんだからっ！", now=10.12)
+
+            runner.record_advance_event(ts=15.0)
+            runner._on_parsed_line("spk_tid", "SpeakerHook", "黒沢みさき", now=15.07)
+            runner._on_parsed_line("dlg_tid", "DialogueHook", "はやく勉強教えてよ、もう遅れちゃうよ！", now=15.11)
+
+            self.assertEqual(runner.active_thread_id, "dlg_tid")
+            self.assertEqual(runner.speaker_thread_id, "spk_tid")
+
+            # 4. Fuzzy OCR tie-breaker locks exact dialogue thread despite OCR dakuten error
+            matched = runner.match_thread_with_ocr("はやく勉強教えてよ、もう遅れちゃうよ")
+            self.assertEqual(matched, "dlg_tid")
+
+            # 5. ASLR-resilient restore: new launch with shifted thread address still locks by hook_name
+            runner2 = ProtonTextractorRunner(
+                tools_dir=Path(tmp) / "tools",
+                socket_path=Path(tmp) / "123.sock",
+                wine_bin="/usr/bin/wine",
+                compat_data_path=tmp,
+                exe_path="/game/Test.exe",
+                selected_thread_id="old_aslr_addr:0:0",
+                preferred_hook_name="DialogueHook",
+            )
+            runner2._on_parsed_line("new_aslr_addr:0:0", "DialogueHook", "次のシーンが始まった。", now=20.0)
+            self.assertEqual(runner2.selected_thread_id, "new_aslr_addr:0:0")
+
+            # 6. HookProfileStore preserves omitted fields (no clobbering) & invalidates on patch
+            store = HookProfileStore(Path(tmp) / "hook_profiles.json")
+            store.save(
+                "648580",
+                exe_fingerprint="1024:aaaa",
+                thread_id="dlg_tid",
+                hook_name="DialogueHook",
+                speaker_thread_id="spk_tid",
+            )
+            # Partial update (e.g. saving a hook_code) must NOT clobber speaker_thread_id or fingerprint
+            store.save("648580", hook_code="/HVFN-C*14@52E865")
+            loaded = store.get("648580", exe_fingerprint="1024:aaaa")
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["speaker_thread_id"], "spk_tid")
+            self.assertEqual(loaded["hook_code"], "/HVFN-C*14@52E865")
+            self.assertIsNone(store.get("648580", exe_fingerprint="2048:bbbb"))
 
 
 if __name__ == "__main__":
