@@ -1,10 +1,22 @@
 /* Headless Win32/Win64 CLI host for LunaHost32.dll / LunaHost64.dll.
  *
  * Speaks TextractorCLI-compatible UTF-16LE stdin/stdout lines so Decky Yomi's
- * Proton runner can use LunaHook's 250+ engine matchers (and H-codes) under Wine/Proton.
+ * Proton runner can use LunaHook's 250+ built-in engine matchers and custom
+ * H-codes under Wine/Proton.
+ *
+ * Supported stdin commands (UTF-16LE, one per line):
+ *   attach -P<pid>              Attach to a known Windows PID
+ *   attach-exe <exe_name>       Resolve PID via CreateToolhelp32Snapshot & attach
+ *   detach -P<pid>              Detach cleanly and exit
+ *   <hook_code> -P<pid>         Insert a custom H-code into <pid>
+ *
+ * Note: `Luna_FindHooks` is intentionally omitted until its pass-by-value
+ * `SearchParam` struct layout is verified with `_Static_assert` against the
+ * exact pinned `LunaTranslator` release headers.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>
 #include <fcntl.h>
 #include <io.h>
 #include <stdbool.h>
@@ -14,6 +26,7 @@
 #include <string.h>
 #include <wchar.h>
 
+/* Must match LunaHost's MSVC ThreadParam layout (32 bytes, 8-byte aligned). */
 typedef struct {
     DWORD processId;
     uint64_t addr;
@@ -33,6 +46,7 @@ typedef enum {
     HOSTINFO_EngineType = 4,
 } HOSTINFO;
 
+/* Callback signatures exported by LunaHost32.dll / LunaHost64.dll. */
 typedef void (*ProcessEvent)(DWORD pid);
 typedef void (*ThreadEvent_maybe_embed)(const wchar_t *hookcode, const char *hookname, ThreadParam tp, bool isembedable);
 typedef void (*ThreadEvent)(const wchar_t *hookcode, const char *hookname, ThreadParam tp);
@@ -65,6 +79,9 @@ static CRITICAL_SECTION g_out_cs;
 static volatile LONG g_attached_pid = 0;
 static volatile LONG g_exiting = 0;
 
+/* Emit a structured console status line in TextractorCLI's bracketed format so
+ * Python's `_read_loop` can parse engine detections, resolved PIDs, and
+ * disconnects through one uniform line reader. */
 static void print_console(DWORD pid, const wchar_t *msg) {
     if (!msg) return;
     EnterCriticalSection(&g_out_cs);
@@ -74,6 +91,8 @@ static void print_console(DWORD pid, const wchar_t *msg) {
     LeaveCriticalSection(&g_out_cs);
 }
 
+/* Idempotent exit helper triggered when the target game process terminates
+ * or disconnects so the Wine host never leaks as an orphan process. */
 static void shutdown_now(DWORD pid) {
     if (InterlockedCompareExchange(&g_exiting, 1, 0) != 0) {
         return;
@@ -83,6 +102,8 @@ static void shutdown_now(DWORD pid) {
     ExitProcess(0);
 }
 
+/* Wait on the target game's Win32 process handle and exit immediately when
+ * the game closes (even if LunaHost misses a pipe disconnect under Wine). */
 static DWORD WINAPI target_watch_thread(LPVOID param) {
     HANDLE proc = (HANDLE)param;
     DWORD pid = (DWORD)g_attached_pid;
@@ -103,6 +124,36 @@ static bool start_target_watch(DWORD pid) {
     }
     CloseHandle(proc);
     return false;
+}
+
+/* Resolve a Windows PID directly inside the Wine prefix via Toolhelp32 instead
+ * of spawning `cmd.exe /c tasklist`. Exact case-insensitive basename match
+ * avoids short-prefix false matches against launcher helpers. */
+static DWORD find_pid_by_exe_name(const wchar_t *exe_name) {
+    if (!exe_name || !exe_name[0]) return 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+
+    PROCESSENTRY32W pe;
+    memset(&pe, 0, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+
+    DWORD self_pid = GetCurrentProcessId();
+    DWORD found_pid = 0;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == self_pid || pe.th32ProcessID == 0) {
+                continue;
+            }
+            if (_wcsicmp(pe.szExeFile, exe_name) == 0) {
+                /* Prefer the latest matching child PID if a launcher spawned
+                 * a worker with the same executable name. */
+                found_pid = pe.th32ProcessID;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found_pid;
 }
 
 static void on_connect(DWORD pid) {
@@ -130,6 +181,10 @@ static void on_thread_destroy(const wchar_t *hookcode, const char *hookname, Thr
     (void)tp;
 }
 
+/* Forward each captured hook string to stdout using TextractorCLI's wire format:
+ *   [handle:pid:addr:ctx:ctx2:hookname:hookcode] text
+ * Embedded newlines are encoded as U+2028 (Line Separator) so multi-line
+ * dialogue stays inside a single line-delimited stdout record. */
 static void on_output(const wchar_t *hookcode, const char *hookname, ThreadParam tp, const wchar_t *text) {
     if (!text || !text[0]) return;
     wchar_t wname[128];
@@ -212,6 +267,7 @@ static void on_emu_info(const wchar_t *id, const wchar_t *title, const wchar_t *
     (void)version;
 }
 
+/* Classic LoadLibraryW remote-thread injection into the target Wine process. */
 static bool inject_hook_dll(DWORD pid, const wchar_t *dll_path) {
     HANDLE proc = OpenProcess(
         PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
@@ -240,6 +296,27 @@ static bool inject_hook_dll(DWORD pid, const wchar_t *dll_path) {
     }
     CloseHandle(proc);
     return ok;
+}
+
+static bool attach_to_pid(
+    DWORD pid,
+    const wchar_t *hook_path,
+    FnLunaConnectProcess Luna_ConnectProcess,
+    FnLunaCheckIfNeedInject Luna_CheckIfNeedInject
+) {
+    if (pid == 0) return false;
+    if (!start_target_watch(pid)) {
+        shutdown_now(pid);
+        return false;
+    }
+    Luna_ConnectProcess(pid);
+    if (Luna_CheckIfNeedInject(pid)) {
+        if (!inject_hook_dll(pid, hook_path)) {
+            print_console(pid, L"DLL injection failed");
+            return false;
+        }
+    }
+    return true;
 }
 
 int main(void) {
@@ -296,26 +373,45 @@ int main(void) {
     /* flushDelay=100ms, defaultCodepage=932 (Shift-JIS fallback), maxBufferSize=3000, maxHistory=1M, enablePCHooks=true */
     Luna_Settings(100, 932, 3000, 1000000, true);
 
-    wprintf(L"Usage: {'attach'|'detach'|hookcode} -Pprocessid\n");
+    wprintf(L"Usage: {'attach'|'attach-exe'|'detach'|hookcode} -Pprocessid\n");
     fflush(stdout);
 
     wchar_t line[1024];
     while (fgetws(line, 1024, stdin)) {
+        /* Strip trailing newline so argument parsing is uniform. */
+        size_t llen = wcslen(line);
+        while (llen > 0 && (line[llen - 1] == L'\n' || line[llen - 1] == L'\r')) {
+            line[--llen] = L'\0';
+        }
+        if (llen == 0) continue;
+
+        /* 1. Fast native PID resolution inside Wine: `attach-exe <Game.exe>` */
+        if (_wcsnicmp(line, L"attach-exe ", 11) == 0) {
+            const wchar_t *exe_name = line + 11;
+            DWORD pid = find_pid_by_exe_name(exe_name);
+            if (pid == 0) {
+                print_console(0, L"attach-exe failed: process not found");
+                break;
+            }
+            wchar_t pid_msg[128];
+            _snwprintf(pid_msg, 127, L"resolved_pid:%lu", (unsigned long)pid);
+            pid_msg[127] = L'\0';
+            print_console(pid, pid_msg);
+            if (!attach_to_pid(pid, hook_path, Luna_ConnectProcess, Luna_CheckIfNeedInject)) {
+                break;
+            }
+            continue;
+        }
+
+        /* 2. Standard TextractorCLI-compatible `<cmd> -P<pid>` commands */
         wchar_t cmd[512] = {0};
         DWORD pid = 0;
         if (swscanf(line, L"%511ls -P%lu", cmd, &pid) != 2 || pid == 0) {
             break;
         }
         if (_wcsicmp(cmd, L"attach") == 0) {
-            if (!start_target_watch(pid)) {
-                shutdown_now(pid);
+            if (!attach_to_pid(pid, hook_path, Luna_ConnectProcess, Luna_CheckIfNeedInject)) {
                 break;
-            }
-            Luna_ConnectProcess(pid);
-            if (Luna_CheckIfNeedInject(pid)) {
-                if (!inject_hook_dll(pid, hook_path)) {
-                    print_console(pid, L"DLL injection failed");
-                }
             }
         } else if (_wcsicmp(cmd, L"detach") == 0) {
             if (Luna_DetachProcess) Luna_DetachProcess(pid);

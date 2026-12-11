@@ -103,11 +103,30 @@ class DialogueSource:
             self.history_path.unlink(missing_ok=True)
 
     async def _receive(self, reader, writer):
-        if self.client is not None or self.server is None:
-            logger.warning("DialogueSource rejected duplicate client on %s", self.path.name)
+        # Reject connections only if the server is shutting down.
+        if self.server is None:
             writer.close()
             return
-        self.client = writer
+
+        # Stale-only preemption:
+        # - If an existing producer is still actively heartbeating (`boot_time() < self.deadline`),
+        #   reject the duplicate so an accidental `:8767/push` can NEVER evict an active LunaHook session.
+        # - If the existing producer's 3s deadline has already expired (hung/restarting), preempt it
+        #   immediately instead of blocking the new producer until the 5s read timeout fires.
+        if self.client is not None:
+            if boot_time() < self.deadline:
+                logger.warning("DialogueSource rejected duplicate active client on %s", self.path.name)
+                writer.close()
+                return
+            old_client = self.client
+            logger.info("DialogueSource preempting stale client on %s", self.path.name)
+            self.client = writer
+            try:
+                old_client.close()
+            except Exception:
+                pass
+        else:
+            self.client = writer
         close_reason = "eof"
         try:
             sequence = -1

@@ -128,3 +128,28 @@ class LiveDialogueTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cleared["ok"])
         after_clear = await self.plugin.get_live_dialogue_history("42", 10)
         self.assertEqual(after_clear["lines"], [])
+
+    async def test_dialogue_source_protects_active_client_and_preempts_stale(self):
+        # Producer 1 connects and publishes a fresh visible line (deadline = boot_time + 3s)
+        await self.send(1, "visible", "こんにちは")
+        await self.wait_for(lambda: self.source.current() == "こんにちは")
+
+        # Producer 2 while Producer 1 is active must be rejected (e.g. accidental :8767/push)
+        r_dup, w_dup = await asyncio.open_unix_connection(str(self.source.path))
+        try:
+            w_dup.write(b'{"seq": 0, "state": "visible", "text": "\u4e57\u3063\u53d6\u308a"}\n')
+            await w_dup.drain()
+            await asyncio.sleep(0.05)
+            self.assertEqual(self.source.current(), "こんにちは")
+        finally:
+            w_dup.close()
+
+        # Once Producer 1's deadline expires (stale/hung), Producer 3 preempts cleanly
+        self.source.deadline = 0.0
+        r3, w3 = await asyncio.open_unix_connection(str(self.source.path))
+        try:
+            w3.write(b'{"seq": 0, "state": "visible", "text": "\u304a\u306f\u3088\u3046"}\n')
+            await w3.drain()
+            await self.wait_for(lambda: self.source.current() == "おはよう")
+        finally:
+            w3.close()

@@ -6,7 +6,10 @@ import socket
 import struct
 import tempfile
 import threading
+import importlib.util
 import unittest
+
+HAS_AIOHTTP = importlib.util.find_spec("aiohttp") is not None
 from pathlib import Path
 
 from backend.live_adapters import (
@@ -103,6 +106,7 @@ class LiveAdaptersTest(unittest.TestCase):
             t.join(timeout=2.0)
             self.assertEqual((state, text), ("visible", "レトロアーチ"))
 
+    @unittest.skipUnless(HAS_AIOHTTP, "aiohttp not installed in test environment")
     def test_loopback_bridge_http_ws_and_origin_check(self):
         async def run():
             import aiohttp
@@ -151,6 +155,7 @@ class LiveAdaptersTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    @unittest.skipUnless(HAS_AIOHTTP, "aiohttp not installed in test environment")
     def test_idle_loopback_bridge_does_not_steal_dialogue_source(self):
         async def run():
             with tempfile.TemporaryDirectory() as tmp:
@@ -173,6 +178,8 @@ class LiveAdaptersTest(unittest.TestCase):
                     await source.stop()
 
         asyncio.run(run())
+
+
 
 
 if __name__ == "__main__":
