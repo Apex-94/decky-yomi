@@ -13,6 +13,7 @@ from collections import deque
 import csv
 from dataclasses import dataclass, field
 import json
+import hashlib
 import io
 import logging
 import os
@@ -51,7 +52,11 @@ LUNAHOOK_X86_ZIP = (
 )
 LUNAHOOK_MAX_ZIP_BYTES = 90 * 1024 * 1024
 LUNAHOOK_MAX_ENTRY_BYTES = 16 * 1024 * 1024
-LUNA_CLI_RELEASE_BASE = "https://github.com/Apex-94/decky-yomi/releases/latest/download"
+_TAG_PATH = Path(__file__).with_name("LunaCLI.tag")
+_RELEASE_TAG = _TAG_PATH.read_text("ascii").strip() if _TAG_PATH.is_file() else ""
+LUNA_CLI_RELEASE_BASE = "https://github.com/Apex-94/decky-yomi/releases/" + (
+    f"download/{_RELEASE_TAG}" if re.fullmatch(r"v[0-9A-Za-z._-]+", _RELEASE_TAG) else "latest/download"
+)
 LUNA_CLI_MAX_BYTES = 512 * 1024
 LUNAHOOK_X64_DLLS = (
     "LunaHost64.dll",
@@ -61,12 +66,6 @@ LUNAHOOK_X64_DLLS = (
     "LunaTmpFontLoader.dll",
 )
 LUNAHOOK_X86_DLLS = ("LunaHost32.dll",)
-
-KNOWN_APP_HOOK_CODES: dict[str, str] = {
-    # 428: Shibuya Scramble (Steam x86): op 0x01 handler loads dialogue object into EDX;
-    # [EDX+0x14] points to the UTF-8 script text chunk right at 0x52e865.
-    "648580": "/HVFN-C*14@52E865",
-}
 
 _JP_CHAR_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -145,12 +144,10 @@ def dakuten_folded_bigram_containment(ocr_text: str, candidate_text: str) -> flo
 
 
 class HookProfileStore:
-    """Atomic, patch-safe per-game hook profile cache (`hook_profiles.json`).
+    """Per-game hook preferences scoped to a detected executable fingerprint.
 
-    Replaces hardcoded `KNOWN_APP_HOOK_CODES` with self-learning profiles keyed
-    by Steam `app_id`. Each profile records `exe_fingerprint` (`size:sha256_64k`);
-    if a Steam update changes the game binary, `get()` automatically ignores the
-    stale hook code so Decky Yomi never injects an outdated RVA.
+    The fingerprint samples the executable header. A matching fingerprint
+    alone cannot prove that the rest of the executable is unchanged.
     """
 
     def __init__(self, path: Path):
@@ -185,9 +182,8 @@ class HookProfileStore:
         if not isinstance(entry, dict):
             return None
         saved_fp = str(entry.get("exe_fingerprint") or "")
-        # If both fingerprints are known and disagree, the game binary was patched;
-        # invalidate the cached RVA/hook_code rather than risking a crash.
-        if exe_fingerprint and saved_fp and saved_fp != exe_fingerprint:
+        # Missing build identity also prevents reuse on a known build.
+        if exe_fingerprint and saved_fp != exe_fingerprint:
             logger.info(
                 "Invalidating stale hook profile for app %s (fingerprint %s -> %s)",
                 app_id, saved_fp, exe_fingerprint,
@@ -205,6 +201,7 @@ class HookProfileStore:
         thread_id: Optional[str] = None,
         hook_name: Optional[str] = None,
         speaker_thread_id: Optional[str] = None,
+        manual: Optional[bool] = None,
     ) -> dict[str, Any]:
         """Persist a verified hook/thread profile atomically with 0600 permissions.
 
@@ -214,6 +211,8 @@ class HookProfileStore:
         """
         data = self._load_all()
         existing = data.get(app_id) if isinstance(data.get(app_id), dict) else {}
+        if exe_fingerprint is not None and existing.get("exe_fingerprint") != exe_fingerprint:
+            existing = {}
         entry = dict(existing)
         if exe_fingerprint is not None and exe_fingerprint != "":
             entry["exe_fingerprint"] = exe_fingerprint
@@ -239,6 +238,8 @@ class HookProfileStore:
             entry["speaker_thread_id"] = speaker_thread_id
         else:
             entry.setdefault("speaker_thread_id", "")
+        if manual is not None:
+            entry["manual"] = manual
         entry["updated_at"] = round(time.time(), 2)
         data[app_id] = entry
         self._save_all(data)
@@ -538,6 +539,13 @@ def _download_lunahook_cli_asset(
         blob = resp.read(LUNA_CLI_MAX_BYTES + 1)
     if len(blob) > LUNA_CLI_MAX_BYTES or not blob.startswith(b"MZ"):
         raise ValueError(f"Invalid or oversized LunaCLI binary at {url}")
+    manifest = Path(__file__).with_name("LunaCLI.sha256")
+    if not manifest.is_file():
+        raise ValueError("Missing release checksums. Install a release ZIP or build helpers locally.")
+    hashes = {name: digest for digest, name in
+              (row.split() for row in manifest.read_text("ascii").splitlines() if row.strip())}
+    if hashes.get(target.name) != hashlib.sha256(blob).hexdigest():
+        raise ValueError("LunaCLI checksum mismatch")
     target.write_bytes(blob)
 
 
@@ -571,6 +579,7 @@ def get_lunahook_install_plan(
         "dest_dir": str(Path(tools_dir) / "lunahook"),
         "cli_source": cli_source,
         "needs_cli_download": cli_source == "github_release_asset",
+        "has_checksums": (backend_dir / "LunaCLI.sha256").is_file(),
         "dll_files": [*LUNAHOOK_X64_DLLS, *LUNAHOOK_X86_DLLS],
         "dll_urls": [x64_url, x86_url],
         "cli_files": cli_files,

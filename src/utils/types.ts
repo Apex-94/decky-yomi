@@ -114,6 +114,7 @@ export interface LunaHookInstallPlan {
   dest_dir: string;
   cli_source: "local_compile" | "local_prebuilt" | "github_release_asset";
   needs_cli_download: boolean;
+  has_checksums?: boolean;
   dll_files: string[];
   dll_urls: string[];
   cli_files: string[];

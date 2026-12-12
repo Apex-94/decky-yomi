@@ -80,6 +80,10 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
   const handleRequestLunaHookPlan = async () => {
     try {
       const plan = await call<[], LunaHookInstallPlan>("get_lunahook_install_plan");
+      if (plan.needs_cli_download && plan.has_checksums === false) {
+        setImportStatus("This build lacks helper checksums. Install the release ZIP or use local mingw-w64 compilers.");
+        return;
+      }
       setPendingLunaPlan(plan);
     } catch (e) {
       setImportStatus("Failed to inspect LunaHook install plan: " + String(e));

@@ -42,7 +42,6 @@ from backend.engine_detector import (
 )
 from backend.proton_textractor import (
     HookProfileStore,
-    KNOWN_APP_HOOK_CODES,
     ProtonTextractorRunner,
     get_lunahook_install_plan,
     install_lunahook_sync,
@@ -2132,6 +2131,9 @@ class Plugin:
                 "requires_confirmation": True,
                 "plan": plan,
             }
+        plan = await self.get_lunahook_install_plan()
+        if plan["needs_cli_download"] and not plan["has_checksums"]:
+            return {"installed": False, "warning": "Use a release ZIP with checksums or build the helpers locally."}
         return await self._install_proton_hooker(
             install_lunahook_sync, restart_existing=True, allow_cli_download=True
         )
@@ -2153,8 +2155,12 @@ class Plugin:
                 codes.pop(app_id, None)
             self._save_settings({"textractor_hook_codes": codes})
         runner = self.proton_runner
-        applied = await runner.apply_hook_code(code) if (runner and code) else False
-        if app_id and code:
+        if runner and self.live_source and self.live_source.app_id == app_id:
+            applied = await runner.apply_hook_code(code) if code else False
+            runner.hook_code = code
+        else:
+            applied = False
+        if app_id:
             info = await asyncio.to_thread(detect_game_engine, app_id)
             self._hook_profile_store().save(
                 app_id,
@@ -2170,10 +2176,12 @@ class Plugin:
         runner = self.proton_runner
         if not runner:
             return {"ok": False, "error": "Proton hooker not running"}
+        if thread_id and thread_id not in runner.threads:
+            return {"ok": False, "error": "Thread no longer available"}
         runner.select_thread(thread_id)
         # Persist the verified thread choice (with exe_fingerprint + ASLR-stable hook_name)
         app_id = self.live_source.path.stem if self.live_source else ""
-        if app_id and thread_id:
+        if app_id:
             th = runner.threads.get(thread_id)
             self._hook_profile_store().save(
                 app_id,
@@ -2181,7 +2189,8 @@ class Plugin:
                 exe_name=runner.exe_name,
                 thread_id=thread_id,
                 hook_name=th.hook_name if th else "",
-                speaker_thread_id=runner.speaker_thread_id,
+                speaker_thread_id=runner.speaker_thread_id if thread_id else "",
+                manual=bool(thread_id),
             )
         return {"ok": True, "status": runner.status()}
 
@@ -3096,12 +3105,9 @@ class Plugin:
             return None
         # Look up patch-safe learned profile (invalidated automatically if exe_fingerprint changed)
         profile = self._hook_profile_store().get(app_id, exe_fingerprint=resolved.exe_fingerprint) or {}
-        saved_codes = self.config.get("textractor_hook_codes") or {}
-        resolved_hook_code = str(
-            saved_codes.get(app_id)
-            or profile.get("hook_code")
-            or KNOWN_APP_HOOK_CODES.get(app_id, "")
-        )
+        if not resolved.exe_fingerprint or profile.get("exe_fingerprint") != resolved.exe_fingerprint:
+            profile = {}
+        resolved_hook_code = str(profile.get("hook_code") or "")
         runner = ProtonTextractorRunner(
             tools_dir=self._tools_dir(),
             socket_path=socket_path,
@@ -3110,8 +3116,8 @@ class Plugin:
             exe_path=resolved.exe_path,
             pe_arch=resolved.pe_arch,
             exe_fingerprint=resolved.exe_fingerprint,
-            selected_thread_id=str(profile.get("thread_id") or ""),
-            preferred_hook_name=str(profile.get("hook_name") or ""),
+            selected_thread_id=str(profile.get("thread_id") or "") if profile.get("manual") else "",
+            preferred_hook_name=str(profile.get("hook_name") or "") if profile.get("manual") else "",
             hook_code=resolved_hook_code,
             log=decky.logger,
         )

@@ -79,6 +79,8 @@ jobs:
             "$ARCHIVE/README.md" \
             "$STAGE/decky-yomi/"
           cp dist/index.js "$STAGE/decky-yomi/dist/index.js"
+          cp /tmp/lunacli-assets/LunaCLI.sha256 "$STAGE/decky-yomi/backend/"
+          printf '%s\n' "$VERSION" > "$STAGE/decky-yomi/backend/LunaCLI.tag"
           ZIP_NAME="decky-yomi-${VERSION}.zip"
           (cd "$STAGE" && zip -r "${{ github.workspace }}/${ZIP_NAME}" decky-yomi)
           echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
