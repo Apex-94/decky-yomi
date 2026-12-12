@@ -328,11 +328,11 @@ class LocalSlmExplainer:
 
         if mode == "sentence":
             facts.append(
-                "Provide a detailed, structured English breakdown of the entire current sentence using these sections:\n"
+                "Provide a detailed, structured English breakdown of the entire current sentence from start to end using these sections:\n"
                 "1. Meaning: natural translation in context of the previous dialogue.\n"
-                "2. Breakdown: bullet list of the key clauses, words, particles, and conjugations explaining how they connect.\n"
+                "2. Breakdown: bullet list covering every word, particle, conjugation, and clause in order from the beginning to the end of the sentence, explaining how each connects.\n"
                 "3. Nuance: speaker tone, register/politeness, and any implied subject or context.\n"
-                "Never use romaji. Always write any Japanese words in Japanese script with furigana in parentheses, e.g. 微風(そよかぜ)."
+                "Do not skip words or stop before the end of the sentence. Never use romaji. Always write any Japanese words in Japanese script with furigana in parentheses, e.g. 微風(そよかぜ)."
             )
             return "\n".join(facts)
 
@@ -392,7 +392,7 @@ class LocalSlmExplainer:
                 "prompt": f"/no_think\n{prompt}",
                 "think": False,
                 "stream": False,
-                "options": {"temperature": 0.1, "num_predict": 450 if mode == "sentence" else 180},
+                "options": {"temperature": 0.1, "num_predict": 900 if mode == "sentence" else 180},
             }
         else:
             body = {
@@ -402,7 +402,7 @@ class LocalSlmExplainer:
                     {"role": "user", "content": prompt},
                 ],
                 "temperature": 0.1,
-                "max_tokens": 450 if mode == "sentence" else 180,
+                "max_tokens": 900 if mode == "sentence" else 180,
             }
 
         headers = {
