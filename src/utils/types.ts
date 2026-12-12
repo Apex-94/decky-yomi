@@ -67,6 +67,7 @@ export interface WordResult {
 export interface AnalysisResult {
   available?: boolean;
   text_source?: "live";
+  ocr_speaker?: string;
   raw_text: string;
   words: WordResult[];
   image_path: string;

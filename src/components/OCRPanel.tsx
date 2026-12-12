@@ -21,6 +21,7 @@ interface OCRPanelProps {
   onCapture: (region?: Region, mode?: "auto" | "ocr" | "live") => void;
   loading: boolean;
   text: string;
+  speakerToRestore?: string;
   setText: (text: string) => void;
   onAnalyze: (result: AnalysisResult) => void;
   engineStatus?: EngineStatus | null;
@@ -31,6 +32,7 @@ export const OCRPanel: FC<OCRPanelProps> = ({
   loading,
   onAnalyze,
   text,
+  speakerToRestore,
   setText,
   engineStatus,
 }) => {
@@ -199,6 +201,13 @@ export const OCRPanel: FC<OCRPanelProps> = ({
         </ButtonItem>
       </PanelSectionRow>
 
+      {speakerToRestore && (
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={() => setText(speakerToRestore + text)}>
+            Include {speakerToRestore} in editable text
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
       <PanelSectionRow>
         <TextField
           label="Edit or enter Japanese text"

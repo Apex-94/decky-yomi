@@ -33,6 +33,7 @@ if os.path.exists(PY_MODULES) and PY_MODULES not in sys.path:
 
 from backend.text_source import DialogueSource, boot_time, load_dialogue_history
 from backend import rpgmaker
+from backend.ocr_layout import filter_menu_groups, split_nameplate
 from backend.live_adapters import LoopbackHookBridge
 from backend.engine_detector import (
     detect_game_engine,
@@ -1793,7 +1794,7 @@ class Plugin:
             max(c["bbox"][3] for c in chars),
         ]
 
-    def _run_meiki_detailed(self, image_path: str) -> dict:
+    def _run_meiki_detailed(self, image_path: str, with_layout: bool = False) -> dict:
         """Run MeikiOCR synchronously and return text + confidence/box metrics."""
         import numpy as np
         from PIL import Image
@@ -1831,6 +1832,10 @@ class Plugin:
 
         results = self._filter_furigana_boxes(results)
         results = self._order_vertical_boxes(results)
+        speaker = ""
+        if with_layout and self.config.get("ocr_mode") == "auto":
+            results = filter_menu_groups(results, self._result_box_bounds, img_h)
+            speaker, results = split_nameplate(results, self._result_box_bounds, img_h)
         lines = []
         confs = []
         for item in results:
@@ -1844,6 +1849,7 @@ class Plugin:
         min_conf = min(confs) if confs else 1.0
         return {
             "text": "".join(lines),
+            "speaker": speaker,
             "mean_conf": round(mean_conf, 3),
             "min_conf": round(min_conf, 3),
             "box_count": len(results),
@@ -1895,10 +1901,10 @@ class Plugin:
         return text, len(regions)
 
     @traced
-    async def run_ocr(self, image_path: str) -> str:
-        """Run Japanese OCR on an image. Returns recognized text."""
+    async def run_ocr(self, image_path: str, with_layout: bool = False) -> str | dict:
+        """Return text, optionally carrying a separate nameplate for this capture."""
         if getattr(sys, "frozen", False):
-            return await self._worker_call("run_ocr", image_path)
+            return await self._worker_call("run_ocr", image_path, with_layout)
         if meiki_ocr_engine is None and manga_ocr_engine is None and not manga_ocr_deferred:
             return "ERROR: OCR engine not loaded"
 
@@ -1907,8 +1913,9 @@ class Plugin:
 
         if preferred == "meikiocr" and meiki_ocr_engine is not None:
             try:
-                details = await loop.run_in_executor(None, self._run_meiki_detailed, image_path)
+                details = await loop.run_in_executor(None, self._run_meiki_detailed, image_path, with_layout)
                 text = details["text"]
+                speaker = details.get("speaker", "")
                 low_conf = details["box_count"] > 0 and (not text or details["mean_conf"] < 0.55)
                 if low_conf and self.config.get("auto_ocr_fallback", True):
                     fallback_engine = await loop.run_in_executor(None, self._load_manga_ocr_sync)
@@ -1921,13 +1928,14 @@ class Plugin:
                                 f"Low MeikiOCR confidence ({details['mean_conf']}); escalated to manga-ocr ({fb_regions} regions)"
                             )
                             text = fb_text
+                            speaker = ""
                 if self.config.get("auto_copy_clipboard", False) and text:
                     try:
                         subprocess.run(["wl-copy", text], check=False)
                     except Exception:
                         pass
                 self._log_ocr_result("MeikiOCR result", text)
-                return text
+                return {"text": text, "speaker": speaker} if with_layout and speaker else text
             except Exception as e:
                 decky.logger.warning(f"MeikiOCR failed ({e}); falling back to manga-ocr")
                 if manga_ocr_engine is None:
@@ -2337,7 +2345,9 @@ class Plugin:
 
         try:
             # Step 2: OCR from the request-private file
-            raw_text = await self.run_ocr(image_path)
+            reading = (await self.run_ocr(image_path, with_layout=True)
+                       if not region and self.config.get("ocr_mode") == "auto" else await self.run_ocr(image_path))
+            raw_text = reading["text"] if isinstance(reading, dict) else reading
             published_path = self._publish_latest_capture(image_path)
             if raw_text.startswith("ERROR"):
                 return {"error": raw_text}
@@ -2366,6 +2376,8 @@ class Plugin:
                     )
 
             result = await self.analyze_text(raw_text, published_path)
+            if isinstance(reading, dict):
+                result["ocr_speaker"] = reading["speaker"]
             self.latest_result = result
             return result
         finally:
