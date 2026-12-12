@@ -707,7 +707,10 @@ def run_meiki_with_topk(
             text = "".join(c["char"] for c in result_chars)
             if hasattr(meiki_engine, "_fix_swapped_pairs"):
                 text, result_chars = meiki_engine._fix_swapped_pairs(text, result_chars)
-            results[orig_idx] = {"text": text, "chars": result_chars, "is_vertical": is_vertical}
+            results[orig_idx] = {
+                "text": text, "chars": result_chars, "is_vertical": is_vertical,
+                "detected_bbox": text_boxes[orig_idx]["bbox"],
+            }
 
     return results
 

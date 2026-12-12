@@ -470,5 +470,25 @@ class PostOcrTests(unittest.TestCase):
             self.assertTrue(st_ready["post_ocr_models"]["cnn_ready"])
 
 
+class RowEvidenceTest(unittest.TestCase):
+    def test_vertical_retry_includes_undecoded_edges_and_preserves_good_rows(self):
+        from PIL import Image
+        crops = []
+
+        def recognize(crop):
+            crops.append(crop.size)
+            return "次の行"
+
+        first = dict(text="最初の行", chars=[dict(bbox=[80, 25, 96, 65], conf=.94)])
+        second = dict(text="の行", is_vertical=True, detected_bbox=[40, 10, 56, 100],
+                      chars=[dict(bbox=[40, 30, 56, 80], conf=.6)])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "sample.png")
+            Image.new("RGB", (120, 120)).save(path)
+            result = main.Plugin()._run_manga_on_boxes(path, [first, second], recognize)
+        self.assertEqual(result, ("最初の行次の行", 1))
+        self.assertEqual(crops, [(28, 102)])
+
+
 if __name__ == "__main__":
     unittest.main()
