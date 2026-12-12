@@ -34,5 +34,16 @@
   "ai_idle_unload_seconds": 120,
   "ai_cpu_threads": 2,
   "ai_slm_endpoint": "",
-  "ai_slm_model": ""
+  "ai_slm_model": "",
+  "enable_hud_filter": true,
+  "enable_roi_cache": false,
+  "enable_mecab_dakuten_fix": true,
+  "enable_native_2x_dakuten": false,
+  "enable_kenlm_rerank": true,
+  "kenlm_model_path": "",
+  "enable_dakuten_cnn": true,
+  "dakuten_cnn_model_path": "",
+  "enable_faint_clahe": true,
+  "enable_lazy_vertical_manga_ocr": true,
+  "enable_soft_hints": true
 }

@@ -6,6 +6,7 @@ import {
   ButtonItem,
   Focusable,
   DialogButton,
+  Router,
 } from "@decky/ui";
 import { call, trace } from "../utils/diagnostics";
 import { toaster } from "@decky/api";
@@ -102,9 +103,12 @@ export const MainPanel: FC = () => {
     setLoading(true);
     setActiveTab("read");
     try {
-      const result = await call<[region: any], AnalysisResult>(
+      const appId = String((Router as any)?.MainRunningApp?.appid ?? "");
+      shortcutManager.setActiveAppId(appId);
+      const result = await call<[region: any, appId?: string], AnalysisResult>(
         "capture_and_analyze",
-        region ?? null
+        region ?? null,
+        appId
       );
       setAnalysisResult(result);
       if (result.raw_text) setText(result.raw_text);
@@ -258,6 +262,7 @@ export const MainPanel: FC = () => {
         <>
           <OCRPanel
             text={text}
+            speakerToRestore={text === analysisResult?.raw_text ? analysisResult.ocr_speaker : undefined}
             setText={setText}
             onCapture={handleCapture}
             loading={loading}
@@ -270,6 +275,7 @@ export const MainPanel: FC = () => {
           <DictionaryResults
             result={analysisResult}
             engineStatus={engineStatus}
+            onResultUpdate={(updated) => setAnalysisResult(updated)}
             onRetry={() => { void handleCapture(); }}
             onAdjustRegion={() => { void handleAdjustRegion(); }}
             onOpenSetup={() => setActiveTab(missingRequired ? "setup" : "settings")}

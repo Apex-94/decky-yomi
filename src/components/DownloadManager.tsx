@@ -123,6 +123,8 @@ export const DownloadManager: FC<DownloadManagerProps> = ({
 
   const isInstalling = status.installing;
   const progress: InstallProgress = status.install_progress;
+  const postModels = status.post_ocr_models;
+  const isBuildingModels = isInstalling && (progress.component === "post_ocr_models" || progress.component === "all");
 
   const box: React.CSSProperties = {
     boxSizing: "border-box", width: "100%", maxWidth: "100%", minWidth: 0,
@@ -135,10 +137,29 @@ export const DownloadManager: FC<DownloadManagerProps> = ({
       <PanelSection title="Setup & Downloads">
         <div style={box}>
           <div role="status" style={{ fontSize: 13, lineHeight: 1.5, marginBottom: 12 }}>
-            {isInstalling ? "Installing components…" : status.all_installed ? "All components are ready." : "Download the components needed for Japanese text recognition."}
+            {isInstalling
+              ? progress.component === "post_ocr_models"
+                ? "Building post-OCR models…"
+                : "Installing components…"
+              : status.all_installed
+              ? postModels && !postModels.ready
+                ? "Core components are ready. Build optional Post-OCR Dakuten Models below for improved voicing recovery."
+                : "All components are ready."
+              : "Download the components needed for Japanese text recognition and build post-OCR models."}
           </div>
           {!status.all_installed && !isInstalling && (
             <DialogButton style={button} onClick={() => handleStartInstall("all")}>Download & Set Up</DialogButton>
+          )}
+          {status.all_installed && !isInstalling && postModels && !postModels.ready && (
+            <div style={{ marginBottom: 8 }}>
+              <DialogButton
+                style={button}
+                disabled={!postModels.can_build}
+                onClick={() => handleStartInstall("post_ocr_models")}
+              >
+                🧠 Build Post-OCR Dakuten Models
+              </DialogButton>
+            </div>
           )}
           {status.all_installed && !isInstalling && (onPreviewRegion || onTestCapture) && (
             <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "8px" }}>
@@ -199,6 +220,40 @@ export const DownloadManager: FC<DownloadManagerProps> = ({
               </div>
             );
           })}
+          {postModels && (
+            <div key="post_ocr_models" style={box}>
+              <div style={{ fontWeight: 600, fontSize: 14 }}>Post-OCR Dakuten Models (LM + Micro-CNN)</div>
+              <div style={{ marginTop: 6, fontSize: 12, lineHeight: 1.5 }}>
+                Builds the 4-gram Japanese dialogue LM (Tatoeba) &amp; 32×32 Dakuten Micro-CNN to recover dropped ゛/゜ marks (~8.5 MB).
+              </div>
+              <div
+                style={{
+                  margin: "8px 0",
+                  fontSize: 12,
+                  color: postModels.ready ? "#a5dfad" : isBuildingModels ? "#79c0ff" : "#c4c9cf",
+                }}
+              >
+                {isBuildingModels
+                  ? "Building / Training models..."
+                  : postModels.ready
+                  ? "Ready (LM + Micro-CNN)"
+                  : postModels.lm_ready
+                  ? "Partially built (LM ready, Micro-CNN missing)"
+                  : postModels.cnn_ready
+                  ? "Partially built (Micro-CNN ready, LM missing)"
+                  : "Not built · ~3.4 MB download"}
+              </div>
+              {!isInstalling && (
+                <DialogButton
+                  style={button}
+                  disabled={!postModels.can_build}
+                  onClick={() => handleStartInstall("post_ocr_models")}
+                >
+                  {postModels.ready ? "Rebuild Models" : postModels.can_build ? "Build Models" : "Install OCR & Tokenizer First"}
+                </DialogButton>
+              )}
+            </div>
+          )}
           <DialogButton style={button} onClick={refreshStatus} disabled={isInstalling}>Refresh Status</DialogButton>
         </div>
       </PanelSection>

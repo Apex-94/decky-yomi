@@ -1,6 +1,6 @@
 import { surfaceReading } from "../utils/readings";
 import { FC, useState, useEffect, useRef, useCallback } from "react";
-import { findModuleChild, showModal, ModalRoot, Focusable, findSP } from "@decky/ui";
+import { findModuleChild, showModal, ModalRoot, Focusable, findSP, Router } from "@decky/ui";
 import type { ShowModalResult } from "@decky/ui";
 import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
@@ -8,7 +8,7 @@ import { senseChoices, senseSaveKey, saveSenseChoice, type SenseChoice } from ".
 import { shortcutManager, resolveRegionBox, OverlayState, OverlayAction } from "../utils/shortcutManager";
 import { KanjiDetail } from "./KanjiDetail";
 import { GrammarDetail } from "./GrammarDetail";
-import type { KanjiInfo, Settings, WordResult } from "../utils/types";
+import type { AnalysisResult, KanjiInfo, OcrHint, Settings, WordResult } from "../utils/types";
 
 enum UIComposition {
   Hidden = 0,
@@ -48,6 +48,7 @@ const CompositionRequest: FC<{ level: UIComposition }> = ({ level }) => {
 interface SentenceStripProps {
   rawText: string;
   words: WordResult[];
+  softHints?: OcrHint[];
   selectedWordIdx: number;
   onSelectWord: (idx: number) => void;
   chipRefs: React.MutableRefObject<(HTMLButtonElement | null)[]>;
@@ -57,6 +58,7 @@ interface SentenceStripProps {
 const SentenceStrip: FC<SentenceStripProps> = ({
   rawText,
   words,
+  softHints = [],
   selectedWordIdx,
   onSelectWord,
   chipRefs,
@@ -137,6 +139,7 @@ const SentenceStrip: FC<SentenceStripProps> = ({
         const isSelected = selectedWordIdx === idx;
         const hasLookup = (w.lookup?.entries?.length ?? 0) > 0;
         const reading = surfaceReading(w.word);
+        const hasSoftHint = softHints.some((h) => h.start < end && h.end > start);
 
         return (
           <button
@@ -161,6 +164,8 @@ const SentenceStrip: FC<SentenceStripProps> = ({
               border: isSelected ? "2px solid #ffffff" : "1px solid rgba(255, 255, 255, 0.16)",
               borderBottom: isSelected
                 ? "3px solid #79c0ff"
+                : hasSoftHint
+                ? "2px dotted #f0b429"
                 : hasLookup
                 ? "2px dotted rgba(255, 255, 255, 0.45)"
                 : "1px solid rgba(255, 255, 255, 0.14)",
@@ -239,6 +244,8 @@ const OverlayResultsCard: FC = () => {
   const detailSenseRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useEffect(() => {
+    const appId = String((Router as any)?.MainRunningApp?.appid ?? "");
+    if (appId) shortcutManager.setActiveAppId(appId);
     return shortcutManager.subscribe((newState) => {
       setState(newState);
       if (newState.result?.words.length && newState.result !== lastResult.current) {
@@ -307,6 +314,41 @@ const OverlayResultsCard: FC = () => {
     },
     [state.result?.raw_text]
   );
+
+  const handleFlipHint = useCallback(async (hint: OcrHint) => {
+    const cur = state.result;
+    if (!cur?.raw_text) return;
+    shortcutManager.resetAutoDismiss();
+    const nextText =
+      cur.raw_text.slice(0, hint.start) + hint.replacement + cur.raw_text.slice(hint.end);
+    try {
+      const updated = await call<[string, string], AnalysisResult>(
+        "analyze_text",
+        nextText,
+        cur.image_path || ""
+      );
+      if (updated && !updated.error) {
+        const delta = hint.replacement.length - (hint.end - hint.start);
+        const nextHints: OcrHint[] = (cur.soft_hints ?? []).map((h) => {
+          if (h.start === hint.start && h.end === hint.end) {
+            return {
+              ...hint,
+              original: hint.replacement,
+              replacement: hint.original,
+              end: hint.start + hint.replacement.length,
+            };
+          }
+          if (h.start >= hint.end) {
+            return { ...h, start: h.start + delta, end: h.end + delta };
+          }
+          return h;
+        });
+        shortcutManager.updateResult({ ...updated, soft_hints: nextHints });
+      }
+    } catch {
+      // Keep current overlay result on transient error
+    }
+  }, [state.result]);
 
   const handleGrammarBusyChange = useCallback((busy: boolean) => {
     shortcutManager.setAutoDismissPaused(busy);
@@ -610,9 +652,11 @@ const OverlayResultsCard: FC = () => {
             }}
           >
             <div style={{ flex: 1, minWidth: 0 }}>
+              {state.result.ocr_speaker && <small>Possible speaker · {state.result.ocr_speaker}</small>}
               <SentenceStrip
                 rawText={state.result.raw_text}
                 words={words}
+                softHints={state.result.soft_hints ?? []}
                 selectedWordIdx={selectedWordIdx}
                 onSelectWord={(idx) => {
                   shortcutManager.resetAutoDismiss();
@@ -621,6 +665,28 @@ const OverlayResultsCard: FC = () => {
                 chipRefs={chipRefs}
                 interactive={!state.detailsOpen}
               />
+              {!state.detailsOpen && (state.result.soft_hints?.length ?? 0) > 0 && (
+                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "6px" }}>
+                  {state.result.soft_hints!.map((hint, hIdx) => (
+                    <button
+                      key={hIdx}
+                      type="button"
+                      onClick={() => handleFlipHint(hint)}
+                      style={{
+                        fontSize: "11px",
+                        background: "rgba(240, 180, 41, 0.16)",
+                        border: "1px dotted #f0b429",
+                        color: "#f0b429",
+                        borderRadius: "6px",
+                        padding: "2px 8px",
+                        cursor: "pointer",
+                      }}
+                    >
+                      Flip {hint.original} ↔ {hint.replacement}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             <div style={{ display: "flex", gap: "8px", flexShrink: 0 }}>
               {state.detailsOpen ? (
@@ -1148,6 +1214,8 @@ export const InGameOverlay: FC = () => {
   const [modalActive, setModalActive] = useState<boolean>(false);
 
   useEffect(() => {
+    const appId = String((Router as any)?.MainRunningApp?.appid ?? "");
+    if (appId) shortcutManager.setActiveAppId(appId);
     return shortcutManager.subscribe((newState) => {
       setState(newState);
     });

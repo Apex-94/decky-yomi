@@ -63,13 +63,27 @@ export interface WordResult {
   grammar?: GrammarInfo;
 }
 
+/** Tier-1 applied fix or Tier-2 borderline soft-hint from post-OCR pipeline */
+export interface OcrHint {
+  start: number;
+  end: number;
+  original: string;
+  replacement: string;
+  tier: "auto" | "hint";
+  reason: string;
+  score_delta: number;
+}
+
 /** Full pipeline result from capture_and_analyze */
 export interface AnalysisResult {
+  ocr_speaker?: string;
   raw_text: string;
   words: WordResult[];
   image_path: string;
   timestamp: string;
   error?: string;
+  ocr_fixes?: OcrHint[];
+  soft_hints?: OcrHint[];
 }
 
 /** Plugin settings */
@@ -112,6 +126,17 @@ export interface Settings {
   ai_slm_model?: string;
   ai_slm_api_key?: string;
   ai_slm_api_key_set?: boolean;
+  enable_hud_filter?: boolean;
+  enable_roi_cache?: boolean;
+  enable_mecab_dakuten_fix?: boolean;
+  enable_native_2x_dakuten?: boolean;
+  enable_kenlm_rerank?: boolean;
+  kenlm_model_path?: string;
+  enable_dakuten_cnn?: boolean;
+  dakuten_cnn_model_path?: string;
+  enable_faint_clahe?: boolean;
+  enable_lazy_vertical_manga_ocr?: boolean;
+  enable_soft_hints?: boolean;
 }
 
 /** Local AI model & memory runtime status */
@@ -181,10 +206,23 @@ export interface ComponentInfo {
   packages: string[];
 }
 
+/** Post-OCR model status (4-gram dialogue LM + Dakuten Micro-CNN) */
+export interface PostOcrModelsStatus {
+  ready: boolean;
+  lm_ready: boolean;
+  cnn_ready: boolean;
+  lm_path: string;
+  cnn_path: string;
+  can_build: boolean;
+  can_build_lm: boolean;
+  can_build_cnn: boolean;
+}
+
 /** Overall download/component status */
 export interface ComponentsStatus {
   components: ComponentInfo[];
   all_installed: boolean;
+  post_ocr_models?: PostOcrModelsStatus;
   install_dir: string;
   installing: boolean;
   install_progress: InstallProgress;

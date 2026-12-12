@@ -18,6 +18,7 @@ import urllib.request
 import hashlib
 import zipfile
 import gc
+from typing import Optional
 
 # Add plugin directory and vendored modules to path before importing submodules
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -39,6 +40,20 @@ from backend.local_ai import (
     load_secret_api_key,
     save_secret_api_key,
     select_dialogue_region,
+)
+from backend.ocr_layout import filter_menu_groups, split_nameplate
+from backend.post_ocr import (
+    DakutenMicroCNN,
+    DialogueROICache,
+    KenLMJointReranker,
+    apply_post_ocr_corrections,
+    enhance_faint_line_clahe,
+    filter_hud_and_ui_boxes,
+    is_vertical_layout,
+    join_ocr_lines_with_chars,
+    recover_dakuten_2x,
+    run_meiki_with_topk,
+    strip_trailing_cursor_artifact,
 )
 
 try:
@@ -76,6 +91,8 @@ dictionary_engine = None
 slm_explainer = None
 last_manga_ocr_used = 0.0
 manga_ocr_deferred = False
+kenlm_reranker = None
+dakuten_micro_cnn = None
 
 GET_PIP_URL = "https://raw.githubusercontent.com/pypa/get-pip/8c427468071b5d15717839ffd76c53a96df8b703/public/get-pip.py"
 GET_PIP_SHA256 = "356e0d0de21cdc348c3394084d90939b85e4246c4d14c76aee6ca4f46646ea98"
@@ -541,13 +558,18 @@ class Plugin:
 
     @traced
     async def unload_ai_models(self) -> dict:
-        """Explicitly free optional heavy models (lazy MangaOcr)."""
-        global manga_ocr_engine, manga_ocr_deferred
+        """Explicitly free optional heavy models (lazy MangaOcr & cached post-OCR models)."""
+        global manga_ocr_engine, manga_ocr_deferred, kenlm_reranker, dakuten_micro_cnn
         if getattr(sys, "frozen", False):
             return await self._worker_call("unload_ai_models")
         if manga_ocr_engine is not None and self.config.get("ocr_engine", "meikiocr") != "manga_ocr":
             manga_ocr_engine = None
             manga_ocr_deferred = self._is_module_available("manga_ocr")
+        if kenlm_reranker is not None:
+            if getattr(kenlm_reranker, "_ngram_lm", None) is not None:
+                kenlm_reranker._ngram_lm.close()
+            kenlm_reranker = None
+        dakuten_micro_cnn = None
         gc.collect()
         return {"unloaded": True}
 
@@ -595,6 +617,38 @@ class Plugin:
         has_cc = bool(shutil.which("gcc") or shutil.which("cc"))
         return has_cc and os.path.exists("/usr/include/linux/input.h")
 
+    def _resolve_model_asset(self, config_key: str, candidates: tuple[str, ...]) -> str:
+        explicit = (self.config.get(config_key, "") or "").strip()
+        if explicit and os.path.exists(explicit):
+            return explicit
+        for cand in candidates:
+            p_cand = os.path.join(self.data_dir, "models", cand)
+            if os.path.exists(p_cand):
+                return p_cand
+        return ""
+
+    def _post_ocr_models_status(self) -> dict:
+        lm_path = self._resolve_model_asset("kenlm_model_path", ("ja_dialogue.klm", "ja_dialogue_lm.db"))
+        cnn_path = self._resolve_model_asset("dakuten_cnn_model_path", ("dakuten_cnn.onnx", "dakuten_cnn.npz"))
+        lm_ready = bool(lm_path)
+        cnn_ready = bool(cnn_path)
+        can_build_lm = self._is_module_available("fugashi") and self._is_module_available("unidic_lite")
+        can_build_cnn = (
+            self._is_module_available("torch")
+            and self._is_module_available("numpy")
+            and self._is_module_available("PIL")
+        )
+        return {
+            "ready": lm_ready and cnn_ready,
+            "lm_ready": lm_ready,
+            "cnn_ready": cnn_ready,
+            "lm_path": lm_path,
+            "cnn_path": cnn_path,
+            "can_build": can_build_lm and can_build_cnn,
+            "can_build_lm": can_build_lm,
+            "can_build_cnn": can_build_cnn,
+        }
+
     @traced
     async def get_components_status(self) -> dict:
         """Return detailed status for all downloadable components."""
@@ -619,6 +673,7 @@ class Plugin:
         return {
             "components": components_list,
             "all_installed": all_installed,
+            "post_ocr_models": self._post_ocr_models_status(),
             "install_dir": self.py_modules_dir,
             "installing": self.install_state["status"] == "installing",
             "install_progress": self.install_state,
@@ -628,10 +683,28 @@ class Plugin:
     async def start_install(self, component_id: str = "all") -> dict:
         """
         Trigger package download & installation directly from the UI.
-        component_id can be 'all' or one of 'dictionary', 'segmentation', 'ocr', 'input'.
+        component_id can be 'all', 'post_ocr_models', or one of 'dictionary', 'segmentation', 'ocr', 'input'.
         """
         if self.install_state["status"] == "installing":
             return {"started": False, "error": "Installation already in progress"}
+
+        post_status = self._post_ocr_models_status()
+        if component_id == "post_ocr_models":
+            if not post_status["can_build"]:
+                return {
+                    "started": False,
+                    "error": "Install Tokenizer (MeCab) and Japanese OCR Engines first before building post-OCR models.",
+                }
+            self.install_state = {
+                "status": "installing",
+                "component": "post_ocr_models",
+                "current_step": "Preparing post-OCR model builder...",
+                "percent": 5,
+                "logs": [f"Target: {os.path.join(self.data_dir, 'models')}"],
+                "error": None,
+            }
+            asyncio.create_task(self._run_post_ocr_build_task(force=bool(post_status["ready"])))
+            return {"started": True, "component": "post_ocr_models"}
 
         selected_ids = []
         packages = []
@@ -648,6 +721,17 @@ class Plugin:
                 selected_ids.append(c_id)
                 packages.extend(c["packages"])
             if not packages:
+                if not post_status["ready"] and post_status["can_build"]:
+                    self.install_state = {
+                        "status": "installing",
+                        "component": "post_ocr_models",
+                        "current_step": "Building post-OCR dakuten models...",
+                        "percent": 5,
+                        "logs": [f"Target: {os.path.join(self.data_dir, 'models')}"],
+                        "error": None,
+                    }
+                    asyncio.create_task(self._run_post_ocr_build_task(force=False))
+                    return {"started": True, "component": "post_ocr_models"}
                 return {"started": False, "error": "All components are already installed!"}
         elif component_id in COMPONENTS:
             if component_id == "input" and not self._can_build_evdev():
@@ -920,7 +1004,7 @@ class Plugin:
             self.install_process = None
 
             if proc.returncode == 0:
-                self.install_state["percent"] = 96
+                self.install_state["percent"] = 82 if component_id == "all" else 96
                 self.install_state["current_step"] = "Reloading engines into memory..."
                 decky.logger.info("Decky Yomi: Pip completed. Reloading engines...")
 
@@ -937,21 +1021,140 @@ class Plugin:
                 failed = [key for key in required if key in readiness and not readiness[key]]
                 if failed:
                     raise RuntimeError("Installed packages but engines failed to load: " + ", ".join(failed))
+
+                if component_id == "all":
+                    post_status = self._post_ocr_models_status()
+                    if not post_status["ready"] and post_status["can_build"]:
+                        ok, err_msg = await self._run_post_ocr_build_subprocess(
+                            force=False, base_pct=84, max_pct=98
+                        )
+                        if ok:
+                            await self.unload_ai_models()
+                        elif self.install_state.get("error") == "Cancelled by user":
+                            return
+                        else:
+                            warn = f"Warning: Post-OCR model build skipped ({err_msg}); core OCR is ready."
+                            self.install_state["logs"].append(warn)
+                            decky.logger.warning(f"Decky Yomi: {warn}")
+
                 self.install_state["percent"] = 100
                 self.install_state["status"] = "completed"
                 self.install_state["current_step"] = "All components ready to use!"
                 decky.logger.info("Decky Yomi: In-UI download completed successfully!")
             else:
-                self.install_state["status"] = "error"
-                self.install_state["error"] = f"pip exited with code {proc.returncode}"
-                self.install_state["current_step"] = "Installation failed. Check logs."
-                decky.logger.error(f"Decky Yomi: pip failed with rc={proc.returncode}")
+                if self.install_state.get("error") != "Cancelled by user":
+                    self.install_state["status"] = "error"
+                    self.install_state["error"] = f"pip exited with code {proc.returncode}"
+                    self.install_state["current_step"] = "Installation failed. Check logs."
+                    decky.logger.error(f"Decky Yomi: pip failed with rc={proc.returncode}")
 
         except Exception as e:
-            self.install_state["status"] = "error"
-            self.install_state["error"] = str(e)
-            self.install_state["current_step"] = f"Error: {e}"
-            decky.logger.error(f"Decky Yomi: In-UI install exception: {e}")
+            if self.install_state.get("error") != "Cancelled by user":
+                self.install_state["status"] = "error"
+                self.install_state["error"] = str(e)
+                self.install_state["current_step"] = f"Error: {e}"
+                decky.logger.error(f"Decky Yomi: In-UI install exception: {e}")
+
+    async def _run_post_ocr_build_subprocess(
+        self,
+        force: bool = False,
+        base_pct: int = 10,
+        max_pct: int = 96,
+    ) -> tuple[bool, str]:
+        """Run backend/model_builder.py in isolated system Python and stream progress."""
+        python, env = self._installer_runtime()
+        builder_script = os.path.join(BACKEND_DIR, "model_builder.py")
+        threads = clamp_threads(self.config.get("ai_cpu_threads", 2))
+        cmd = [
+            python,
+            "-I",
+            builder_script,
+            "--py-modules", self.py_modules_dir,
+            "--data-dir", self.data_dir,
+            "--build", "all",
+            "--threads", str(threads),
+        ]
+        if force:
+            cmd.append("--force")
+
+        self.install_state["current_step"] = "Building post-OCR dakuten models..."
+        self.install_state["percent"] = base_pct
+        self.install_state["logs"].append(f"Command: {' '.join(cmd)}")
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        self.install_process = proc
+        span = max(1, max_pct - base_pct)
+        mid_pct = base_pct + span // 2
+
+        while True:
+            line_bytes = await proc.stdout.readline()
+            if not line_bytes:
+                break
+            line = line_bytes.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            self._diagnostic("installer.output", "model_builder", message=line[:4000])
+            self.install_state["logs"].append(line)
+            if len(self.install_state["logs"]) > 50:
+                self.install_state["logs"].pop(0)
+            if "Downloading Tatoeba" in line:
+                self.install_state["current_step"] = "Downloading Tatoeba corpus (3.4 MB)..."
+                self.install_state["percent"] = base_pct + max(1, span // 10)
+            elif "Tokenizing" in line:
+                self.install_state["current_step"] = "Building 4-gram dialogue LM..."
+                self.install_state["percent"] = base_pct + max(2, span // 4)
+            elif "Trained LM" in line:
+                self.install_state["current_step"] = "4-gram LM ready! Preparing Micro-CNN..."
+                self.install_state["percent"] = mid_pct
+            elif "Epoch " in line:
+                ep_label = line.split(":", 1)[0].strip()
+                self.install_state["current_step"] = f"Training Dakuten Micro-CNN ({ep_label})..."
+                try:
+                    ep_num = int(ep_label.replace("Epoch", "").strip().split("/")[0])
+                    ep_tot = max(1, int(ep_label.split("/")[1]))
+                    self.install_state["percent"] = min(
+                        max_pct - 1, mid_pct + int(((ep_num / ep_tot) * (max_pct - mid_pct)))
+                    )
+                except Exception:
+                    pass
+            elif "Saved Dakuten Micro-CNN" in line:
+                self.install_state["current_step"] = "Dakuten Micro-CNN saved!"
+                self.install_state["percent"] = max_pct
+
+        await proc.wait()
+        self.install_process = None
+        if proc.returncode == 0:
+            return True, ""
+        tail = self.install_state["logs"][-1] if self.install_state["logs"] else f"rc={proc.returncode}"
+        return False, f"model_builder exited with code {proc.returncode}: {tail}"
+
+    @traced
+    async def _run_post_ocr_build_task(self, force: bool = False):
+        """Background task for building post-OCR LM and Dakuten Micro-CNN models."""
+        try:
+            ok, err_msg = await self._run_post_ocr_build_subprocess(force=force, base_pct=10, max_pct=96)
+            if ok:
+                await self.unload_ai_models()
+                self.install_state["percent"] = 100
+                self.install_state["status"] = "completed"
+                self.install_state["current_step"] = "Post-OCR models built and ready!"
+                decky.logger.info("Decky Yomi: Post-OCR models built successfully!")
+            elif self.install_state.get("error") != "Cancelled by user":
+                self.install_state["status"] = "error"
+                self.install_state["error"] = err_msg
+                self.install_state["current_step"] = "Model build failed. Check logs."
+                decky.logger.error(f"Decky Yomi: Post-OCR model build failed: {err_msg}")
+        except Exception as e:
+            if self.install_state.get("error") != "Cancelled by user":
+                self.install_state["status"] = "error"
+                self.install_state["error"] = str(e)
+                self.install_state["current_step"] = f"Error: {e}"
+                decky.logger.error(f"Decky Yomi: Post-OCR model build exception: {e}")
 
     @traced
     async def get_install_progress(self) -> dict:
@@ -1756,7 +1959,7 @@ class Plugin:
             max(c["bbox"][3] for c in chars),
         ]
 
-    def _run_meiki_detailed(self, image_path: str) -> dict:
+    def _run_meiki_detailed(self, image_path: str, with_layout=False) -> dict:
         """Run MeikiOCR synchronously and return text + confidence/box metrics."""
         import numpy as np
         from PIL import Image
@@ -1765,8 +1968,13 @@ class Plugin:
             rgb = np.array(im.convert("RGB"))
         img_h, img_w = rgb.shape[:2]
         bgr = rgb[:, :, ::-1].copy()
-        results = list(meiki_ocr_engine.run_ocr(bgr) or [])
+
+        results = run_meiki_with_topk(meiki_ocr_engine, bgr)
         results = self._filter_background_noise(results)
+        if self.config.get("enable_hud_filter", True):
+            results = filter_hud_and_ui_boxes(results, img_w=img_w, img_h=img_h)
+        if self.config.get("enable_native_2x_dakuten", False):
+            results = recover_dakuten_2x(meiki_ocr_engine, bgr, results)
 
         # In auto-detect mode on fullscreen captures, focus on the clustered dialogue region
         if self.config.get("ocr_mode") == "auto" and len(results) > 1:
@@ -1794,27 +2002,66 @@ class Plugin:
 
         results = self._filter_furigana_boxes(results)
         results = self._order_vertical_boxes(results)
-        lines = []
-        confs = []
-        for item in results:
-            txt = (item.get("text") or "").strip()
-            if txt:
-                lines.append(txt)
-            for ch in item.get("chars") or []:
-                if "conf" in ch:
-                    confs.append(float(ch["conf"]))
+        speaker = ""
+        if with_layout and self.config.get("ocr_mode") == "auto":
+            results = filter_menu_groups(results, self._result_box_bounds, img_h)
+            speaker, results = split_nameplate(results, self._result_box_bounds, img_h)
+        results = strip_trailing_cursor_artifact(results)
+        joined_text, all_chars = join_ocr_lines_with_chars(results)
+        confs = [float(ch["conf"]) for ch in all_chars if "conf" in ch and ch.get("char") != " "]
         mean_conf = (sum(confs) / len(confs)) if confs else 1.0
         min_conf = min(confs) if confs else 1.0
         return {
-            "text": "".join(lines),
+            "text": joined_text,
+            "speaker": speaker,
             "mean_conf": round(mean_conf, 3),
             "min_conf": round(min_conf, 3),
             "box_count": len(results),
+            "chars": all_chars,
+            "is_vertical": is_vertical_layout(results),
+            "results": results,
+            "img_w": img_w,
+            "img_h": img_h,
         }
 
     def _run_meiki_sync(self, image_path: str) -> str:
         """Run MeikiOCR synchronously on an image file and return joined text."""
         return self._run_meiki_detailed(image_path)["text"]
+
+    def _run_meiki_clahe_retry(self, image_path: str, with_layout=False) -> Optional[dict]:
+        """Retry MeikiOCR on a CLAHE luminance-enhanced copy for faint/low-contrast lines."""
+        import tempfile
+        import numpy as np
+        from PIL import Image
+        try:
+            with Image.open(image_path) as im:
+                rgb = np.array(im.convert("RGB"))
+            bgr = rgb[:, :, ::-1].copy()
+            enhanced_bgr = enhance_faint_line_clahe(bgr)
+            enhanced_rgb = enhanced_bgr[:, :, ::-1]
+            fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="decky_yomi_clahe_")
+            os.close(fd)
+            try:
+                Image.fromarray(enhanced_rgb).save(tmp_path)
+                return self._run_meiki_detailed(tmp_path, with_layout)
+            finally:
+                self._cleanup_file(tmp_path)
+        except Exception as e:
+            decky.logger.warning(f"CLAHE retry skipped: {e}")
+            return None
+
+    def _get_roi_cache(self) -> DialogueROICache:
+        cache = getattr(self, "_roi_cache", None)
+        if cache is None:
+            cache = DialogueROICache(Path(self.data_dir, "roi_cache.json"))
+            self._roi_cache = cache
+        return cache
+
+    async def get_cached_game_roi(self, app_id: str) -> Optional[dict]:
+        return self._get_roi_cache().get_roi(app_id)
+
+    async def reset_game_roi(self, app_id: str) -> dict:
+        return {"reset": self._get_roi_cache().reset_roi(app_id)}
 
     def _should_log_ocr_text(self) -> bool:
         """Return True only when OCR text preview logging is explicitly opted in."""
@@ -1857,51 +2104,114 @@ class Plugin:
             text = sep.join(chunks) if sep else self._merge_ocr_chunks(chunks)
         return text, len(regions)
 
+    def _run_manga_on_boxes(self, image_path: str, boxes: list[dict], engine=None) -> tuple[str, int]:
+        """Run manga-ocr only on tight cropped boxes (avoids full-screen background noise)."""
+        from PIL import Image, ImageEnhance
+        global last_manga_ocr_used
+        active_engine = engine or manga_ocr_engine
+        last_manga_ocr_used = time.monotonic()
+        with Image.open(image_path) as raw_img:
+            img = raw_img.convert("RGB")
+        w, h = img.size
+        chunks = []
+        used = 0
+        for item in boxes:
+            bounds = self._result_box_bounds(item) or item.get("bbox")
+            if not bounds or len(bounds) != 4:
+                continue
+            x1 = max(0, int(bounds[0]) - 6)
+            y1 = max(0, int(bounds[1]) - 6)
+            x2 = min(w, int(bounds[2]) + 6)
+            y2 = min(h, int(bounds[3]) + 6)
+            if x2 <= x1 or y2 <= y1:
+                continue
+            crop = img.crop((x1, y1, x2, y2))
+            if self.config.get("ocr_preprocess", True):
+                try:
+                    crop = ImageEnhance.Contrast(crop).enhance(1.3)
+                except Exception:
+                    pass
+            chunk = (active_engine(crop) or "").strip()
+            used += 1
+            if chunk and not all(c in "・．.。、,，!！?？ー-―… " for c in chunk):
+                chunks.append(chunk)
+        return "".join(chunks), used
+
     @traced
     async def run_ocr(self, image_path: str) -> str:
         """Run Japanese OCR on an image. Returns recognized text."""
         if getattr(sys, "frozen", False):
             return await self._worker_call("run_ocr", image_path)
+        text, _ = await self._read_frame(image_path)
+        return text
+
+    async def _read_frame(self, image_path: str, with_layout=False):
+        """Keep character scores and boxes paired with the selected OCR result."""
         if meiki_ocr_engine is None and manga_ocr_engine is None and not manga_ocr_deferred:
-            return "ERROR: OCR engine not loaded"
+            return "ERROR: OCR engine not loaded", {}
 
         preferred = self.config.get("ocr_engine", "meikiocr")
         loop = asyncio.get_event_loop()
 
         if preferred == "meikiocr" and meiki_ocr_engine is not None:
             try:
-                details = await loop.run_in_executor(None, self._run_meiki_detailed, image_path)
+                details = await loop.run_in_executor(None, self._run_meiki_detailed, image_path, with_layout)
                 text = details["text"]
+
+                # Track 5 (E7a): CLAHE contrast boost for faint/low-confidence lines before escalating
+                if (
+                    self.config.get("enable_faint_clahe", True)
+                    and details["box_count"] > 0
+                    and details["mean_conf"] < 0.75
+                ):
+                    clahe_details = await loop.run_in_executor(None, self._run_meiki_clahe_retry, image_path, with_layout)
+                    if clahe_details and clahe_details["text"] and clahe_details["mean_conf"] > details["mean_conf"] + 0.03:
+                        details = clahe_details
+                        text = details["text"]
+
+                vertical_escalate = (
+                    self.config.get("enable_lazy_vertical_manga_ocr", True)
+                    and details.get("is_vertical", False)
+                    and details["mean_conf"] < 0.85
+                )
+                has_replacement = "\ufffd" in text
                 low_conf = details["box_count"] > 0 and (not text or details["mean_conf"] < 0.55)
-                if low_conf and self.config.get("auto_ocr_fallback", True):
+                if (low_conf or vertical_escalate or has_replacement) and self.config.get("auto_ocr_fallback", True):
                     fallback_engine = await loop.run_in_executor(None, self._load_manga_ocr_sync)
                     if fallback_engine is not None:
-                        fb_text, fb_regions = await loop.run_in_executor(
-                            None, self._run_manga_ocr_sync, image_path, fallback_engine
-                        )
+                        v_boxes = [r for r in (details.get("results") or []) if r.get("is_vertical")]
+                        if vertical_escalate and v_boxes:
+                            fb_text, fb_regions = await loop.run_in_executor(
+                                None, self._run_manga_on_boxes, image_path, v_boxes, fallback_engine
+                            )
+                        else:
+                            fb_text, fb_regions = await loop.run_in_executor(
+                                None, self._run_manga_ocr_sync, image_path, fallback_engine
+                            )
                         if fb_text and fb_text.strip():
                             decky.logger.info(
                                 f"Low MeikiOCR confidence ({details['mean_conf']}); escalated to manga-ocr ({fb_regions} regions)"
                             )
                             text = fb_text
+                            details = {}
                 if self.config.get("auto_copy_clipboard", False) and text:
                     try:
                         subprocess.run(["wl-copy", text], check=False)
                     except Exception:
                         pass
                 self._log_ocr_result("MeikiOCR result", text)
-                return text
+                return text, details
             except Exception as e:
                 decky.logger.warning(f"MeikiOCR failed ({e}); falling back to manga-ocr")
                 if manga_ocr_engine is None:
                     await loop.run_in_executor(None, self._load_manga_ocr_sync)
                 if manga_ocr_engine is None:
-                    return f"ERROR: OCR failed: {str(e)}"
+                    return f"ERROR: OCR failed: {str(e)}", {}
 
         if manga_ocr_engine is None:
             await loop.run_in_executor(None, self._load_manga_ocr_sync)
         if manga_ocr_engine is None:
-            return "ERROR: OCR engine not loaded"
+            return "ERROR: OCR engine not loaded", {}
 
         try:
             text, region_count = await loop.run_in_executor(None, self._run_manga_ocr_sync, image_path)
@@ -1914,10 +2224,10 @@ class Plugin:
                     pass
 
             self._log_ocr_result("OCR result", text, regions=region_count)
-            return text
+            return text, {}
         except Exception as e:
             decky.logger.error(f"OCR failed: {e}")
-            return f"ERROR: OCR failed: {str(e)}"
+            return f"ERROR: OCR failed: {str(e)}", {}
 
     @traced
     async def detect_dialogue_region(self, image_path: str = "") -> dict:
@@ -2012,31 +2322,54 @@ class Plugin:
     # ════════════════════════════════════════════════════════════
 
     @traced
-    async def capture_and_analyze(self, region: dict = None) -> dict:
+    async def capture_and_analyze(self, region: dict = None, app_id: str = "") -> dict:
         """
         The main entry point called from the frontend.
         Captures screen → OCR → segments → looks up every word.
         """
+        auto = region is None and self.config.get("ocr_mode") == "auto"
+        cache = self._get_roi_cache() if auto and app_id and self.config.get("enable_roi_cache") else None
+        cached = cache.get_roi(app_id) if cache else None
         if region is None:
             region = self.get_configured_region()
+        # Retry an empty cached crop once on the full screen. Manual crops are independent.
+        for crop in ([cached, region] if cached else [region]):
+            image_path = await self._capture_stable_frame(crop)
+            if image_path.startswith("ERROR"):
+                return {"error": image_path}
+            try:
+                using_cache = cached is not None and crop is cached
+                result, boxes, width, height = await self._analyze_frame(image_path, auto and not using_cache)
+                if using_cache and not result.get("raw_text") and not result.get("error", "").startswith("ERROR"):
+                    cache.reset_automatic_roi(app_id)
+                    continue
+                if cache and not using_cache and boxes:
+                    cache.update_from_capture(app_id, boxes, width, height)
+                published = self._publish_latest_capture(image_path)
+                if "image_path" in result:
+                    result["image_path"] = published
+                self.latest_result = result
+                return result
+            finally:
+                self._cleanup_file(image_path)
 
-        # Step 1: Capture into a request-private file (optionally waiting for animation to settle)
-        image_path = await self._capture_stable_frame(region)
-        if isinstance(image_path, str) and image_path.startswith("ERROR"):
-            return {"error": image_path}
-
-        try:
-            # Step 2: OCR from the request-private file
-            raw_text = await self.run_ocr(image_path)
-            published_path = self._publish_latest_capture(image_path)
-            if raw_text.startswith("ERROR"):
-                return {"error": raw_text}
-
-            result = await self.analyze_text(raw_text, published_path)
-            self.latest_result = result
-            return result
-        finally:
-            self._cleanup_file(image_path)
+    async def _analyze_frame(self, image_path: str, with_layout: bool):
+        """Keep full OCR evidence in the worker. Only compact geometry crosses the pipe."""
+        if getattr(sys, "frozen", False):
+            return await self._worker_call("_analyze_frame", image_path, with_layout)
+        text, details = await self._read_frame(image_path, with_layout)
+        if text.startswith("ERROR"):
+            return {"error": text}, [], 0, 0
+        result = await self.analyze_text(text, image_path, details.get("chars"))
+        if details.get("speaker"):
+            result["ocr_speaker"] = details["speaker"]
+        boxes = []
+        if with_layout:
+            for line in details.get("results", []):
+                bounds = self._result_box_bounds(line)
+                if bounds:
+                    boxes.append({"text": line.get("text", ""), "bbox": list(map(int, bounds))})
+        return result, boxes, details.get("img_w", 0), details.get("img_h", 0)
 
     async def get_hidraw_button_state(self) -> dict:
         """Return currently pressed controller buttons (including L4/R4/L5/R5)."""
@@ -2051,12 +2384,63 @@ class Plugin:
         return getattr(self, "latest_result", None) or {"raw_text": "", "words": []}
 
     @traced
-    async def analyze_text(self, raw_text: str, image_path: str = "") -> dict:
+    async def analyze_text(self, raw_text: str, image_path: str = "", chars=None) -> dict:
         raw_text = raw_text.strip()
         if not raw_text:
             return {"error": "No text detected. Try a smaller region or enter text manually."}
         if getattr(sys, "frozen", False):
             return await self._worker_call("analyze_text", raw_text, image_path)
+
+        ocr_fixes = []
+        soft_hints = []
+        if self.config.get("enable_mecab_dakuten_fix", True) or self.config.get("enable_kenlm_rerank", False):
+            global kenlm_reranker, dakuten_micro_cnn
+            klm_path = self._resolve_model_asset("kenlm_model_path", ("ja_dialogue.klm", "ja_dialogue_lm.db"))
+            if self.config.get("enable_kenlm_rerank", False) and klm_path:
+                if kenlm_reranker is None or kenlm_reranker.model_path != klm_path:
+                    kenlm_reranker = KenLMJointReranker(model_path=klm_path, tagger=morphological_tagger)
+            cnn_path = self._resolve_model_asset("dakuten_cnn_model_path", ("dakuten_cnn.onnx", "dakuten_cnn.npz"))
+            if self.config.get("enable_dakuten_cnn", False) and cnn_path:
+                if dakuten_micro_cnn is None or dakuten_micro_cnn.onnx_path != cnn_path:
+                    dakuten_micro_cnn = DakutenMicroCNN(onnx_path=cnn_path)
+            bgr_img = None
+            if (
+                self.config.get("enable_dakuten_cnn", False)
+                and dakuten_micro_cnn is not None
+                and dakuten_micro_cnn.available
+                and image_path
+                and os.path.exists(image_path)
+            ):
+                try:
+                    import numpy as np
+                    from PIL import Image
+                    with Image.open(image_path) as im:
+                        bgr_img = np.array(im.convert("RGB"))[:, :, ::-1].copy()
+                except Exception:
+                    bgr_img = None
+            dict_exists = None
+            if dictionary_engine is not None:
+                def _dict_exists(term: str) -> bool:
+                    try:
+                        return bool(dictionary_engine.lookup(term, lookup_chars=False, lookup_ne=False).entries)
+                    except Exception:
+                        return False
+                dict_exists = _dict_exists
+            post = apply_post_ocr_corrections(
+                raw_text,
+                tagger=morphological_tagger,
+                chars=chars,
+                bgr_image=bgr_img,
+                dictionary_exists=dict_exists,
+                kenlm_reranker=kenlm_reranker if self.config.get("enable_kenlm_rerank", False) else None,
+                dakuten_cnn=dakuten_micro_cnn if self.config.get("enable_dakuten_cnn", False) else None,
+                enable_mecab_fix=bool(self.config.get("enable_mecab_dakuten_fix", True)),
+                enable_soft_hints=bool(self.config.get("enable_soft_hints", True)),
+            )
+            raw_text = post["text"]
+            ocr_fixes = post["applied_fixes"]
+            soft_hints = post["soft_hints"]
+
         words = (await self.segment_text(raw_text) if self.config.get("auto_segment", True)
                  else [{"surface": raw_text, "reading": "", "lemma": raw_text, "pos": "unknown"}])
 
@@ -2075,12 +2459,17 @@ class Plugin:
             if len(history) > 5:
                 del history[:-5]
 
-        return {
+        payload = {
             "raw_text": raw_text,
             "words": results,
             "image_path": image_path,
             "timestamp": datetime.now().isoformat(),
         }
+        if ocr_fixes:
+            payload["ocr_fixes"] = ocr_fixes
+        if soft_hints:
+            payload["soft_hints"] = soft_hints
+        return payload
 
     @traced
     async def get_ai_status(self) -> dict:

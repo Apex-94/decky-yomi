@@ -659,6 +659,42 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
       <PanelSection title="🤖 Local AI & Memory">
         <PanelSectionRow>
           <ToggleField
+            label="Filter Game HUD & UI Noise"
+            description="Drop RPG status bars, HP/Gold counters, and button hints before word lookup"
+            checked={settings.enable_hud_filter !== false}
+            onChange={(v) => updateSetting("enable_hud_filter", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Per-Game Auto Dialogue ROI Cache"
+            description="Learn and lock each game's dialogue box area in Auto mode for faster OCR"
+            checked={!!settings.enable_roi_cache}
+            onChange={(v) => updateSetting("enable_roi_cache", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="MeCab & LM Dakuten Recovery"
+            description="Restore dropped voicing marks (゛/゜) using MeCab spans, native 2x crops, and N-gram LM"
+            checked={settings.enable_mecab_dakuten_fix !== false}
+            onChange={(v) => updateSetting("enable_mecab_dakuten_fix", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Borderline Dakuten Soft-Hints"
+            description="Underline ambiguous characters so you can click to flip (e.g. か ↔ が)"
+            checked={settings.enable_soft_hints !== false}
+            onChange={(v) => updateSetting("enable_soft_hints", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
             label="Confidence-Gated OCR Fallback"
             description="Start fast with MeikiOCR and lazily escalate low-confidence crops to MangaOCR"
             checked={settings.auto_ocr_fallback !== false}

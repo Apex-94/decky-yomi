@@ -105,6 +105,16 @@ class ShortcutManager {
 
   private currentTrigger: string = "L4";
   private isRunning = false;
+  private activeAppId: string = "";
+
+  public setActiveAppId(appId: string): void {
+    this.activeAppId = appId || "";
+  }
+
+  public updateResult(result: AnalysisResult): void {
+    this.updateState({ result, error: null });
+    this.resetAutoDismiss(30000);
+  }
 
   constructor() {
     this.refreshSettings();
@@ -374,9 +384,10 @@ class ShortcutManager {
     }, 450);
 
     try {
-      const result = await call<[region: any], AnalysisResult>(
+      const result = await call<[region: any, appId?: string], AnalysisResult>(
         "capture_and_analyze",
-        region ?? null
+        region ?? null,
+        this.activeAppId
       );
       clearTimeout(loadingRevealTimer);
 
