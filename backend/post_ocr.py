@@ -555,6 +555,29 @@ class MeCabDakutenCorrector:
 # ─── Track 2 (Novel #1 / E4): Top-K Logit Confusion Gating ─────────────────
 
 
+def _distinct_detections(boxes):
+    """Suppress near-identical regions before recognition, preserving reading order."""
+    kept = []
+    for box in boxes:
+        x, y, right, bottom = box["bbox"]
+        area = (right - x) * (bottom - y)
+        if right <= x or bottom <= y:
+            continue
+        for previous in kept:
+            lft, top, end, base = previous["bbox"]
+            overlap_w = min(right, end) - max(x, lft)
+            overlap_h = min(bottom, base) - max(y, top)
+            if overlap_w <= 0 or overlap_h <= 0:
+                continue
+            intersection = overlap_w * overlap_h
+            union = area + (end - lft) * (base - top) - intersection
+            if intersection >= .9 * union:
+                break
+        else:
+            kept.append(box)
+    return kept
+
+
 def run_meiki_with_topk(
     meiki_engine: Any,
     bgr_image: Any,
@@ -572,9 +595,6 @@ def run_meiki_with_topk(
     ):
         return list(meiki_engine.run_ocr(bgr_image) or [])
 
-    import unicodedata
-    import numpy as np
-
     h_img, w_img = bgr_image.shape[:2]
     text_boxes = meiki_engine.run_detection(bgr_image, det_threshold) or []
     if not text_boxes:
@@ -583,6 +603,15 @@ def run_meiki_with_topk(
         filtered = select_boxes_fn(text_boxes, w_img, h_img)
         if filtered:
             text_boxes = filtered
+
+    return _recognize_boxes(meiki_engine, bgr_image, _distinct_detections(text_boxes),
+                            rec_threshold, cand_threshold, punct_conf_factor)
+
+
+def _recognize_boxes(meiki_engine, bgr_image, text_boxes, rec_threshold=.1, cand_threshold=.05,
+                     punct_conf_factor=1.0):
+    import unicodedata
+    import numpy as np
 
     results: list[dict[str, Any]] = [{"text": "", "chars": [], "is_vertical": False} for _ in range(len(text_boxes))]
     h_indices, v_indices = [], []
@@ -713,6 +742,116 @@ def run_meiki_with_topk(
             }
 
     return results
+
+
+def _ambiguous_vowel_mark(chars, i):
+    """Only reconsider a horizontal stroke between kana with visual support for ー."""
+    return (0 < i < len(chars) - 1 and chars[i]["char"] in ("一", "―")
+            and all(re.fullmatch("[ぁ-ゖァ-ヺ]", chars[j]["char"]) for j in (i-1, i+1))
+            and dict(chars[i].get("top_k", [])).get("ー", 0) >= .2)
+
+
+def recover_clipped_rows(engine, image, lines, allow_corrections=True):
+    """Recheck squeezed or clipped horizontal rows without another detector pass."""
+    height, width = image.shape[:2]
+    requests, targets = [], []
+    for i, line in enumerate(lines):
+        box = line.get("detected_bbox")
+        chars = line.get("chars", [])
+        if not box or line.get("is_vertical") or len(chars) < 6:
+            continue
+        x, y, right, bottom = box
+        h = bottom - y
+        if h <= 0 or y < height / 2:
+            continue
+        # The horizontal model fits 30 square glyphs before shrinking the row.
+        squeezed = right - x > 30 * h
+        quote_gap = (line["text"].startswith(("「", "『"))
+                     and chars[1]["bbox"][0] - chars[0]["bbox"][0] > h)
+        large = h > height * .08 and right - chars[-1]["bbox"][2] < h * .1
+        stroke = allow_corrections and any(_ambiguous_vowel_mark(chars, j) for j in range(len(chars)))
+        if not (squeezed or quote_gap or large or stroke):
+            continue
+        confirm = allow_corrections and (squeezed or stroke)
+        dx = round(h * .5) if squeezed or stroke else round(h * .25)
+        left = max(0, x - (0 if large else dx))
+        end = min(width, right + (h if large else dx))
+        # Leave vertical space around thin strokes. Never treat identical
+        # pixel crops as independent confirmation after rounding or clipping.
+        padding = round(h * .15) if squeezed or stroke else 0
+        pads = [padding]
+        if confirm:
+            pads.append(round(h * (.10 if stroke else .05)))
+        start = len(requests)
+        for dy in pads:
+            crop = [left, max(0, y - dy), end, min(height, bottom + dy)]
+            if len(requests) == start or crop != requests[start]["bbox"]:
+                requests.append({"bbox": crop})
+        targets.append((i, start, len(requests) == start + 2))
+    if not requests:
+        return lines
+    retries = _recognize_boxes(engine, image, requests)
+    out = list(lines)
+    for i, j, confirm in targets:
+        out[i] = _merge_row_evidence(lines[i], retries[j], retries[j+1] if confirm else None)
+    return out
+
+
+def _merge_row_evidence(line, retry, confirmation):
+    """Keep original punctuation and coordinates except where new glyphs have evidence."""
+    from difflib import SequenceMatcher
+
+    def content(row):
+        return [(i, c) for i, c in enumerate(row["chars"]) if c["char"].isalnum() or c["char"] == "―"]
+
+    old, new = content(line), content(retry)
+    before = "".join(c["char"] for _, c in old)
+    after = "".join(c["char"] for _, c in new)
+    if not before or before == after:
+        return line
+    check = content(confirmation) if confirmation else []
+    confirmed = "".join(c["char"] for _, c in check) == after
+    changes = [op for op in SequenceMatcher(None, before, after, autojunk=False).get_opcodes()
+               if op[0] != "equal"]
+    if len(changes) > 2:
+        return line
+    chars = list(line["chars"])
+    for kind, a, b, j, k in reversed(changes):
+        if k != j + 1:
+            return line
+        candidate = new[j][1]
+        if candidate["conf"] < .7 or not re.fullmatch("[ぁ-ゖァ-ヺ一-龯ー]", candidate["char"]):
+            return line
+        if kind == "insert":
+            if candidate["char"] == "ー":
+                return line
+            idx = old[a][0] if a < len(old) else old[-1][0] + 1
+            # A new character must occupy a real gap, including a clipped edge.
+            x1, _, x2, _ = candidate["bbox"]
+            center = (x1+x2)/2
+            if idx and center <= chars[idx-1]["bbox"][2]:
+                # An opening bracket can absorb part of its neighbor. Require
+                # the second pass to resolve both before narrowing the bracket.
+                if (idx != 1 or not retry["chars"] or chars[0]["char"] not in ("「", "『")
+                        or retry["chars"][0]["char"] != chars[0]["char"]
+                        or retry["chars"][0]["bbox"][2] >= center):
+                    return line
+                chars[0] = retry["chars"][0]
+            if idx < len(chars) and center >= chars[idx]["bbox"][0]:
+                return line
+            chars.insert(idx, candidate)
+        elif (kind == "replace" and b == a + 1 and confirmed and check[j][1]["conf"] >= .7
+              and old[a][1]["conf"] < .9):
+            idx = old[a][0]
+            voiced = (after[j] in DAKUTEN_VARIANTS.get(before[a], ())
+                      and DIACRITIC_CLASS[before[a]] == 0)
+            if not voiced and not (after[j] == "ー" and _ambiguous_vowel_mark(line["chars"], idx)
+                                   and candidate["conf"] > old[a][1]["conf"]):
+                return line
+            chars[idx] = candidate
+        else:
+            return line
+    return dict(line, chars=chars, text="".join(c["char"] for c in chars))
 
 
 def extract_uncertain_dakuten_positions(

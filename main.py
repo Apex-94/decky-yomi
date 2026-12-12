@@ -53,6 +53,7 @@ from backend.post_ocr import (
     is_vertical_layout,
     join_ocr_lines_with_chars,
     recover_dakuten_2x,
+    recover_clipped_rows,
     run_meiki_with_topk,
     strip_trailing_cursor_artifact,
 )
@@ -2012,6 +2013,9 @@ class Plugin:
             results = filter_menu_groups(results, self._result_box_bounds, img_h)
             if self.config.get("enable_hud_filter", True):
                 results = filter_dialogue_extras(results, self._result_box_bounds, img_h)
+            results = recover_clipped_rows(
+                meiki_ocr_engine, bgr, results, self.config.get("enable_mecab_dakuten_fix", True)
+            )
             speaker, results = split_nameplate(results, self._result_box_bounds, img_h)
         results = strip_trailing_cursor_artifact(results)
         joined_text, all_chars = join_ocr_lines_with_chars(results)
