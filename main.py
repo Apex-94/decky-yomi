@@ -2372,6 +2372,8 @@ class Plugin:
         )
         if source and target_app == source.path.stem:
             source.study.stop()
+            if self.proton_runner:
+                self.proton_runner.forget_unread()
             source.clear_history()
             source.study = LiveStudy(self, source)
             source.on_line = source.study.schedule
@@ -3194,6 +3196,13 @@ class Plugin:
         if not resolved.exe_fingerprint or profile.get("exe_fingerprint") != resolved.exe_fingerprint:
             profile = {}
         resolved_hook_code = str(profile.get("hook_code") or "")
+        def remember_thread(thread):
+            if resolved.exe_fingerprint:
+                self._hook_profile_store().save(
+                    app_id, exe_fingerprint=resolved.exe_fingerprint, exe_name=Path(resolved.exe_path).name,
+                    thread_id=thread.thread_id, hook_name=thread.hook_name, manual=False,
+                )
+
         runner = ProtonTextractorRunner(
             tools_dir=self._tools_dir(),
             socket_path=socket_path,
@@ -3202,8 +3211,8 @@ class Plugin:
             exe_path=resolved.exe_path,
             pe_arch=resolved.pe_arch,
             exe_fingerprint=resolved.exe_fingerprint,
-            selected_thread_id=str(profile.get("thread_id") or "") if profile.get("manual") else "",
-            preferred_hook_name=str(profile.get("hook_name") or "") if profile.get("manual") else "",
+            saved_thread=str(profile.get("thread_id") or ""),
+            remember_thread=remember_thread,
             hook_code=resolved_hook_code,
             log=decky.logger,
             require_verification=True,

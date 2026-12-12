@@ -139,6 +139,17 @@ class DialogueSource:
             return
         extends = (old and old.get("utterance") == fields.get("utterance")
                    and now - self.changed_at <= 0.25 and line.startswith(old["text"]))
+        # Earlier settled candidates belong only in history. Do not mark
+        # them visible, prefetch them or change the current snapshot.
+        earlier = event.get("history_before")
+        if isinstance(earlier, list) and not extends:
+            for prior in earlier[-6:]:
+                if not isinstance(prior, str) or not prior.strip() or len(prior) > 240:
+                    continue
+                prior.encode("utf-8")
+                self.history.append({"id": uuid4().hex, "session": self.session,
+                                     "source": fields.get("source", "socket"),
+                                     "text": prior, "ts": time.time()})
         self.changed_at = now
         if extends:
             self.history.pop()

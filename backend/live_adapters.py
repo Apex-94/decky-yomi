@@ -237,13 +237,14 @@ class SocketPublisher:
             payload: dict[str, Any] = {"seq": self._seq, "state": state}
             if state == "visible":
                 payload["text"] = text
-                payload.update({k: metadata[k] for k in ("ruby", "speaker", "source", "utterance") if k in metadata})
+                payload.update({k: metadata[k] for k in ("ruby", "speaker", "source", "utterance", "history_before") if k in metadata})
             encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
             if len(encoded) > MAX_JSONL_BYTES:
                 return False
             try:
                 self._sock.sendall(encoded)
                 self._seq += 1
+                metadata.pop("history_before", None)  # Never replay history on a heartbeat.
                 self._metadata = metadata if state == "visible" else {}
                 self._last_state = state
                 self._last_text = text if state == "visible" else ""

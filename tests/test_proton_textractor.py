@@ -122,6 +122,61 @@ class ProtonTextractorTest(unittest.TestCase):
             self.assertIsNone(runner.match_thread_with_ocr("明日また会おうね", runner.candidates()))
             runner.publisher.publish.assert_not_called()
 
+    def test_live_detection_without_ocr(self):
+        display = "2C7BA20:19617:0:UI:Text:set_text:1:JIT:UNITY"
+        helper = "2C8FEA0:1B1D8:0:System:String:Substring:2:JIT:UNITY"
+
+        async def run():
+            remember = Mock()
+            runner = self.make_unity_runner(remember_thread=remember)
+            runner._running = True
+            for text in ("今日はとても良い天気だ", "明日は何をしようかな"):
+                runner._on_parsed_line(helper, "JIT", text)
+                runner._on_parsed_line(display, "JIT", text[:4])
+                runner._on_parsed_line(display, "JIT", text)
+                runner._on_parsed_line("hud", "JIT", "現在地")
+                await asyncio.sleep(0.32)
+                if text.startswith("今日"):
+                    self.assertEqual(runner.status()["selection"], "preview")
+                    self.assertEqual(runner.publisher.publish.call_args.args, ("visible", text))
+                    remember.assert_not_called()
+                    runner.record_advance_event()
+                    self.assertFalse(runner.has_selection())
+                    self.assertEqual(runner.publisher.publish.call_args.args, ("cleared",))
+            self.assertEqual(runner.detected, display)
+            self.assertEqual(runner.publisher.publish.call_args.args, ("visible", text))
+            self.assertEqual(runner.consensus.verified, 0)
+            remember.assert_called_once_with(runner.threads[display])
+            runner.record_advance_event()
+            runner._on_parsed_line(display, "JIT", "はい")
+            self.assertEqual(runner.publisher.publish.call_args.args, ("visible", "はい"))
+            restored = self.make_unity_runner(saved_thread=display)
+            restored._running = True
+            shifted = display.replace("2C7BA20", "1234")
+            restored._on_parsed_line(shifted, "JIT", "次の電車はいつですか")
+            await asyncio.sleep(0.32)
+            self.assertEqual(restored.detected, shifted)
+
+        asyncio.run(run())
+
+    def test_live_ties_wait_for_user_and_ignore_stale_advances(self):
+        async def run():
+            runner = self.make_unity_runner()
+            runner._running = True
+            for text in ("明日はどこへ行こうか", "今日もいい天気だね"):
+                for key in ("1:A:Text:set_text:1", "1:B:Text:set_text:1"):
+                    runner._on_parsed_line(key, "JIT", text)
+                await asyncio.sleep(0.32)
+            runner.publisher.publish.assert_not_called()
+            runner.select_thread("1:B:Text:set_text:1")
+            self.assertEqual(runner.publisher.publish.call_args.args, ("visible", text))
+            runner.select_thread("")
+            runner._on_parsed_line("1:B:Text:set_text:1", "JIT", "明日の朝に会おう")
+            runner.record_advance_event()
+            await asyncio.sleep(0.32)
+            self.assertFalse(runner.has_selection())
+        asyncio.run(run())
+
     def test_unity_changed_snapshot_does_not_credit_new_text(self):
         runner = self.make_unity_runner()
         runner._on_parsed_line("a", "JIT", "次の電車は何時ですか")

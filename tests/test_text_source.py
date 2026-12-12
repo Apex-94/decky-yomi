@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from main import Plugin
+from backend.proton_textractor import ProtonTextractorRunner
 
 
 class LiveDialogueTest(unittest.IsolatedAsyncioTestCase):
@@ -73,6 +74,64 @@ class LiveDialogueTest(unittest.IsolatedAsyncioTestCase):
         cleared = await self.plugin.capture_live_dialogue(app_id="42")
         self.assertFalse(cleared["available"])
         self.assertIn("error", cleared)
+
+    async def test_auto_hook_to_socket_and_read_without_ocr(self):
+        self.writer.close()
+        await self.writer.wait_closed()
+        await self.wait_for(lambda: self.source.client is None)
+        runner = ProtonTextractorRunner(
+            tools_dir=Path(self.plugin.data_dir), socket_path=self.source.path,
+            wine_bin="wine", compat_data_path=self.plugin.data_dir, exe_path="Test.exe",
+            require_verification=True,
+        )
+        self.plugin.proton_runner = runner
+        runner._running = True
+        self.plugin.run_ocr = AsyncMock(side_effect=AssertionError("Unexpected OCR"))
+        lines = ("今日はどこへ行きますか", "明日の朝に駅で会いましょう")
+        for text in lines:
+            runner.record_advance_event()
+            await asyncio.sleep(0.04)
+            runner._on_parsed_line("2C8FEA0:1B1D8:System:String:Substring:2:JIT:UNITY", "JIT", text)
+            runner._on_parsed_line("2C7BA20:19617:UI:Text:set_text:1:JIT:UNITY", "JIT", text)
+            await self.wait_for(lambda: self.source.current() == text)
+            result = await self.plugin.capture_live_dialogue("42")
+            self.assertTrue(result["available"])
+            self.assertEqual(result["raw_text"], text)
+        self.assertEqual([e["text"] for e in self.source.history], list(lines))
+        self.assertEqual(runner.status()["active_label"], "2C7BA20/19617")
+        self.assertEqual(runner.status()["selection"], "automatic")
+        self.plugin._capture_stable_frame.assert_not_awaited()
+        self.plugin.run_ocr.assert_not_awaited()
+
+    async def test_manual_selection_restores_only_chosen_history(self):
+        self.writer.close()
+        await self.writer.wait_closed()
+        await self.wait_for(lambda: self.source.client is None)
+        runner = ProtonTextractorRunner(
+            tools_dir=Path(self.plugin.data_dir), socket_path=self.source.path,
+            wine_bin="wine", compat_data_path=self.plugin.data_dir, exe_path="Test.exe",
+            require_verification=True,
+        )
+        self.plugin.proton_runner = runner
+        runner._running = True
+        lines = ["うん", "うん、最初の文章を読みたい", "まだここにいるよ"]
+        for line in lines:
+            runner._on_parsed_line("A", "JIT", line)
+            runner._on_parsed_line("B", "JIT", "メニューを開く")
+            await asyncio.sleep(0.32)
+        self.assertIsNone(self.source.current())
+        runner.select_thread("A")
+        await self.wait_for(lambda: self.source.current() == lines[-1])
+        self.assertEqual([e["text"] for e in self.source.history], lines)
+        self.assertEqual(self.source.previous(self.source.entry["id"], lines[-1]), lines[:-1])
+        self.assertNotIn("history_before", runner.publisher._metadata)
+        runner.publisher.heartbeat()
+        await asyncio.sleep(0.03)
+        self.assertEqual(len(self.source.history), len(lines))
+        await self.plugin.clear_live_dialogue_history("42")
+        runner.publisher.heartbeat()
+        await asyncio.sleep(0.03)
+        self.assertFalse(self.source.history)
 
     async def test_bad_sequence_invalidates_source_and_allows_reconnect(self):
         await self.send(1, "visible", "続く")

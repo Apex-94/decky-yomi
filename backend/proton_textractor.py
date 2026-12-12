@@ -253,6 +253,20 @@ class TextractorThread:
     # Fuzzy OCR tie-breaker score (0.0 if not yet verified against screen OCR)
     ocr_match_score: float = 0.0
     screen_similarity: Optional[int] = None
+    # Only settled lines count. Prefixes in a typewriter burst are one line.
+    samples: deque = field(default_factory=lambda: deque(maxlen=6))
+    advance: int = 0
+    unread: deque = field(default_factory=lambda: deque(maxlen=6))
+
+    @property
+    def display_hook(self) -> bool:
+        return ":Text:set_text:" in self.thread_id or ":TMP_Text:set_text:" in self.thread_id
+
+    @property
+    def helper_hook(self) -> bool:
+        return any(name in self.thread_id for name in (
+            ":System:String:Substring:", ":System:String:op_", ":MultiByteToWideChar:"
+        ))
 
     @property
     def label(self) -> str:
@@ -767,6 +781,8 @@ class ProtonTextractorRunner:
         prefer_backend: str = "auto",
         log: Any = None,
         require_verification: bool = False,
+        saved_thread: str = "",
+        remember_thread=None,
     ):
         self.tools_dir = Path(tools_dir)
         self.publisher = SocketPublisher(socket_path)
@@ -789,6 +805,12 @@ class ProtonTextractorRunner:
 
         self.win_pid: Optional[int] = None
         self.require_verification = require_verification
+        self.saved_thread = saved_thread
+        self.remember_thread = remember_thread
+        self.detected = ""
+        self.preview_thread = ""
+        self._settle_timer = None
+        self._pending_lines = set()
         self.consensus = Consensus()
         self.threads: dict[str, TextractorThread] = {}
         self.active_thread_id: str = selected_thread_id
@@ -941,16 +963,125 @@ class ProtonTextractorRunner:
             # can repeat the same sentence, so its occurrence ID must change.
             self._clear_visible()
             self.consensus.probable = ""
+        self._pending_lines.clear()
         self._advance_seq += 1
         self._advance_events.append((self._advance_seq, time.monotonic() if ts is None else ts))
         return self._advance_seq
 
+    def has_selection(self) -> bool:
+        return bool(self.selected_thread_id or self.consensus.choice or self.detected or self.preview_thread)
+
+    def _saved_match(self, th):
+        # Compare context + method, never an address or the generic JIT label.
+        _, sep, signature = th.thread_id.partition(":")
+        return bool(sep and signature and self.saved_thread.partition(":")[2] == signature)
+
+    def _live_rank(self, th):
+        lines = {text for text, _ in th.samples}
+        advances = {seq for _, seq in th.samples if seq}
+        if not lines or th.helper_hook or th.thread_id == self.speaker_thread_id:
+            return 0
+        if len(th.samples) >= 4 and len(lines) * 2 < len(th.samples):
+            return 0
+        return (30 * th.display_hook + 20 * self._saved_match(th)
+                + 15 * min(3, len(advances)) + 5 * len(lines)
+                + min(15, max(len(line) for line in lines)))
+
+    def forget_unread(self):
+        self._pending_lines.clear()
+        for th in self.threads.values():
+            th.unread.clear()
+
+    def _settle_lines(self):
+        self._settle_timer = None
+        pending, self._pending_lines = self._pending_lines, set()
+        if not self._running or self.selected_thread_id or self.consensus.confirmed or self.detected:
+            return
+        now = time.monotonic()
+        settled = set()
+        for key in pending:
+            th = self.threads[key]
+            if now - th.last_updated_at < 0.20:
+                self._pending_lines.add(key)
+                continue
+            line = th.last_text
+            if (not 1 <= len(line) <= 240 or not _JP_CHAR_RE.search(line)
+                    or _has_hook_stutter(line) or th.helper_hook):
+                continue
+            # The settle timer already coalesces typewriter bursts. A later
+            # sentence may begin with the entire previous answer (e.g. はい).
+            if not th.unread or line != th.unread[-1]:
+                th.unread.append(line)
+            if len(line) < 4 or len(_JP_CHAR_RE.findall(line)) < 3:
+                if th.display_hook:
+                    settled.add(key)
+                continue
+            if th.samples and line.startswith(th.samples[-1][0]):
+                th.samples.pop()
+            th.samples.append((line, th.advance))
+            settled.add(key)
+        if self._pending_lines:
+            self._settle_timer = asyncio.get_running_loop().call_later(0.25, self._settle_lines)
+        if not settled:
+            return
+        # A display setter and its helper can agree on the first visible line.
+        # Publish just that occurrence. Keep learning before saving a preference.
+        displays = [th for th in self.threads.values() if th.display_hook
+                    and now - th.last_updated_at < 4 and _JP_CHAR_RE.search(th.last_text)]
+        if len(displays) == 1 and not self.consensus.choice:
+            display = displays[0]
+            corroborated = any(
+                ":System:String:Substring:" in other.thread_id
+                and other.last_text == display.last_text
+                and abs(other.last_updated_at - display.last_updated_at) < 0.6
+                for other in self.threads.values()
+            )
+            if (corroborated and display.thread_id in settled and len(display.samples) < 2
+                    and not (display.samples and self._saved_match(display))):
+                self.preview_thread = self.active_thread_id = display.thread_id
+                self.log.info(f"Live first line from {display.label} (provisional)")
+                self._publish_visible(display.hook_name, display.last_text)
+                return
+        ranked = sorted(((self._live_rank(th), key) for key, th in self.threads.items()
+                         if now - th.last_updated_at < 4), reverse=True)
+        if not ranked or not ranked[0][0]:
+            return
+        score, key = ranked[0]
+        th = self.threads[key]
+        if key not in settled or th.last_text != th.samples[-1][0]:
+            return
+        if len(ranked) > 1 and score - ranked[1][0] < 15:
+            return
+        distinct = {line for line, _ in th.samples}
+        advances = {seq for _, seq in th.samples if seq}
+        # Require changing, sentence-like text. A saved profile still has to
+        # produce fresh Japanese and compete against this session's threads.
+        dialogue = sum(len(line) >= 8 or line.endswith(tuple("。！？!?」』")) for line in distinct)
+        if not dialogue or not (
+            (self._saved_match(th) and (advances or th.display_hook))
+            or (len(distinct) >= 2 and (th.display_hook or len(advances) >= 2))
+            or dialogue >= 3
+        ):
+            return
+        self.preview_thread = ""
+        self.detected = self.active_thread_id = key
+        self.consensus.probable = ""
+        self.log.info(f"Live auto selected {th.label} lines={len(distinct)} advances={len(advances)}")
+        self._publish_visible(th.hook_name, th.last_text)
+        if self.remember_thread:
+            self.remember_thread(th)
+
     def select_thread(self, thread_id: str) -> None:
+        self.preview_thread = self.detected = self.saved_thread = ""
+        self._pending_lines.clear()
+        for candidate in self.threads.values():
+            candidate.samples.clear()
         self.consensus = Consensus()
         self.preferred_hook_name = ""
         self.selected_thread_id = thread_id
         self.active_thread_id = thread_id
         if not thread_id:
+            self.forget_unread()
             self._clear_visible()
         th = self.threads.get(thread_id)
         if th and th.last_text.strip():
@@ -996,10 +1127,13 @@ class ProtonTextractorRunner:
         selected = self.threads[choice].label if choice else "none"
         self.log.info(f"Dialogue OCR: {self.consensus.reason} selected={selected} similarity={scores}")
         if choice:
+            self.preview_thread = self.detected = ""
             self.active_thread_id = choice
+            if self.consensus.confirmed and self.remember_thread:
+                self.remember_thread(self.threads[choice])
             th = self.threads[choice]
             self._publish_visible(th.hook_name, th.last_text)
-        elif self._last_published_text:
+        elif self._last_published_text and not self.detected:
             self._clear_visible()
         return choice
 
@@ -1071,6 +1205,7 @@ class ProtonTextractorRunner:
         ts = time.monotonic() if now is None else now
 
         th = self.threads.get(thread_id)
+        changed = th is None or th.last_text != cleaned
         is_progressive_extension = False
         if th is None:
             th = TextractorThread(
@@ -1100,7 +1235,8 @@ class ProtonTextractorRunner:
                 th.screen_similarity = None
                 th.ocr_match_score = 0.0
             th.last_text = cleaned
-            th.last_updated_at = ts
+            if changed or not self.require_verification:
+                th.last_updated_at = ts
 
         th.ruby = extract_ruby(text, cleaned)
         th.updates += 1
@@ -1113,6 +1249,7 @@ class ProtonTextractorRunner:
 
         # Update burst & causal advance telemetry once per logical utterance burst
         if is_jp and not is_progressive_extension:
+            th.advance = 0
             th.burst_count += 1
             if cleaned != th.last_burst_text:
                 th.unique_burst_count += 1
@@ -1122,6 +1259,7 @@ class ProtonTextractorRunner:
             for adv_id, adv_ts in reversed(self._advance_events):
                 delta = ts - adv_ts
                 if 0.02 <= delta <= 0.60:
+                    th.advance = adv_id
                     th.causal_burst_hits += 1
                     th.matched_advance_ids.intersection_update(i for i, _ in self._advance_events)
                     th.matched_advance_ids.add(adv_id)
@@ -1141,25 +1279,35 @@ class ProtonTextractorRunner:
             self.selected_thread_id = thread_id
             self.active_thread_id = thread_id
 
-        if self.selected_thread_id or self.consensus.confirmed:
+        if self.selected_thread_id or self.consensus.confirmed or self.detected:
             self._detect_speaker_pair(thread_id, th, ts)
         if self.selected_thread_id:
             if thread_id == self.selected_thread_id:
                 self._publish_visible(hook_name, cleaned)
             return
 
-        if self.consensus.confirmed:
-            if thread_id == self.consensus.confirmed:
-                if stuttered or not is_jp:
+        if self.consensus.confirmed or self.detected:
+            if thread_id == (self.consensus.confirmed or self.detected):
+                if stuttered or not is_jp or len(cleaned) > 512:
+                    self.detected = ""
                     self.consensus = Consensus()
                     self._clear_visible()
                 else:
                     self._publish_visible(hook_name, cleaned)
             return
+        if self.preview_thread == thread_id and cleaned != self._last_published_text:
+            self._clear_visible()
         if self.consensus.probable and thread_id == self.consensus.probable:
             if cleaned != self._last_published_text:
                 self.consensus.probable = ""
                 self._clear_visible()
+
+        if self.require_verification:
+            if changed and self._running and thread_id in self.threads and is_jp and not th.helper_hook:
+                self._pending_lines.add(thread_id)
+                if self._settle_timer is None:
+                    self._settle_timer = asyncio.get_running_loop().call_later(0.25, self._settle_lines)
+            return
 
         # Auto-select best clean Japanese thread (never let stuttered glyph hooks
         # or paired short speaker-nameplate threads hijack the dialogue body).
@@ -1207,12 +1355,14 @@ class ProtonTextractorRunner:
             self._publish_visible(hook_name, cleaned)
 
     def _clear_visible(self):
+        self.preview_thread = ""
         self._last_published_text = ""
         self.publisher.publish("cleared")
 
     def _publish_visible(self, hook_name: str, text: str) -> None:
-        # The live host waits for OCR evidence or an explicit user choice.
-        if self.require_verification and not (self.selected_thread_id or self.consensus.choice == self.active_thread_id):
+        # Only publish the selected thread, regardless of how it was chosen.
+        selected = self.selected_thread_id or self.detected or self.consensus.choice or self.preview_thread
+        if self.require_verification and (not selected or selected != self.active_thread_id):
             return
         th = self.threads.get(self.active_thread_id)
         speaker = self.threads.get(self.speaker_thread_id)
@@ -1221,7 +1371,15 @@ class ProtonTextractorRunner:
             meta["ruby"] = th.ruby
         if th and speaker and speaker is not th and abs(th.last_updated_at - speaker.last_updated_at) <= 0.15:
             meta["speaker"] = speaker.last_text[:128]
+        if th and th.unread:
+            previous = list(th.unread)
+            if previous[-1] == text:
+                previous.pop()
+            if previous:
+                meta["history_before"] = previous
         if self.publisher.publish("visible", text, **meta):
+            if th:
+                th.unread.clear()
             self._last_published_text = text
             self._published_at = boot_time()
         else:
@@ -1325,7 +1483,10 @@ class ProtonTextractorRunner:
             "detected_engine": self.detected_engine,
             "win_pid": self.win_pid,
             "active_thread_id": self.active_thread_id,
-            "selection": "manual" if self.selected_thread_id else self.consensus.state,
+            "selection": ("manual" if self.selected_thread_id else "automatic" if self.detected
+                          else "preview" if self.preview_thread else self.consensus.state),
+            "active_label": self.threads[self.active_thread_id].label if self.has_selection() and self.active_thread_id in self.threads else "",
+            "confidence": "high" if self.detected or self.consensus.confirmed else "learning",
             "verified": self.consensus.verified,
             "last_verification": self.consensus.reason,
             "offsets": self.consensus.offsets,
@@ -1338,6 +1499,7 @@ class ProtonTextractorRunner:
                     "hook_name": th.hook_name,
                     "preview": th.last_text[:40],
                     "label": th.label,
+                    "rank": self._live_rank(th),
                     "screen_similarity": th.screen_similarity,
                     "jp_hits": th.jp_hits,
                 }
@@ -1347,6 +1509,9 @@ class ProtonTextractorRunner:
 
     async def stop(self) -> None:
         self._running = False
+        if self._settle_timer:
+            self._settle_timer.cancel()
+            self._settle_timer = None
         for t in self._tasks:
             t.cancel()
         for t in self._tasks:
