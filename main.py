@@ -1,3 +1,4 @@
+import re
 import os
 import sys
 import json
@@ -2233,7 +2234,7 @@ class Plugin:
         """Return live dialogue socket, loopback bridge, and engine status for the UI."""
         source = self.live_source
         bridge = self.live_bridge
-        target_app = (source.path.stem if source else "") or app_id
+        target_app = app_id or (source.path.stem if source else "")
         engine_info = None
         if target_app and target_app.isdecimal():
             try:
@@ -2241,7 +2242,7 @@ class Plugin:
             except Exception:
                 engine_info = None
 
-        if not source:
+        if not source or source.app_id != target_app:
             return {
                 "enabled": False,
                 "app_id": "",
@@ -2391,7 +2392,7 @@ class Plugin:
         Captures screen → OCR → segments → looks up every word.
         """
         source = self.live_source
-        if not source or app_id != source.app_id or region is not None:
+        if not calibrate or not source or app_id != source.app_id or region is not None:
             source = None
         runner = self.proton_runner if source else None
         snapshot = runner.candidates() if runner and not runner.selected_thread_id else None
@@ -2414,7 +2415,7 @@ class Plugin:
             if raw_text.startswith("ERROR"):
                 return {"error": raw_text}
 
-            if (snapshot and runner is self.proton_runner and source is self.live_source
+            if (snapshot is not None and runner is self.proton_runner and source is self.live_source
                     and not runner.selected_thread_id):
                 runner.match_thread_with_ocr(raw_text, snapshot)
 
@@ -3332,6 +3333,36 @@ class Plugin:
         self.live_source = None
         self.live_bridge = None
 
+    async def set_capture_method(self, app_id: str, method: str) -> dict:
+        """Remember the shortcut and Read method separately for each game."""
+        if not isinstance(app_id, str) or not re.fullmatch(r"[0-9]{1,20}", app_id) or method not in ("live", "ocr"):
+            raise ValueError("Expected a Steam app ID and capture method")
+        async with self._get_source_lock():
+            if method == "ocr" and app_id != self.config.get("live_dialogue_app_id"):
+                apps = [app for app in self.config.get("live_capture_apps", []) if app != app_id]
+                return self._save_settings({"live_capture_apps": apps})
+            return await self._change_listener_locked({"live_dialogue_app_id": app_id if method == "live" else ""})
+
+    async def _change_listener_locked(self, cleaned):
+        previous = self.config.get("live_dialogue_app_id", "")
+        target = cleaned["live_dialogue_app_id"]
+        if not isinstance(target, str) or (target and not re.fullmatch(r"[0-9]{1,20}", target)):
+            raise ValueError("Expected a Steam app ID")
+        apps = set(self.config.get("live_capture_apps", []))
+        if previous:
+            apps.add(previous)
+        if target:
+            apps.add(target)
+        else:
+            apps.discard(previous)
+        cleaned["live_capture_apps"] = sorted(apps)
+        try:
+            await self._set_dialogue_source_locked(target)
+            return self._save_settings(cleaned)
+        except OSError:
+            await self._set_dialogue_source_locked(previous)
+            raise
+
     @traced
     async def get_settings(self) -> dict:
         """Return current settings without exposing stored API secrets."""
@@ -3344,15 +3375,11 @@ class Plugin:
         if "ai_slm_api_key" in cleaned:
             save_secret_api_key(self._secret_dir(), str(cleaned.pop("ai_slm_api_key") or ""))
         cleaned.pop("ai_slm_api_key_set", None)
+        # The live app list is maintained here, never from stale client state.
+        cleaned.pop("live_capture_apps", None)
         if "live_dialogue_app_id" in cleaned:
             async with self._get_source_lock():
-                previous = self.config.get("live_dialogue_app_id", "")
-                await self._set_dialogue_source_locked(cleaned["live_dialogue_app_id"])
-                try:
-                    return self._save_settings(cleaned)
-                except OSError:
-                    await self._set_dialogue_source_locked(previous)
-                    raise
+                return await self._change_listener_locked(cleaned)
         return self._save_settings(cleaned)
 
     def _save_settings(self, cleaned):

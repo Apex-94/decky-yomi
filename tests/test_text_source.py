@@ -3,7 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from main import Plugin
 from backend.proton_textractor import ProtonTextractorRunner
@@ -132,6 +132,35 @@ class LiveDialogueTest(unittest.IsolatedAsyncioTestCase):
         runner.publisher.heartbeat()
         await asyncio.sleep(0.03)
         self.assertFalse(self.source.history)
+
+    async def test_capture_method_remembered_per_game(self):
+        settings = await self.plugin.set_capture_method("99", "live")
+        self.assertEqual(set(settings["live_capture_apps"]), {"42", "99"})
+        settings = await self.plugin.set_capture_method("42", "ocr")
+        self.assertEqual(settings["live_capture_apps"], ["99"])
+        self.assertEqual(self.plugin.live_source.app_id, "99")
+        self.plugin._load_config()
+        self.assertEqual(self.plugin.config["live_capture_apps"], ["99"])
+        await self.plugin.set_capture_method("99", "ocr")
+        self.assertIsNone(self.plugin.live_source)
+        with self.assertRaises(ValueError):
+            await self.plugin.set_capture_method("42", "auto")
+
+    async def test_only_explicit_verification_consults_hook(self):
+        runner = Mock(selected_thread_id="")
+        self.plugin.proton_runner = runner
+        self.plugin._capture_stable_frame.return_value = "frame.png"
+        self.plugin.run_ocr = AsyncMock(return_value="今日は晴れです")
+        self.plugin._publish_latest_capture = Mock(return_value="capture.png")
+        self.plugin._cleanup_file = Mock()
+        try:
+            await self.plugin.capture_and_analyze(None, "42")
+            runner.candidates.assert_not_called()
+            runner.match_thread_with_ocr.assert_not_called()
+            await self.plugin.capture_and_analyze(None, "42", True)
+            runner.match_thread_with_ocr.assert_called_once_with("今日は晴れです", runner.candidates.return_value)
+        finally:
+            self.plugin.proton_runner = None
 
     async def test_bad_sequence_invalidates_source_and_allows_reconnect(self):
         await self.send(1, "visible", "続く")
