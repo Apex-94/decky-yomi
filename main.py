@@ -2409,16 +2409,16 @@ class Plugin:
         return getattr(self, "latest_result", None) or {"raw_text": "", "words": []}
 
     @traced
-    async def analyze_text(self, raw_text: str, image_path: str = "", chars=None) -> dict:
+    async def analyze_text(self, raw_text: str, image_path: str = "", chars=None, correct_ocr: bool = True) -> dict:
         raw_text = raw_text.strip()
         if not raw_text:
             return {"error": "No text detected. Try a smaller region or enter text manually."}
         if getattr(sys, "frozen", False):
-            return await self._worker_call("analyze_text", raw_text, image_path)
+            return await self._worker_call("analyze_text", raw_text, image_path, None, correct_ocr)
 
         ocr_fixes = []
         soft_hints = []
-        if self.config.get("enable_mecab_dakuten_fix", True) or self.config.get("enable_kenlm_rerank", False):
+        if correct_ocr and (self.config.get("enable_mecab_dakuten_fix", True) or self.config.get("enable_kenlm_rerank", False)):
             global kenlm_reranker, dakuten_micro_cnn
             klm_path = self._resolve_model_asset("kenlm_model_path", ("ja_dialogue.klm", "ja_dialogue_lm.db"))
             if self.config.get("enable_kenlm_rerank", False) and klm_path:

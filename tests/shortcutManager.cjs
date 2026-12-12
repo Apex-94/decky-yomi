@@ -10,7 +10,10 @@ const { outputText } = ts.transpileModule(source, {
 });
 
 let pressed = [];
-async function call(route) {
+const Router = {};
+const capturedApps = [];
+async function call(route, region, appId) {
+  if (route === "capture_and_analyze") capturedApps.push(appId);
   if (route === "get_settings") return { hotkey_trigger: "L4" };
   if (route === "get_hidraw_button_state") return { success: true, buttons: pressed };
   return {};
@@ -31,6 +34,7 @@ const api = {};
 vm.runInNewContext(outputText, {
   exports: api,
   require: name => {
+    if (name === "@decky/ui") return { Router };
     assert.equal(name, "@decky/api");
     return { call };
   },
@@ -147,6 +151,17 @@ async function main() {
   // Firing the scheduled auto-dismiss timer dismisses the overlay
   timerEntry.fn();
   assert.equal(sm.getState().visible, false);
+
+  // An overlay can stay mounted across game switches and returning to Steam.
+  for (const appid of [42, 73, undefined]) {
+    Router.MainRunningApp = appid ? { appid } : undefined;
+    const capture = sm.triggerCapture();
+    const [id, delay] = [...scheduledTimers].find(([, timer]) => timer.ms === 90);
+    scheduledTimers.delete(id);
+    delay.fn();
+    await capture;
+  }
+  assert.deepEqual(capturedApps, ["42", "73", ""]);
 
   unsub();
   sm.stop();
