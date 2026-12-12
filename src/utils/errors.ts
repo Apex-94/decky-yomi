@@ -16,7 +16,7 @@ export function classifyAnalysisError(
     msg.includes("not available") ||
     (engineStatus != null &&
       !engineStatus.loading &&
-      (!engineStatus.ocr || !engineStatus.dictionary) &&
+      !engineStatus.dictionary &&
       !msg.includes("worker stopped") &&
       !msg.includes("capture") &&
       !msg.includes("ocr failed") &&

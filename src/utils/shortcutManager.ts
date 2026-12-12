@@ -7,6 +7,11 @@ export function runningAppId(): string {
   return id ? String(id) : "";
 }
 
+export function captureMethod(settings: Settings, appId: string): "live" | "ocr" {
+  return appId && (settings.live_dialogue_app_id === appId || settings.live_capture_apps?.includes(appId))
+    ? "live" : "ocr";
+}
+
 export function tagDialogue(result: AnalysisResult): AnalysisResult {
   const app = Router?.MainRunningApp;
   if (app && result.dialogue && String(app.appid) === result.dialogue.app_id) {
@@ -116,6 +121,13 @@ class ShortcutManager {
     detailsOpen: false,
     regionPreview: { visible: false, x: 0, y: 70, w: 100, h: 30, pinned: false },
   };
+
+  // Menu navigation must not invalidate the game's current dialogue.
+  private quickAccessVisible = false;
+
+  public setQuickAccessVisible(visible: boolean): void {
+    this.quickAccessVisible = visible;
+  }
 
   private currentTrigger: string = "L4";
   private isRunning = false;
@@ -310,7 +322,7 @@ class ShortcutManager {
       return;
     }
     try {
-      const res = await call<[boolean], { success: boolean; buttons: string[] }>("get_hidraw_button_state", this.state.visible);
+      const res = await call<[boolean], { success: boolean; buttons: string[] }>("get_hidraw_button_state", this.state.visible || this.quickAccessVisible);
       if (res?.success && Array.isArray(res.buttons) && res.buttons.includes("B")) {
         this.pendingBRelease = true;
         if (this.releaseFallbackTimer) clearTimeout(this.releaseFallbackTimer);
@@ -368,7 +380,7 @@ class ShortcutManager {
       visible: false,
       holding: false,
       loading: true,
-      loadingMessage: "Capturing screen...",
+      loadingMessage: "Reading dialogue...",
       error: null,
       result: null,
       detailsOpen: false,
@@ -387,17 +399,11 @@ class ShortcutManager {
 
     try {
       const appId = runningAppId();
-      let result: AnalysisResult | null = null;
-      if (!region && appId) {
-        const liveResult = await call<[string, boolean], AnalysisResult>(
-          "capture_live_dialogue",
-          appId, true
-        );
-        if (liveResult.available) {
-          result = tagDialogue(liveResult);
-        }
-      }
-      if (!result) {
+      const live = !region && appId && captureMethod(await call<[], Settings>("get_settings"), appId) === "live";
+      let result: AnalysisResult;
+      if (live) {
+        result = tagDialogue(await call<[string], AnalysisResult>("capture_live_dialogue", appId));
+      } else {
         // Allow Gamescope to paint without the overlay only when a screenshot is needed.
         const delay = 90 - (Date.now() - hiddenAt);
         if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
@@ -523,7 +529,7 @@ class ShortcutManager {
 
     try {
       const res = await call<[boolean], { success: boolean; buttons: string[] }>(
-        "get_hidraw_button_state", this.state.visible
+        "get_hidraw_button_state", this.state.visible || this.quickAccessVisible
       );
       if (!res || !res.success) {
         this.hidrawActive = false;

@@ -69,7 +69,14 @@ If you want to pre-install Python dependencies manually before deploying, run `.
 
 ## Live dialogue and study
 
-Enable **Settings → Live dialogue** for the running game. A game adapter can send the current sentence directly. Proton attachment requires a separate manual action. With automatic thread selection, use **Read → Verify dialogue with screen OCR** on two different lines. Short answers or conflicting sources can require more observations. Hold the shortcut for automatic OCR fallback, or choose **Read Live Dialogue** to request only the stream.
+Choose **Capture method** in **Read** or **Settings** while the game is running. The shortcut and Read use the same choice for that game.
+
+- **Screen OCR** captures the configured screen region. Ordinary captures leave hook selection alone.
+- **Live Dialogue** reads text from a game adapter or hook. It works without an OCR engine. If no line is available, Yomi explains what to check and leaves the screen untouched. Only explicit verification or screenshot mining takes a screenshot in Live mode.
+
+Choosing Live starts a local listener. One game can use the listener at a time. When returning to a previously configured game, use **Start live listener for this game** if prompted. Switching that game to Screen OCR stops its listener. For Proton games, attach the hook manually in Settings each session.
+
+Auto can show the first line before confirming a thread when a single Unity display hook and its substring helper agree. If the line is missing, leave it on screen and select its preview under **Settings → Dialogue thread**. Yomi buffers up to six settled lines per candidate during detection, including the current line. Only the selected thread’s buffered text goes into history. Auto ranks changing Japanese text, dialogue timing after button presses and display hooks. The selected thread and detection state appear in Settings. If several threads look equally likely, choose a preview under **Dialogue thread** or optionally use **Verify dialogue with screen OCR** in Read. Resetting a selection clears the saved preference. A matching game build can reuse a thread preference after fresh dialogue arrives.
 
 For **RPG Maker MV/MZ**, start the game, enable the stream, choose **Install RPG Maker dialogue plugin** and restart the game. The button appears for recognized unpacked desktop layouts. The game must allow NW.js to use Node HTTP and use standard message windows. Installation writes `js/plugins/DeckyYomi.js` and appends a registration to `js/plugins.js` under the game root or `www/`. Use **Remove RPG Maker dialogue plugin** while the game is running and restart to undo it. Disabling the listener leaves the plugin installed. The plugin checks for the matching game on the local bridge before sending text.
 
@@ -77,7 +84,7 @@ For **Godot 4 and Unity TextMeshPro**, the [source adapters](scripts/adapters/RE
 
 **Auto** OCR can separate a likely speaker name from the sentence and exclude groups of small menu labels. The overlay and Read tab show the possible speaker. If it belongs in the sentence, use **Include … in editable text** and **Look up text**. Manual crops bypass these layout rules.
 
-- **Settings** shows source status when opened or refreshed. Reset a mistaken selection, choose a thread manually, or use OCR for shortcuts until the listener stops.
+- **Settings** shows source status when opened or refreshed. Reset a mistaken selection, choose a thread manually, or change the capture method.
 - **Read** keeps up to 50 occurrences per game on disk and lists the latest 30. Selecting one pins its sentence. AI explanations can use the preceding four entries from that session. Clear History removes the backlog. Saved vocabulary and exports have their own copies.
 - **Reading assistance** defaults to Immersion. Assisted flags new and revisited terms, Study shows recent encounter counts, and Review highlights saved vocabulary. Counts cover up to 50 locally analyzed lines.
 - **Verify dialogue with screen OCR** can also compare a live line with a full screen capture. Confirm a pair only when the game line matches the visible dialogue. Settings shows session statistics and offers a custom crop after multiple samples. Confirmations never rewrite a sentence.

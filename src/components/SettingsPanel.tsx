@@ -1,3 +1,4 @@
+import { CaptureMethod } from "./CaptureMethod";
 import { useEffect, useState, FC } from "react";
 import {
   PanelSection,
@@ -426,18 +427,10 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
       </PanelSection>
 
       <PanelSection title="Live dialogue">
-        <PanelSectionRow>
-          <ToggleField
-            label="Use a game-provided dialogue stream"
-            description={appId ? `App ${appId}: use a local adapter (OCR fallback when idle).` : "Start a game to enable its dialogue adapter."}
-            checked={!!appId && settings.live_dialogue_app_id === appId}
-            disabled={!appId || saving}
-            onChange={async (enabled) => {
-              await updateSetting("live_dialogue_app_id", enabled ? appId : "");
-              await refreshLiveStatus();
-            }}
-          />
-        </PanelSectionRow>
+        <CaptureMethod settings={settings} disabled={saving} onChange={updated => {
+          setSettings(updated);
+          void refreshLiveStatus();
+        }} />
         {engine?.app_id === appId && engine?.providers?.includes("rpgmaker_plugin") && (
           <>
             <PanelSectionRow>
@@ -484,20 +477,21 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
                 onChange={(value) => updateSetting("live_mining_context", value)} />
             </PanelSectionRow>
             <PanelSectionRow>
-              <ToggleField label="Use OCR for shortcuts this session"
-                checked={!!liveStatus.ocr_only}
-                onChange={async (value) => {
-                  await call<[string, boolean], unknown>("set_session_ocr", liveStatus.app_id, value);
-                  await refreshLiveStatus();
-                }} />
-            </PanelSectionRow>
-            <PanelSectionRow>
               <div style={{fontSize: "12px", lineHeight: 1.5}}>
-                {liveStatus.source || "No source"} · {liveStatus.fallbacks || 0} OCR fallbacks
+                {liveStatus.source || "Waiting for live dialogue"}
                 {liveStatus.age != null && <div>Line changed {liveStatus.age}s ago at refresh</div>}
                 {liveStatus.proton_status && <>
                   <div>Selection · {liveStatus.proton_status.selection} · {liveStatus.proton_status.verified || 0} OCR matches</div>
-                  <div>Use Verify in Read on two different lines to calibrate automatic selection.</div>
+                  {liveStatus.proton_status.last_verification && (
+                    <div>Last OCR check · {liveStatus.proton_status.last_verification}</div>
+                  )}
+                  {liveStatus.proton_status.active_label && <div>
+                    Thread {liveStatus.proton_status.active_label} · {liveStatus.proton_status.selection === "manual"
+                      ? "chosen manually" : liveStatus.proton_status.confidence}
+                  </div>}
+                  {!liveStatus.proton_status.active_label && (
+                    <div>For the current sentence, choose the matching text under Dialogue thread.</div>
+                  )}
                 </>}
                 {!!liveStatus.calibration?.samples && <div>
                   {liveStatus.calibration.samples} confirmed pairs · {liveStatus.calibration.confusions.map(([pair,n]) => pair + " ×" + n).join(", ")}
@@ -700,14 +694,20 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         {liveStatus?.proton_status && liveStatus.proton_status.threads.length > 0 && (
           <PanelSectionRow>
             <DropdownItem
-              label="Textractor Hook Thread"
-              description="Choose Auto to release a manual selection, then verify in Read."
+              label="Dialogue thread"
+              description="Likely dialogue appears first. Optional OCR checks show screen similarity."
               rgOptions={[
                 { label: "Auto (Best Japanese)", data: "" },
-                ...liveStatus.proton_status.threads.map((th) => ({
-                  label: `[${th.hook_name}] ${liveStatus.proton_status?.offsets?.[th.thread_id] || ""} ${th.preview || "(empty)"}`,
-                  data: th.thread_id,
-                })),
+                ...liveStatus.proton_status.threads.slice()
+                  .sort((a, b) => (b.rank ?? 0) - (a.rank ?? 0) || (b.screen_similarity ?? -1) - (a.screen_similarity ?? -1))
+                  .map((th) => ({
+                    label: [
+                      th.screen_similarity != null ? `${th.screen_similarity}%` : "",
+                      th.label, th.hook_name, liveStatus.proton_status?.offsets?.[th.thread_id],
+                      th.preview || "(empty)",
+                    ].filter(Boolean).join(" · "),
+                    data: th.thread_id,
+                  })),
               ]}
               selectedOption={liveStatus.proton_status.selected_thread_id || ""}
               onChange={async (opt) => {
@@ -1079,7 +1079,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
       <PanelSection title="🤖 Local AI & Memory">
         <PanelSectionRow>
           <ToggleField
-            label="Confidence-Gated OCR Fallback"
+            label="Retry low-confidence OCR with MangaOCR"
             description="Start fast with MeikiOCR and lazily escalate low-confidence crops to MangaOCR"
             checked={settings.auto_ocr_fallback !== false}
             onChange={(v) => updateSetting("auto_ocr_fallback", v)}

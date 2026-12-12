@@ -7,7 +7,8 @@ import {
   TextField,
 } from "@decky/ui";
 import { call } from "../utils/diagnostics";
-import { shortcutManager, resolveRegionBox, tagDialogue } from "../utils/shortcutManager";
+import { CaptureMethod } from "./CaptureMethod";
+import { captureMethod, runningAppId, shortcutManager, resolveRegionBox, tagDialogue } from "../utils/shortcutManager";
 import type {
   Region,
   Settings,
@@ -18,7 +19,7 @@ import type {
 } from "../utils/types";
 
 interface OCRPanelProps {
-  onCapture: (region?: Region, mode?: "auto" | "ocr" | "live" | "frame" | "calibrate") => void;
+  onCapture: (region?: Region, mode?: "ocr" | "live" | "frame" | "calibrate") => void;
   loading: boolean;
   text: string;
   speakerToRestore?: string;
@@ -64,12 +65,16 @@ export const OCRPanel: FC<OCRPanelProps> = ({
         } else {
           setOcrMode(s.ocr_mode || "bottom_30");
         }
-        if (s.live_dialogue_app_id) {
-          void refreshLiveHistory(s.live_dialogue_app_id);
-        }
       })
       .catch((e) => setError(String(e)));
   }, []);
+
+  const appId = runningAppId();
+  const live = !!settingsCache && captureMethod(settingsCache, appId) === "live";
+  useEffect(() => {
+    setLiveHistory([]);
+    if (live && !loading) void refreshLiveHistory(appId);
+  }, [live, appId, loading]);
 
   const handleModeChange = async (newMode: string) => {
     setOcrMode(newMode);
@@ -90,7 +95,6 @@ export const OCRPanel: FC<OCRPanelProps> = ({
   const handleCaptureLive = () => {
     setError("");
     onCapture(undefined, "live");
-    void refreshLiveHistory(settingsCache?.live_dialogue_app_id || "");
   };
 
   const handleSelectHistoryLine = async (entry: LiveDialogueHistoryItem) => {
@@ -101,7 +105,7 @@ export const OCRPanel: FC<OCRPanelProps> = ({
     setError("");
     try {
       const result = entry.id
-        ? await call<[string, string], AnalysisResult>("analyze_history_line", settingsCache?.live_dialogue_app_id || "", entry.id)
+        ? await call<[string, string], AnalysisResult>("analyze_history_line", appId, entry.id)
         : await call<[string, string, string], AnalysisResult>("analyze_text", line, "", "live");
       if (result.error) setError(result.error);
       else onAnalyze(tagDialogue(result));
@@ -117,38 +121,42 @@ export const OCRPanel: FC<OCRPanelProps> = ({
 
   return (
     <PanelSection title="📖 Read Dialogue">
-      <PanelSectionRow>
-        <DropdownItem
-          label="Capture Region"
-          description="Hold L4 in-game or capture below"
-          rgOptions={[
-            { label: "Auto-Detect Dialogue Box (AI)", data: "auto" },
-            { label: "VN Dialogue Box (Bottom 30%)", data: "bottom_30" },
-            { label: "VN Dialogue Box (Bottom 40%)", data: "bottom_40" },
-            { label: "Screen Center (50%)", data: "center" },
-            { label: "Custom Region (Settings)", data: "custom" },
-            { label: "Full Screen (100%)", data: "fullscreen" },
-          ]}
-          selectedOption={ocrMode}
-          onChange={(opt) => handleModeChange(opt.data)}
-        />
-      </PanelSectionRow>
+      {settingsCache && <CaptureMethod settings={settingsCache} disabled={loading} onChange={setSettingsCache} />}
+      {settingsCache && !live && (
+        <>
+          <PanelSectionRow>
+            <DropdownItem
+              label="Capture Region"
+              description="Applies to screen captures and the in-game shortcut."
+              rgOptions={[
+                { label: "Auto-Detect Dialogue Box (AI)", data: "auto" },
+                { label: "VN Dialogue Box (Bottom 30%)", data: "bottom_30" },
+                { label: "VN Dialogue Box (Bottom 40%)", data: "bottom_40" },
+                { label: "Screen Center (50%)", data: "center" },
+                { label: "Custom Region (Settings)", data: "custom" },
+                { label: "Full Screen (100%)", data: "fullscreen" },
+              ]}
+              selectedOption={ocrMode}
+              onChange={(opt) => handleModeChange(opt.data)}
+            />
+          </PanelSectionRow>
 
-      <PanelSectionRow>
-        <ButtonItem
-          layout="below"
-          onClick={handleCapture}
-          disabled={loading || !ocrReady}
-        >
-          {loading
-            ? "⏳ Reading screen..."
-            : !ocrReady
-            ? "🎯 Capture & Analyze (Install OCR in Setup)"
-            : "🎯 Capture & Analyze"}
-        </ButtonItem>
-      </PanelSectionRow>
-
-      {settingsCache?.live_dialogue_app_id && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              onClick={handleCapture}
+              disabled={loading || !ocrReady}
+            >
+              {loading
+                ? "⏳ Reading screen..."
+                : !ocrReady
+                ? "🎯 Capture & Analyze (Install OCR in Setup)"
+                : "🎯 Capture & Analyze"}
+            </ButtonItem>
+          </PanelSectionRow>
+        </>
+      )}
+      {live && (
         <PanelSectionRow>
           <ButtonItem
             layout="below"
@@ -160,15 +168,15 @@ export const OCRPanel: FC<OCRPanelProps> = ({
         </PanelSectionRow>
       )}
 
-      {settingsCache?.live_dialogue_app_id && (
+      {live && ocrReady && (
         <PanelSectionRow>
           <ButtonItem layout="below" disabled={loading || !ocrReady}
             onClick={() => onCapture(undefined, "calibrate")}>
-            Verify dialogue with screen OCR
+            Verify dialogue with screen OCR (optional)
           </ButtonItem>
         </PanelSectionRow>
       )}
-      {settingsCache?.live_dialogue_app_id && settingsCache.live_mining_context && (
+      {live && settingsCache?.live_mining_context && (
         <PanelSectionRow>
           <ButtonItem layout="below" disabled={loading} onClick={() => onCapture(undefined, "frame")}>
             Read dialogue with screenshot for mining
@@ -176,7 +184,7 @@ export const OCRPanel: FC<OCRPanelProps> = ({
         </PanelSectionRow>
       )}
 
-      {liveHistory.length > 0 && (
+      {live && liveHistory.length > 0 && (
         <PanelSectionRow>
           <DropdownItem
             label={`📜 Dialogue History (${liveHistory.length})`}
@@ -194,7 +202,7 @@ export const OCRPanel: FC<OCRPanelProps> = ({
               if (opt.data === "__clear__") {
                 void call<[appId: string], { ok: boolean }>(
                   "clear_live_dialogue_history",
-                  settingsCache?.live_dialogue_app_id || ""
+                  appId
                 ).then(() => setLiveHistory([]));
                 return;
               }
@@ -207,7 +215,7 @@ export const OCRPanel: FC<OCRPanelProps> = ({
         </PanelSectionRow>
       )}
 
-      <PanelSectionRow>
+      {settingsCache && !live && <PanelSectionRow>
         <ButtonItem
           layout="below"
           onClick={() => {
@@ -220,9 +228,9 @@ export const OCRPanel: FC<OCRPanelProps> = ({
         >
           👁️ Preview Capture Box (4.5s)
         </ButtonItem>
-      </PanelSectionRow>
+      </PanelSectionRow>}
 
-      {speakerToRestore && (
+      {speakerToRestore && !live && (
         <PanelSectionRow>
           <ButtonItem layout="below" onClick={() => setText(speakerToRestore + text)}>
             Include {speakerToRestore} in editable text

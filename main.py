@@ -2266,8 +2266,6 @@ class Plugin:
             "has_line": source.current() is not None,
             "source": (source.entry or {}).get("source", "socket") if connected else "",
             "age": round(max(0, boot_time() - source.changed_at), 1) if source.entry else None,
-            "fallbacks": source.fallbacks,
-            "ocr_only": source.ocr_only,
             "calibration": source.study.summary(),
             "socket_path": str(source.path),
             "bridge_port": bridge.port if bridge else 0,
@@ -2277,13 +2275,6 @@ class Plugin:
             "proton_status": self.proton_runner.status() if self.proton_runner else None,
             "engine_info": engine_info,
         }
-
-    async def set_session_ocr(self, app_id: str, enabled: bool) -> dict:
-        source = self.live_source
-        if not source or source.app_id != app_id:
-            return {"ok": False}
-        source.ocr_only = bool(enabled)
-        return {"ok": True}
 
     async def confirm_ocr_pair(self, app_id: str, pair_id: str) -> dict:
         source = self.live_source
@@ -2308,10 +2299,10 @@ class Plugin:
 
     @traced
     async def capture_live_dialogue(self, app_id: str = "", automatic: bool = False, with_frame: bool = False) -> dict:
-        """Pin the occurrence selected at the moment of the request."""
+        """Pin the current occurrence. The legacy automatic argument never enables OCR."""
         source = self.live_source
         if source and app_id == source.app_id:
-            if source.current() and source.entry and not (automatic and source.ocr_only):
+            if source.current() and source.entry:
                 entry = source.entry
                 frame = None
                 if with_frame and self.config.get("live_mining_context"):
@@ -2330,13 +2321,19 @@ class Plugin:
                 if source is self.live_source and entry in source.history:
                     self.latest_result = result
                     return {**result, "available": True}
-            if automatic:
-                source.fallbacks += 1
+        if not source or source.app_id != app_id:
+            message = "Enable Live Dialogue for this game in Settings."
+        elif self.proton_runner and not self.proton_runner.has_selection():
+            message = "Choose the preview matching this sentence in Settings → Dialogue thread."
+        elif not source.client and not self.proton_runner:
+            message = "No live source connected. Attach a hook or start the game adapter in Settings."
+        else:
+            message = "No current dialogue. Advance to the next line and try again."
         return {
             "available": False,
             "raw_text": "",
             "words": [],
-            "error": "No live dialogue available for this game.",
+            "error": message,
         }
 
     def _live_history_path(self, app_id: str) -> Optional[Path]:

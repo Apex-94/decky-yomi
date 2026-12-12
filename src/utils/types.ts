@@ -114,6 +114,9 @@ export interface TextractorThreadInfo {
   hook_name: string;
   preview: string;
   jp_hits: number;
+  label?: string;
+  screen_similarity?: number | null;
+  rank?: number;
 }
 
 export interface ProtonHookStatus {
@@ -122,8 +125,11 @@ export interface ProtonHookStatus {
   detected_engine?: string;
   win_pid: number | null;
   active_thread_id: string;
+  active_label?: string;
+  confidence?: string;
   selection?: string;
   verified?: number;
+  last_verification?: string;
   offsets?: Record<string, string>;
   selected_thread_id: string;
   last_error: string;
@@ -148,8 +154,6 @@ export interface LiveDialogueStatus {
   has_line: boolean;
   source?: string;
   age?: number | null;
-  fallbacks?: number;
-  ocr_only?: boolean;
   calibration?: { samples: number; confusions: [string,number][]; region: number[] | null };
   socket_path: string;
   bridge_port: number;
@@ -175,6 +179,7 @@ export interface LiveDialogueHistoryResponse {
 /** Plugin settings */
 export interface Settings {
   live_dialogue_app_id?: string;
+  live_capture_apps?: string[];
   live_reading_mode?: "immersion" | "assisted" | "study" | "review";
   live_mining_context?: boolean;
   textractor_hook_codes?: Record<string, string>;

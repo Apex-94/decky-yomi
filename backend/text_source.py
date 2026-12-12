@@ -99,8 +99,6 @@ class DialogueSource:
         self.entry = None
         self.changed_at = 0.0
         self.on_line = None
-        self.fallbacks = 0
-        self.ocr_only = False
         self._forgotten = None
         self.history: deque[dict[str, Any]] = deque(
             load_dialogue_history(history_path, limit=history_limit) if history_path else (),
