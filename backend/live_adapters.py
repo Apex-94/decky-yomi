@@ -9,14 +9,13 @@ Supports feeding Decky Yomi's `live-dialogue/<app_id>.sock` receiver from:
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from urllib.parse import urlsplit
 import ctypes
 from dataclasses import dataclass
 import json
 import logging
 import socket
 import struct
-import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -199,11 +198,17 @@ class SocketPublisher:
         self._seq = 0
         self._last_state = "cleared"
         self._last_text = ""
+        self._metadata = {}
 
     def connect(self) -> None:
         self.close()
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.connect(str(self.socket_path))
+        try:
+            sock.setblocking(False)
+            sock.connect(str(self.socket_path))
+        except OSError:
+            sock.close()
+            raise
         self._sock = sock
         self._seq = 0
 
@@ -215,7 +220,7 @@ class SocketPublisher:
                 pass
             self._sock = None
 
-    def publish(self, state: str, text: str = "") -> bool:
+    def publish(self, state: str, text: str = "", **metadata) -> bool:
         if state not in ("visible", "partial", "cleared"):
             raise ValueError(f"Unsupported state: {state}")
         if state == "visible" and not text.strip():
@@ -232,12 +237,14 @@ class SocketPublisher:
             payload: dict[str, Any] = {"seq": self._seq, "state": state}
             if state == "visible":
                 payload["text"] = text
+                payload.update({k: metadata[k] for k in ("ruby", "speaker", "source", "utterance") if k in metadata})
             encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
             if len(encoded) > MAX_JSONL_BYTES:
                 return False
             try:
                 self._sock.sendall(encoded)
                 self._seq += 1
+                self._metadata = metadata if state == "visible" else {}
                 self._last_state = state
                 self._last_text = text if state == "visible" else ""
                 return True
@@ -246,7 +253,7 @@ class SocketPublisher:
         return False
 
     def heartbeat(self) -> bool:
-        return self.publish(self._last_state, self._last_text)
+        return self.publish(self._last_state, self._last_text, **self._metadata)
 
 
 class LoopbackHookBridge:
@@ -269,59 +276,51 @@ class LoopbackHookBridge:
         self.port = port
         self.publisher = SocketPublisher(socket_path)
         self._runner = None
-        self._heartbeat_task: Optional[asyncio.Task] = None
-        self._recent: deque[dict[str, Any]] = deque(maxlen=50)
+        self._owner = None
+        self._received = 0
 
     def _is_valid_local_request(self, request) -> bool:
-        peer = request.remote or ""
-        if peer not in ("127.0.0.1", "::1", ""):
+        if request.remote != "127.0.0.1":
             return False
-        host_hdr = (request.headers.get("Host") or "").split(":")[0].lower()
-        if host_hdr and host_hdr not in ("127.0.0.1", "localhost"):
-            return False
-        origin = request.headers.get("Origin") or ""
-        if origin:
-            lowered = origin.lower()
-            if not (
-                lowered.startswith("http://127.0.0.1")
-                or lowered.startswith("http://localhost")
-                or lowered.startswith("https://127.0.0.1")
-                or lowered.startswith("https://localhost")
-            ):
-                return False
-        return True
-
-    def _handle_payload(self, raw_text: str) -> tuple[bool, str]:
-        if len(raw_text.encode("utf-8", errors="ignore")) > MAX_JSONL_BYTES:
-            return False, "payload_too_large"
-        state = "visible"
-        text = raw_text
-        stripped = raw_text.strip()
-        if stripped.startswith("{"):
-            try:
-                obj = json.loads(stripped)
-                if isinstance(obj, dict):
-                    state = str(obj.get("state") or "visible")
-                    text = str(obj.get("text") or "")
-            except json.JSONDecodeError:
-                pass
-        if state == "visible" and not text.strip():
-            state = "cleared"
-            text = ""
-        ok = self.publisher.publish(state, text)
-        if ok:
-            self._recent.append({"state": state, "text": text, "ts": time.time()})
-        return ok, ("ok" if ok else "socket_unavailable")
-
-    async def _heartbeat_loop(self) -> None:
+        allowed = {"127.0.0.1", "localhost"}
         try:
-            while True:
-                await asyncio.sleep(1.0)
-                # Only hold a DialogueSource client slot once an HTTP/WS producer has pushed via the bridge.
-                if self._recent:
-                    self.publisher.heartbeat()
-        except asyncio.CancelledError:
-            pass
+            host = urlsplit("//" + request.headers.get("Host", ""))
+            if host.hostname not in allowed or host.username is not None or host.path:
+                return False
+            origin = request.headers.get("Origin")
+            if origin is None:
+                return True
+            parsed = urlsplit(origin)
+            return (parsed.scheme in ("http", "https") and parsed.hostname in allowed
+                    and parsed.username is None and not (parsed.path or parsed.query or parsed.fragment)
+                    and parsed.port != 0)
+        except ValueError:
+            return False
+
+    def _handle_payload(self, raw_text: str, owner=None, source="bridge") -> tuple[bool, str]:
+        if len(raw_text.encode("utf-8")) > MAX_JSONL_BYTES:
+            return False, "payload_too_large"
+        state, text, metadata = "visible", raw_text, {}
+        if raw_text.lstrip().startswith("{"):
+            try:
+                obj = json.loads(raw_text)
+                state = obj.get("state", "visible")
+                text = obj.get("text", "")
+                metadata = {k: obj[k] for k in ("speaker", "utterance") if k in obj}
+                if not isinstance(text, str) or state not in ("visible", "partial", "cleared"):
+                    return False, "invalid_event"
+                text.encode("utf-8")
+                for value in metadata.values():
+                    if not isinstance(value, str) or len(value) > 128:
+                        return False, "invalid_event"
+                    value.encode("utf-8")
+            except (ValueError, RecursionError):
+                return False, "invalid_event"
+        ok = self.publisher.publish(state, text, source=source, **metadata)
+        if ok:
+            self._received += 1
+            self._owner = owner
+        return ok, ("ok" if ok else "socket_unavailable")
 
     async def start(self) -> int:
         from aiohttp import web
@@ -331,14 +330,23 @@ class LoopbackHookBridge:
         async def health(request):
             if not self._is_valid_local_request(request):
                 return web.json_response({"error": "forbidden"}, status=403)
-            return web.json_response({"ok": True, "recent_count": len(self._recent)})
+            return web.json_response({"ok": True, "recent_count": self._received})
+
+        async def check_game(request):
+            if (not self._is_valid_local_request(request)
+                    or request.match_info["app_id"] != self.publisher.socket_path.stem):
+                return web.Response(status=403)
+            return web.Response(status=204, headers={"X-Decky-Yomi": request.match_info["engine"] + "-v1"})
 
         async def push(request):
             if not self._is_valid_local_request(request):
                 return web.json_response({"error": "forbidden"}, status=403)
             body = await request.text()
-            ok, reason = self._handle_payload(body)
-            status = 200 if ok else 503
+            app_id = request.match_info.get("app_id")
+            if app_id is not None and app_id != self.publisher.socket_path.stem:
+                return web.json_response({"error": "inactive_game"}, status=403)
+            ok, reason = self._handle_payload(body, source=request.match_info.get("engine", "bridge"))
+            status = 200 if ok else (503 if reason == "socket_unavailable" else 400)
             return web.json_response({"ok": ok, "reason": reason}, status=status)
 
         async def ws_handler(request):
@@ -346,14 +354,22 @@ class LoopbackHookBridge:
                 return web.json_response({"error": "forbidden"}, status=403)
             ws = web.WebSocketResponse(max_msg_size=MAX_JSONL_BYTES, heartbeat=30)
             await ws.prepare(request)
-            async for msg in ws:
-                if msg.type == web.WSMsgType.TEXT:
-                    ok, reason = self._handle_payload(msg.data)
-                    await ws.send_json({"ok": ok, "reason": reason})
+            try:
+                async for msg in ws:
+                    if msg.type == web.WSMsgType.TEXT:
+                        ok, reason = self._handle_payload(msg.data, ws)
+                        await ws.send_json({"ok": ok, "reason": reason})
+            finally:
+                if self._owner is ws:
+                    self._owner = None
+                    self.publisher.close()
             return ws
 
         app.router.add_get("/health", health)
         app.router.add_post("/push", push)
+        engine_route = "/{engine:rpgmaker|renpy}/{app_id}"
+        app.router.add_head(engine_route, check_game)
+        app.router.add_post(engine_route, push)
         app.router.add_get("/ws", ws_handler)
 
         self._runner = web.AppRunner(app)
@@ -364,17 +380,9 @@ class LoopbackHookBridge:
         sockets = getattr(site, "_server", None)
         if sockets and getattr(sockets, "sockets", None):
             self.port = sockets.sockets[0].getsockname()[1]
-        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         return self.port
 
     async def stop(self) -> None:
-        if self._heartbeat_task:
-            self._heartbeat_task.cancel()
-            try:
-                await self._heartbeat_task
-            except asyncio.CancelledError:
-                pass
-            self._heartbeat_task = None
         if self._runner:
             await self._runner.cleanup()
             self._runner = None

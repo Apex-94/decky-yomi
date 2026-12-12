@@ -6,6 +6,7 @@ import logging
 import os
 import stat
 import time
+from uuid import uuid4
 from pathlib import Path
 from typing import Any, Optional
 
@@ -15,6 +16,29 @@ logger = logging.getLogger(__name__)
 def boot_time():
     # Expire pre-suspend snapshots even when the event loop was suspended too.
     return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def line_metadata(event, text):
+    fields = {}
+    for key in ("source", "speaker", "utterance", "session", "id"):
+        value = event.get(key)
+        if isinstance(value, str) and 0 < len(value) <= 128:
+            value.encode("utf-8")
+            fields[key] = value
+    ruby = event.get("ruby")
+    if isinstance(ruby, list):
+        spans = []
+        for span in ruby[:128]:
+            if not isinstance(span, dict):
+                continue
+            start, end, reading = span.get("start"), span.get("end"), span.get("reading")
+            if (type(start) is int and type(end) is int and 0 <= start < end <= len(text)
+                    and isinstance(reading, str) and 0 < len(reading) <= 128):
+                reading.encode("utf-8")
+                spans.append(dict(start=start, end=end, reading=reading))
+        if spans:
+            fields["ruby"] = spans
+    return fields
 
 
 def load_dialogue_history(history_path: Path, limit: int = 50) -> list[dict[str, Any]]:
@@ -29,7 +53,12 @@ def load_dialogue_history(history_path: Path, limit: int = 50) -> list[dict[str,
         for item in raw[-limit:]:
             if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip():
                 ts = item.get("ts")
-                cleaned.append({"text": item["text"], "ts": float(ts) if isinstance(ts, (int, float)) else 0.0})
+                fields = line_metadata(item, item["text"])
+                # Legacy entries have no reliable session boundaries.
+                if not fields.get("id") or not fields.get("session"):
+                    fields.update(id=uuid4().hex, session=uuid4().hex)
+                cleaned.append({**fields, "text": item["text"],
+                                "ts": float(ts) if isinstance(ts, (int, float)) else 0.0})
         return cleaned
     except Exception as exc:
         logger.warning("Failed to load dialogue history %s: %s", history_path.name, exc)
@@ -66,6 +95,13 @@ class DialogueSource:
         self.text = None
         self.deadline = 0.0
         self.history_path = history_path
+        self.session = ""
+        self.entry = None
+        self.changed_at = 0.0
+        self.on_line = None
+        self.fallbacks = 0
+        self.ocr_only = False
+        self._forgotten = None
         self.history: deque[dict[str, Any]] = deque(
             load_dialogue_history(history_path, limit=history_limit) if history_path else (),
             maxlen=history_limit,
@@ -84,12 +120,50 @@ class DialogueSource:
             return self.text
         return None
 
-    def _record_history(self, line: str) -> None:
-        if self.history and self.history[-1]["text"] == line:
+    def previous(self, entry_id, text):
+        previous = []
+        for item in self.history:
+            if item.get("id") == entry_id and item["text"] == text:
+                return [e["text"] for e in previous if e.get("session") == item.get("session")][-4:]
+            previous.append(item)
+        return []
+
+    def _record_history(self, line, event, now):
+        fields = line_metadata(event, line)
+        key = (line, fields.get("utterance"))
+        if self._forgotten == key:
             return
-        self.history.append({"text": line, "ts": time.time()})
+        self._forgotten = None
+        old = self.entry
+        if old and key == (old["text"], old.get("utterance")):
+            return
+        extends = (old and old.get("utterance") == fields.get("utterance")
+                   and now - self.changed_at <= 0.25 and line.startswith(old["text"]))
+        self.changed_at = now
+        if extends:
+            self.history.pop()
+        self.entry = {**fields, "text": line, "ts": time.time(), "session": self.session,
+                      "id": old["id"] if extends else uuid4().hex}
+        self.history.append(self.entry)
         if self.history_path:
             save_dialogue_history(self.history_path, list(self.history))
+        if self.on_line:
+            self.on_line(self.entry)
+
+    def ingest(self, state, event, now):
+        """Apply a complete producer observation using the supplied boot clock."""
+        if state == "visible":
+            line = event.get("text")
+            if not isinstance(line, str) or not line.strip():
+                raise ValueError("empty visible line")
+            line.encode("utf-8")
+            self._record_history(line, event, now)
+            self.text = line if self.entry else None
+        elif state in ("partial", "cleared"):
+            self.entry = self.text = self._forgotten = None
+        else:
+            raise ValueError("invalid dialogue state")
+        self.deadline = now + 3
 
     def recent_history(self, limit: int = 30) -> list[dict[str, Any]]:
         """Return recent unique dialogue lines ordered newest-first."""
@@ -98,6 +172,10 @@ class DialogueSource:
         return list(reversed(self.history))[:limit]
 
     def clear_history(self) -> None:
+        if self.entry:
+            self._forgotten = (self.entry["text"], self.entry.get("utterance"))
+        self.entry = None
+        self.text = None
         self.history.clear()
         if self.history_path:
             self.history_path.unlink(missing_ok=True)
@@ -127,11 +205,16 @@ class DialogueSource:
                 pass
         else:
             self.client = writer
+        self.session = uuid4().hex
+        self.entry = self.text = self._forgotten = None
+        self.deadline = 0
         close_reason = "eof"
         try:
             sequence = -1
             while self.client is writer:
                 frame = await asyncio.wait_for(reader.readline(), timeout=5)
+                if self.client is not writer:
+                    break
                 if not frame or not frame.endswith(b"\n"):
                     close_reason = "incomplete-eof" if frame else "eof"
                     break
@@ -144,22 +227,7 @@ class DialogueSource:
                     close_reason = f"bad-seq({revision}<={sequence})"
                     break
                 sequence = revision
-                state = event.get("state")
-                if state == "visible":
-                    line = event.get("text")
-                    if not isinstance(line, str) or not line.strip():
-                        close_reason = "empty-visible"
-                        break
-                    line.encode("utf-8")  # Reject isolated surrogates inside JSON escapes.
-                    self.text = line
-                    self._record_history(line)
-                elif state in ("partial", "cleared"):
-                    self.text = None
-                else:
-                    close_reason = f"bad-state({state})"
-                    break
-                # Each message describes the complete current state, including heartbeats.
-                self.deadline = boot_time() + 3
+                self.ingest(event.get("state"), event, boot_time())
         except asyncio.TimeoutError:
             close_reason = "timeout"
         except (ValueError, ConnectionError, RecursionError) as exc:
@@ -168,7 +236,7 @@ class DialogueSource:
             if close_reason != "eof":
                 logger.info("DialogueSource %s closed (%s)", self.path.name, close_reason)
             if self.client is writer:
-                self.text = None
+                self.entry = self.text = None
                 self.client = None
             writer.close()
 

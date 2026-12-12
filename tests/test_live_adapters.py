@@ -119,6 +119,16 @@ class LiveAdaptersTest(unittest.TestCase):
                 port = await bridge.start()
                 try:
                     async with aiohttp.ClientSession() as session:
+                        for engine in ("renpy", "rpgmaker"):
+                            url = f"http://127.0.0.1:{port}/{engine}"
+                            async with session.head(url + "/400420") as resp:
+                                self.assertEqual(resp.status, 204)
+                                self.assertEqual(resp.headers["X-Decky-Yomi"], engine + "-v1")
+                            async with session.head(url + "/40042") as resp:
+                                self.assertEqual(resp.status, 403)
+                            async with session.post(url + "/40042", data="別のゲーム") as resp:
+                                self.assertEqual(resp.status, 403)
+                            self.assertIsNone(source.current())
                         # Forbidden external Host/Origin rejected
                         async with session.post(
                             f"http://127.0.0.1:{port}/push",
