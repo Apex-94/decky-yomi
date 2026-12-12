@@ -2,6 +2,7 @@ import asyncio
 import struct
 import tempfile
 import unittest
+from unittest.mock import Mock
 from pathlib import Path
 
 from backend.engine_detector import _detect_pe_arch
@@ -41,6 +42,96 @@ class ProtonTextractorTest(unittest.TestCase):
         )
         self.assertEqual(parse_tasklist_csv(csv_out, "428 Shibuya Scramble.exe"), 328)
         self.assertIsNone(parse_tasklist_csv(csv_out, "missing.exe"))
+
+    def make_unity_runner(self, **options):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        runner = ProtonTextractorRunner(
+            tools_dir=Path(tmp.name), socket_path=Path(tmp.name) / "123.sock",
+            wine_bin="wine", compat_data_path=tmp.name, exe_path="Test.exe",
+            require_verification=True, **options,
+        )
+        runner.publisher = Mock()
+        runner.publisher.publish.return_value = True
+        return runner
+
+    def test_unity_exact_line_beats_name_and_preload_after_stutter(self):
+        runner = self.make_unity_runner()
+        body = "2C7BA20:70EEC:0:Text:set_text:JIT:UNITY"
+        runner._on_parsed_line(body, "JIT", "今今日日はは良良いい天天気気")
+        self.assertNotIn(body, runner.candidates())
+        line = "明日は駅前で会いましょう"
+        runner._on_parsed_line(body, "JIT", line)
+        runner._on_parsed_line("2C7BA20:19617:0", "JIT", "駅前")
+        runner._on_parsed_line("2C7BA20:70F2A:0", "JIT", line + "次の電車に乗ろう")
+        with self.assertLogs(runner.log, level="INFO") as logs:
+            self.assertEqual(runner.match_thread_with_ocr(line, runner.candidates()), body)
+        self.assertIn("2C7BA20/70EEC=100%", logs.output[0])
+        self.assertNotIn(line, logs.output[0])
+        self.assertEqual(runner.publisher.publish.call_args.args, ("visible", line))
+        self.assertEqual(runner.consensus.state, "probable")
+        self.assertEqual(runner.status()["threads"][0]["screen_similarity"], 100)
+        runner._on_parsed_line(body, "JIT", "Main Menu")
+        self.assertNotIn(body, runner.candidates())
+        self.assertIsNone(runner.status()["threads"][0]["screen_similarity"])
+
+    def test_unity_duplicate_lines_wait_for_distinct_evidence(self):
+        for order in (("a", "b"), ("b", "a")):
+            runner = self.make_unity_runner(selected_thread_id="old", preferred_hook_name="JIT")
+            line = "もうすぐ日が暮れるよ"
+            for key in order:
+                runner._on_parsed_line(key, "JIT", line)
+            self.assertFalse(runner.selected_thread_id)
+            for _ in range(2):
+                self.assertIsNone(runner.match_thread_with_ocr(line, runner.candidates()))
+                self.assertIn("Multiple threads", runner.status()["last_verification"])
+            runner.publisher.publish.assert_not_called()
+            next_line = "明日の朝に出発する"
+            runner._on_parsed_line("b", "JIT", next_line)
+            self.assertEqual(runner.match_thread_with_ocr(next_line, runner.candidates()), "b")
+            self.assertEqual(runner.consensus.state, "confirmed")
+            self.assertEqual(runner.publisher.publish.call_args.args, ("visible", next_line))
+            runner.publisher.publish.reset_mock()
+            runner._on_parsed_line("a", "JIT", "設定画面を開く")
+            runner.publisher.publish.assert_not_called()
+            runner._on_parsed_line("b", "JIT", "忘れ物はないかな")
+            self.assertEqual(runner.publisher.publish.call_args.args, ("visible", "忘れ物はないかな"))
+
+    def test_unity_display_beats_identical_substring_only(self):
+        display = "2C7BA20:19617:0:EXHMF2@UnityEngine.UI:UnityEngine.UI:Text:set_text:1:JIT:UNITY"
+        helper = "2C8FEA0:1B1D8:0:HQXF1@mscorlib:System:String:Substring:2:JIT:UNITY"
+        for order in ((display, helper), (helper, display)):
+            runner = self.make_unity_runner()
+            for line in ("明日また会おうね", "明日また会おうね", "次の電車に乗ろう"):
+                for key in order:
+                    runner._on_parsed_line(key, "JIT", line)
+                self.assertEqual(runner.match_thread_with_ocr(line, runner.candidates()), display)
+                self.assertEqual(runner.consensus.confirmed, display if line.startswith("次") else "")
+                self.assertEqual(runner.publisher.publish.call_args.args, ("visible", line))
+            runner.publisher.publish.reset_mock()
+            runner._on_parsed_line(helper, "JIT", "次の話を先に読む")
+            runner.publisher.publish.assert_not_called()
+            runner._on_parsed_line(display, "JIT", "駅に着いたよ")
+            self.assertEqual(runner.publisher.publish.call_args.args, ("visible", "駅に着いたよ"))
+
+        for other, text in ((display.replace("19617", "70EEC"), "明日また会おうね"),
+                            (helper, "明日また会おうね！")):
+            runner = self.make_unity_runner()
+            runner._on_parsed_line(display, "JIT", "明日また会おうね")
+            runner._on_parsed_line(other, "JIT", text)
+            self.assertIsNone(runner.match_thread_with_ocr("明日また会おうね", runner.candidates()))
+            runner.publisher.publish.assert_not_called()
+
+    def test_unity_changed_snapshot_does_not_credit_new_text(self):
+        runner = self.make_unity_runner()
+        runner._on_parsed_line("a", "JIT", "次の電車は何時ですか")
+        snapshot = runner.candidates()
+        line = "そろそろ家に帰ろう"
+        runner._on_parsed_line("a", "JIT", line)
+        self.assertIsNone(runner.match_thread_with_ocr(line, snapshot))
+        self.assertIn("changed", runner.status()["last_verification"])
+        self.assertIsNone(runner.match_thread_with_ocr(line, {}))
+        self.assertIn("No eligible", runner.status()["last_verification"])
 
     def test_detect_pe_arch_x86_and_x64(self):
         with tempfile.TemporaryDirectory() as tmp:

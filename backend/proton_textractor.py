@@ -33,7 +33,7 @@ from typing import Any, Optional
 
 from backend.live_adapters import SocketPublisher
 from backend.text_source import boot_time
-from backend.dialogue import Consensus, dakuten_folded_bigram_containment
+from backend.dialogue import Consensus, dakuten_folded_bigram_containment, dice, pairs
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +252,16 @@ class TextractorThread:
     matched_advance_ids: set[int] = field(default_factory=set)
     # Fuzzy OCR tie-breaker score (0.0 if not yet verified against screen OCR)
     ocr_match_score: float = 0.0
+    screen_similarity: Optional[int] = None
+
+    @property
+    def label(self) -> str:
+        # Unity labels many unrelated methods JIT. Keep address + context
+        # for this session, without including hook payloads in match logs.
+        parts = self.thread_id.split(":", 2)
+        if len(parts) >= 2 and all(re.fullmatch(r"[0-9A-Fa-f]{1,16}", v) for v in parts[:2]):
+            return "/".join(parts[:2])
+        return hashlib.sha256(self.thread_id.encode()).hexdigest()[:8]
 
 
 def parse_textractor_line(line: str) -> Optional[tuple[str, str, str]]:
@@ -767,6 +777,10 @@ class ProtonTextractorRunner:
         self.cli_path, self.backend_name = resolve_proton_hook_cli(
             self.tools_dir, pe_arch or "x86", prefer_backend=prefer_backend
         )
+        # JIT describes a runtime, not a unique hook. A saved address can
+        # move between launches, so verify again instead of taking the first JIT.
+        if preferred_hook_name == "JIT":
+            selected_thread_id = preferred_hook_name = ""
         self.selected_thread_id = selected_thread_id
         # ASLR-stable hook name fallback (raw thread_id addresses shift across launches)
         self.preferred_hook_name = preferred_hook_name
@@ -944,21 +958,43 @@ class ProtonTextractorRunner:
 
     def candidates(self):
         return {key: th.last_text for key, th in self.threads.items()
-                if not th.stutter_hits and th.jp_hits and th.last_text.strip()}
+                if 0 < len(th.last_text) <= 512 and _JP_CHAR_RE.search(th.last_text)
+                and not _has_hook_stutter(th.last_text)}
 
     def match_thread_with_ocr(self, ocr_text: str, snapshot=None) -> Optional[str]:
         if self.selected_thread_id:
             return self.selected_thread_id
         current = self.candidates()
+        no_candidates = not current or snapshot == {}
+        for th in self.threads.values():
+            th.screen_similarity = None
+            th.ocr_match_score = 0.0
         if snapshot is not None:
-            # Ignore changing HUD threads without attributing the previous
-            # screen to a line that arrived during capture.
+            # Only score text that stayed stable throughout the capture.
             current = {key: text for key, text in current.items() if snapshot.get(key) == text}
-            if not current or (self.consensus.choice and self.consensus.choice not in current):
-                return None
+        if not current or (snapshot is not None and self.consensus.choice
+                           and self.consensus.choice not in current):
+            self.consensus.reason = ("No eligible Japanese lines at capture" if no_candidates
+                                     else "Text changed during capture. Verify again.")
+            self.log.info(f"Dialogue OCR: {self.consensus.reason} (threads={len(self.threads)})")
+            return None
+        screen = pairs(ocr_text)
         for key, candidate in current.items():
-            self.threads[key].ocr_match_score = dakuten_folded_bigram_containment(ocr_text, candidate)
-        choice = self.consensus.observe(ocr_text, current)
+            th = self.threads[key]
+            th.ocr_match_score = dakuten_folded_bigram_containment(ocr_text, candidate)
+            th.screen_similarity = round(100 * dice(screen, pairs(candidate)))
+        # Unity can emit the same line from String.Substring and Text.set_text.
+        # Count it once, keeping the display hook. Never merge distinct strings
+        # (even when OCR normalization gives them identical scores) or UI hooks.
+        displayed = {line for key, line in current.items()
+                     if ":UnityEngine.UI:Text:set_text:" in key and key.endswith(":JIT:UNITY")}
+        evidence = {key: line for key, line in current.items()
+                    if not (line in displayed and ":System:String:Substring:" in key
+                            and key.endswith(":JIT:UNITY"))}
+        choice = self.consensus.observe(ocr_text, evidence)
+        scores = " ".join(f"{self.threads[k].label}={self.threads[k].screen_similarity}%" for k in current)
+        selected = self.threads[choice].label if choice else "none"
+        self.log.info(f"Dialogue OCR: {self.consensus.reason} selected={selected} similarity={scores}")
         if choice:
             self.active_thread_id = choice
             th = self.threads[choice]
@@ -1060,6 +1096,9 @@ class ProtonTextractorRunner:
             # as the same logical burst rather than double-counting bursts.
             if (ts - th.last_updated_at) <= 0.25 and cleaned.startswith(th.last_text):
                 is_progressive_extension = True
+            if th.last_text != cleaned:
+                th.screen_similarity = None
+                th.ocr_match_score = 0.0
             th.last_text = cleaned
             th.last_updated_at = ts
 
@@ -1288,6 +1327,7 @@ class ProtonTextractorRunner:
             "active_thread_id": self.active_thread_id,
             "selection": "manual" if self.selected_thread_id else self.consensus.state,
             "verified": self.consensus.verified,
+            "last_verification": self.consensus.reason,
             "offsets": self.consensus.offsets,
             "selected_thread_id": self.selected_thread_id,
             "speaker_thread_id": self.speaker_thread_id,
@@ -1297,6 +1337,8 @@ class ProtonTextractorRunner:
                     "thread_id": th.thread_id,
                     "hook_name": th.hook_name,
                     "preview": th.last_text[:40],
+                    "label": th.label,
+                    "screen_similarity": th.screen_similarity,
                     "jp_hits": th.jp_hits,
                 }
                 for th in self.threads.values()

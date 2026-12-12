@@ -54,6 +54,7 @@ class Consensus:
         self.frames = deque(maxlen=4)
         self.confirmed = self.probable = ""
         self.verified = 0
+        self.reason = ""
         self.offsets = {}
 
     @property
@@ -69,8 +70,10 @@ class Consensus:
         candidates = {key: value for key, value in candidates.items() if len(value) <= 512}
         screen = pairs(text[:1024])
         self.confirmed = self.probable = ""
+        self.reason = "No usable OCR text"
         if not screen:
             return None
+        self.reason = "No clear match. Verify another line."
         frame = screen, {key: pairs(line) for key, line in candidates.items()}
         if self.frames and screen == self.frames[-1][0]:
             self.frames.pop()
@@ -106,14 +109,18 @@ class Consensus:
                         and shared >= len(frame[1][key]) * 0.65):
                     self.confirmed = key
                 else:
+                    self.reason = "Previous match differs from this screen"
                     return None
         if not self.confirmed and len(screen) >= 3:
-            matches = [key for key, line in candidates.items()
-                       if dakuten_folded_bigram_containment(text, line) >= 0.55]
-            if len(matches) == 1 and matches[0] not in self.offsets:
-                key = matches[0]
-                if _fold_dakuten(text) == _fold_dakuten(candidates[key]):
-                    self.probable = key
+            # A name or a preloaded paragraph may contain every bigram of the
+            # shorter string. Only an entire matching line can earn a preview.
+            folded = _fold_dakuten(text)
+            exact = [key for key, line in candidates.items() if _fold_dakuten(line) == folded]
+            if len(exact) == 1 and exact[0] not in self.offsets:
+                self.probable = exact[0]
+            elif len(exact) > 1:
+                self.reason = "Multiple threads match. Verify a different line."
         if self.choice:
+            self.reason = "Confirmed across lines" if self.confirmed else "Full line matched. Verify a different line."
             self.verified += 1
         return self.choice or None
