@@ -645,11 +645,11 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
           <PanelSectionRow>
             <DropdownItem
               label="Textractor Hook Thread"
-              description="Auto-picks best Japanese thread, or select one manually"
+              description="Choose Auto to release a manual selection, then verify in Read."
               rgOptions={[
                 { label: "Auto (Best Japanese)", data: "" },
                 ...liveStatus.proton_status.threads.map((th) => ({
-                  label: `[${th.hook_name}] ${th.preview || "(empty)"}`,
+                  label: `[${th.hook_name}] ${liveStatus.proton_status?.offsets?.[th.thread_id] || ""} ${th.preview || "(empty)"}`,
                   data: th.thread_id,
                 })),
               ]}
@@ -659,6 +659,14 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
                 await refreshLiveStatus();
               }}
             />
+          </PanelSectionRow>
+        )}
+        {liveStatus?.proton_status && (
+          <PanelSectionRow>
+            <ButtonItem layout="below" onClick={async () => {
+              await call<[string], unknown>("select_textractor_thread", "");
+              await refreshLiveStatus();
+            }}>Reset dialogue selection</ButtonItem>
           </PanelSectionRow>
         )}
         {liveStatus?.enabled && (

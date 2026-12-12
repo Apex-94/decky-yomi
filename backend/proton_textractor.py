@@ -27,12 +27,13 @@ import subprocess
 import tempfile
 import time
 import urllib.request
-import unicodedata
 import zipfile
 import zlib
 from typing import Any, Optional
 
 from backend.live_adapters import SocketPublisher
+from backend.text_source import boot_time
+from backend.dialogue import Consensus, dakuten_folded_bigram_containment
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +91,7 @@ _HTML_RT_RE = re.compile(r"<rt\b[^>]*>.*?</rt>", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9_-]{0,15}(?:[\s=][^<>]{0,48})?>")
 _BRACE_TAG_RE = re.compile(r"\{[^{}]{1,40}\}")
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
-_NON_CONTENT_RE = re.compile(r"[\s\u3000「」『』（）()【】\[\]、。.,!！?？…・―ー―:;\"'~～]+")
+
 
 def _clean_extracted_text(raw: str) -> str:
     """Generic multi-engine text sanitizer for live hook streams.
@@ -108,39 +109,24 @@ def _clean_extracted_text(raw: str) -> str:
     return text.replace("\u2028", "\n").strip()
 
 
-def _fold_dakuten(text: str) -> str:
-    """Normalize text for fuzzy OCR-to-hook matching by folding dakuten/handakuten.
-
-    Decomposes kana via Unicode NFD and strips combining voiced/semi-voiced
-    marks (U+3099, U+309A) along with punctuation/whitespace. This makes
-    MeikiOCR's #1 error mode (`時間か無い` vs `時間が無い`) match at 1.00
-    without ever affecting the exact hooked string returned to the user.
-    """
-    stripped = _NON_CONTENT_RE.sub("", text or "")
-    decomposed = unicodedata.normalize("NFD", stripped)
-    return "".join(ch for ch in decomposed if ch not in ("\u3099", "\u309a"))
+_RUBY_SPAN = re.compile(
+    r"<ruby>(?:<rb>)?([^<]+)(?:</rb>)?<rt>([^<]+)</rt></ruby>"
+    r"|\x02\x1c\x01?([^\x02]+)\x02\x1d\x01?([^\x02]+)\x02\x01", re.I
+)
 
 
-def dakuten_folded_bigram_containment(ocr_text: str, candidate_text: str) -> float:
-    """Return [0.0, 1.0] bigram containment between noisy OCR and a hook thread.
-
-    Containment (`|A & B| / min(|A|, |B|)`) is preferred over Jaccard because
-    OCR may miss a speaker nameplate or clip the end of a wrapped line while
-    still matching the visible dialogue thread strongly (~0.85–0.98 vs <0.10
-    for background/UI threads).
-    """
-    a = _fold_dakuten(ocr_text)
-    b = _fold_dakuten(candidate_text)
-    if not a or not b:
-        return 0.0
-    if len(a) < 2 or len(b) < 2:
-        return 1.0 if (a in b or b in a) else 0.0
-    bg_a = {a[i : i + 2] for i in range(len(a) - 1)}
-    bg_b = {b[i : i + 2] for i in range(len(b) - 1)}
-    denom = min(len(bg_a), len(bg_b))
-    if denom == 0:
-        return 0.0
-    return len(bg_a & bg_b) / denom
+def extract_ruby(raw, cleaned):
+    spans = []
+    for match in _RUBY_SPAN.finditer(raw):
+        base, reading, alt_reading, alt_base = match.groups()
+        base, reading = base or alt_base, reading or alt_reading
+        end = len(_clean_extracted_text(raw[:match.end()]))
+        start = end - len(base)
+        if start >= 0 and cleaned[start:end] == base:
+            spans.append(dict(start=start, end=end, reading=reading))
+        if len(spans) >= 128:
+            break
+    return spans
 
 
 class HookProfileStore:
@@ -252,6 +238,7 @@ class TextractorThread:
     thread_id: str
     hook_name: str
     last_text: str
+    ruby: list = field(default_factory=list)
     jp_hits: int = 0
     stutter_hits: int = 0
     updates: int = 0
@@ -769,6 +756,7 @@ class ProtonTextractorRunner:
         hook_code: str = "",
         prefer_backend: str = "auto",
         log: Any = None,
+        require_verification: bool = False,
     ):
         self.tools_dir = Path(tools_dir)
         self.publisher = SocketPublisher(socket_path)
@@ -786,12 +774,15 @@ class ProtonTextractorRunner:
         self.log = log or logger
 
         self.win_pid: Optional[int] = None
+        self.require_verification = require_verification
+        self.consensus = Consensus()
         self.threads: dict[str, TextractorThread] = {}
         self.active_thread_id: str = selected_thread_id
         self.speaker_thread_id: str = ""
         self.detected_engine: str = ""
         self.last_error: str = ""
         self._last_published_text: str = ""
+        self._published_at = 0.0
         # Rolling queue of `(advance_seq, monotonic_ts)` recorded when the player
         # presses Confirm/Advance (A / R1 / Enter), used for causal thread locking.
         self._advance_events: deque[tuple[int, float]] = deque(maxlen=16)
@@ -931,44 +922,50 @@ class ProtonTextractorRunner:
         staying quiet when idle are promoted automatically over HUD/preload
         threads without requiring OCR or manual thread selection.
         """
+        if self._running and self._last_published_text:
+            # Invalidate the old snapshot until the next emission. An advance
+            # can repeat the same sentence, so its occurrence ID must change.
+            self._clear_visible()
+            self.consensus.probable = ""
         self._advance_seq += 1
         self._advance_events.append((self._advance_seq, time.monotonic() if ts is None else ts))
         return self._advance_seq
 
     def select_thread(self, thread_id: str) -> None:
+        self.consensus = Consensus()
+        self.preferred_hook_name = ""
         self.selected_thread_id = thread_id
         self.active_thread_id = thread_id
+        if not thread_id:
+            self._clear_visible()
         th = self.threads.get(thread_id)
         if th and th.last_text.strip():
-            self.publisher.publish("visible", th.last_text)
-
-    def match_thread_with_ocr(self, ocr_text: str, min_containment: float = 0.55) -> Optional[str]:
-        """Fuzzy tie-breaker: lock the thread matching visible screen OCR text.
-
-        Uses dakuten-folded character-bigram containment so ~15-20% OCR errors
-        (e.g. `時間か無い` vs `時間が無い`) still match the true dialogue thread
-        at ~0.85-1.00 while rejecting hidden/UI/preload threads (<0.10).
-        Once locked, the exact hooked text from memory is published—never OCR.
-        """
-        if not ocr_text or not ocr_text.strip():
-            return None
-        best_id: Optional[str] = None
-        best_score = 0.0
-        for tid, th in self.threads.items():
-            if th.stutter_hits > 0 or not th.last_text.strip():
-                continue
-            sim = dakuten_folded_bigram_containment(ocr_text, th.last_text)
-            th.ocr_match_score = round(sim, 3)
-            if sim > best_score:
-                best_score = sim
-                best_id = tid
-        if best_id and best_score >= min_containment:
-            self.selected_thread_id = best_id
-            self.active_thread_id = best_id
-            th = self.threads[best_id]
             self._publish_visible(th.hook_name, th.last_text)
-            return best_id
-        return None
+
+    def candidates(self):
+        return {key: th.last_text for key, th in self.threads.items()
+                if not th.stutter_hits and th.jp_hits and th.last_text.strip()}
+
+    def match_thread_with_ocr(self, ocr_text: str, snapshot=None) -> Optional[str]:
+        if self.selected_thread_id:
+            return self.selected_thread_id
+        current = self.candidates()
+        if snapshot is not None:
+            # Ignore changing HUD threads without attributing the previous
+            # screen to a line that arrived during capture.
+            current = {key: text for key, text in current.items() if snapshot.get(key) == text}
+            if not current or (self.consensus.choice and self.consensus.choice not in current):
+                return None
+        for key, candidate in current.items():
+            self.threads[key].ocr_match_score = dakuten_folded_bigram_containment(ocr_text, candidate)
+        choice = self.consensus.observe(ocr_text, current)
+        if choice:
+            self.active_thread_id = choice
+            th = self.threads[choice]
+            self._publish_visible(th.hook_name, th.last_text)
+        elif self._last_published_text:
+            self._clear_visible()
+        return choice
 
     def _thread_rank_score(self, th: TextractorThread, now: float) -> float:
         """Compute composite universal rank for a candidate hook thread.
@@ -1066,6 +1063,7 @@ class ProtonTextractorRunner:
             th.last_text = cleaned
             th.last_updated_at = ts
 
+        th.ruby = extract_ruby(text, cleaned)
         th.updates += 1
         is_jp = bool(_JP_CHAR_RE.search(cleaned))
         if is_jp:
@@ -1086,6 +1084,7 @@ class ProtonTextractorRunner:
                 delta = ts - adv_ts
                 if 0.02 <= delta <= 0.60:
                     th.causal_burst_hits += 1
+                    th.matched_advance_ids.intersection_update(i for i, _ in self._advance_events)
                     th.matched_advance_ids.add(adv_id)
                     break
                 if delta > 0.60:
@@ -1103,10 +1102,25 @@ class ProtonTextractorRunner:
             self.selected_thread_id = thread_id
             self.active_thread_id = thread_id
 
+        if self.selected_thread_id or self.consensus.confirmed:
+            self._detect_speaker_pair(thread_id, th, ts)
         if self.selected_thread_id:
             if thread_id == self.selected_thread_id:
                 self._publish_visible(hook_name, cleaned)
             return
+
+        if self.consensus.confirmed:
+            if thread_id == self.consensus.confirmed:
+                if stuttered or not is_jp:
+                    self.consensus = Consensus()
+                    self._clear_visible()
+                else:
+                    self._publish_visible(hook_name, cleaned)
+            return
+        if self.consensus.probable and thread_id == self.consensus.probable:
+            if cleaned != self._last_published_text:
+                self.consensus.probable = ""
+                self._clear_visible()
 
         # Auto-select best clean Japanese thread (never let stuttered glyph hooks
         # or paired short speaker-nameplate threads hijack the dialogue body).
@@ -1152,14 +1166,27 @@ class ProtonTextractorRunner:
         ):
             self.active_thread_id = thread_id
             self._publish_visible(hook_name, cleaned)
+
+    def _clear_visible(self):
+        self._last_published_text = ""
+        self.publisher.publish("cleared")
+
     def _publish_visible(self, hook_name: str, text: str) -> None:
-        tag = "LunaHook" if self.backend_name == "lunahook" else "Textractor"
-        ok = self.publisher.publish("visible", text)
-        if not ok:
-            self.log.warning(f"[{tag}] Failed to publish line on {self.publisher.socket_path}")
-        elif text != self._last_published_text:
+        # The live host waits for OCR evidence or an explicit user choice.
+        if self.require_verification and not (self.selected_thread_id or self.consensus.choice == self.active_thread_id):
+            return
+        th = self.threads.get(self.active_thread_id)
+        speaker = self.threads.get(self.speaker_thread_id)
+        meta = {"source": self.backend_name, "utterance": str(self._advance_seq)}
+        if th and th.ruby:
+            meta["ruby"] = th.ruby
+        if th and speaker and speaker is not th and abs(th.last_updated_at - speaker.last_updated_at) <= 0.15:
+            meta["speaker"] = speaker.last_text[:128]
+        if self.publisher.publish("visible", text, **meta):
             self._last_published_text = text
-            self.log.info(f"[{tag}] Published ({hook_name}): {text[:48]!r}")
+            self._published_at = boot_time()
+        else:
+            self.log.warning("Failed to publish dialogue from %s", hook_name)
 
     async def _read_loop(self) -> None:
         assert self._proc and self._proc.stdout
@@ -1239,7 +1266,14 @@ class ProtonTextractorRunner:
                 if not self._running:
                     break
                 try:
-                    self.publisher.heartbeat()
+                    if self._last_published_text:
+                        # The helper can outlive a dialogue box or a suspend.
+                        lifetime = 3 if self.consensus.probable else 30
+                        if boot_time() - self._published_at >= lifetime:
+                            self._clear_visible()
+                            self.consensus.probable = ""
+                        else:
+                            self.publisher.heartbeat()
                 except Exception as exc:
                     self.log.warning(f"[{self.backend_name}] Heartbeat failed: {exc}")
         except asyncio.CancelledError:
@@ -1252,6 +1286,9 @@ class ProtonTextractorRunner:
             "detected_engine": self.detected_engine,
             "win_pid": self.win_pid,
             "active_thread_id": self.active_thread_id,
+            "selection": "manual" if self.selected_thread_id else self.consensus.state,
+            "verified": self.consensus.verified,
+            "offsets": self.consensus.offsets,
             "selected_thread_id": self.selected_thread_id,
             "speaker_thread_id": self.speaker_thread_id,
             "last_error": self.last_error,
@@ -1262,7 +1299,7 @@ class ProtonTextractorRunner:
                     "preview": th.last_text[:40],
                     "jp_hits": th.jp_hits,
                 }
-                for th in list(self.threads.values())[:12]
+                for th in self.threads.values()
             ],
         }
 

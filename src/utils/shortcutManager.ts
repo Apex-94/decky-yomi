@@ -302,7 +302,7 @@ class ShortcutManager {
       return;
     }
     try {
-      const res = await call<[], { success: boolean; buttons: string[] }>("get_hidraw_button_state");
+      const res = await call<[boolean], { success: boolean; buttons: string[] }>("get_hidraw_button_state", this.state.visible);
       if (res?.success && Array.isArray(res.buttons) && res.buttons.includes("B")) {
         this.pendingBRelease = true;
         if (this.releaseFallbackTimer) clearTimeout(this.releaseFallbackTimer);
@@ -366,9 +366,7 @@ class ShortcutManager {
       detailsOpen: false,
     });
 
-    // Give Gamescope/CEF a frame (~90ms) to paint without any overlay before PipeWire captures
-    await new Promise((r) => setTimeout(r, 90));
-
+    const hiddenAt = Date.now();
     // Show the loading indicator only after capture_screen (~230ms) has grabbed the clean frame
     const loadingRevealTimer = setTimeout(() => {
       if (this.state.loading) {
@@ -392,10 +390,10 @@ class ShortcutManager {
         }
       }
       if (!result) {
-        result = await call<[region: any], AnalysisResult>(
-          "capture_and_analyze",
-          region ?? null
-        );
+        // Allow Gamescope to paint without the overlay only when a screenshot is needed.
+        const delay = 90 - (Date.now() - hiddenAt);
+        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+        result = await call<[any, string], AnalysisResult>("capture_and_analyze", region ?? null, appId);
       }
       clearTimeout(loadingRevealTimer);
 
@@ -516,8 +514,8 @@ class ShortcutManager {
     if (this.currentTrigger === "none" && !this.state.visible) return;
 
     try {
-      const res = await call<[], { success: boolean; buttons: string[] }>(
-        "get_hidraw_button_state"
+      const res = await call<[boolean], { success: boolean; buttons: string[] }>(
+        "get_hidraw_button_state", this.state.visible
       );
       if (!res || !res.success) {
         this.hidrawActive = false;

@@ -105,6 +105,9 @@ export interface ProtonHookStatus {
   detected_engine?: string;
   win_pid: number | null;
   active_thread_id: string;
+  selection?: string;
+  verified?: number;
+  offsets?: Record<string, string>;
   selected_thread_id: string;
   last_error: string;
   threads: TextractorThreadInfo[];

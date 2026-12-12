@@ -2339,13 +2339,20 @@ class Plugin:
         return {"ok": False, "app_id": ""}
 
     @traced
-    async def capture_and_analyze(self, region: dict = None) -> dict:
+    async def capture_and_analyze(self, region: dict = None, app_id: str = "", calibrate: bool = False) -> dict:
         """
         The main OCR entry point called from the frontend.
         Captures screen → OCR → segments → looks up every word.
         """
+        source = self.live_source
+        if not source or app_id != source.app_id or region is not None:
+            source = None
+        runner = self.proton_runner if source else None
+        snapshot = runner.candidates() if runner and not runner.selected_thread_id else None
+        reference = source.entry if calibrate and source and source.current() else None
         if region is None:
-            region = self.get_configured_region()
+            # An explicit full frame keeps detected coordinates relative to the screen.
+            region = {} if reference else self.get_configured_region()
 
         # Step 1: Capture into a request-private file (optionally waiting for animation to settle)
         image_path = await self._capture_stable_frame(region)
@@ -2361,28 +2368,9 @@ class Plugin:
             if raw_text.startswith("ERROR"):
                 return {"error": raw_text}
 
-            # Automatic fuzzy OCR tie-breaker: if a Proton hooker is attached with
-            # 2+ unverified candidate threads, cross-check them against this live OCR
-            # read (dakuten-folded bigram containment) to lock the true dialogue thread.
-            runner = self.proton_runner
-            if (
-                runner is not None
-                and raw_text.strip()
-                and not runner.selected_thread_id
-                and len(runner.threads) >= 2
-            ):
-                matched = runner.match_thread_with_ocr(raw_text)
-                app_id = self.live_source.path.stem if self.live_source else ""
-                if matched and app_id:
-                    th = runner.threads.get(matched)
-                    self._hook_profile_store().save(
-                        app_id,
-                        exe_fingerprint=runner.exe_fingerprint,
-                        exe_name=runner.exe_name,
-                        thread_id=matched,
-                        hook_name=th.hook_name if th else "",
-                        speaker_thread_id=runner.speaker_thread_id,
-                    )
+            if (snapshot and runner is self.proton_runner and source is self.live_source
+                    and not runner.selected_thread_id):
+                runner.match_thread_with_ocr(raw_text, snapshot)
 
             result = await self.analyze_text(raw_text, published_path)
             if isinstance(reading, dict):
@@ -2392,13 +2380,13 @@ class Plugin:
         finally:
             self._cleanup_file(image_path)
 
-    async def get_hidraw_button_state(self) -> dict:
+    async def get_hidraw_button_state(self, overlay_open: bool = False) -> dict:
         """Return currently pressed controller buttons (including L4/R4/L5/R5)."""
         if getattr(self, "controller_monitor", None) and self.controller_monitor.running:
             buttons = list(self.controller_monitor.get_pressed_buttons())
             # Edge-triggered dialogue-advance signal for causal Proton thread correlation
             adv_now = any(b in ("A", "SOUTH", "R1") for b in buttons)
-            if adv_now and not self._prev_advance_pressed and self.proton_runner is not None:
+            if adv_now and not overlay_open and not self._prev_advance_pressed and self.proton_runner is not None:
                 self.proton_runner.record_advance_event()
             self._prev_advance_pressed = adv_now
             return {"success": True, "buttons": buttons}
@@ -3120,6 +3108,7 @@ class Plugin:
             preferred_hook_name=str(profile.get("hook_name") or "") if profile.get("manual") else "",
             hook_code=resolved_hook_code,
             log=decky.logger,
+            require_verification=True,
         )
         if await runner.start():
             self.proton_runner = runner
