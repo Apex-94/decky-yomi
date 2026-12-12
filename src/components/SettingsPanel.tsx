@@ -527,6 +527,63 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         </PanelSectionRow>
       </PanelSection>
 
+      <PanelSection title="OCR Accuracy">
+        <PanelSectionRow>
+          <ToggleField
+            label="Filter Game HUD & UI Noise"
+            description="Drop RPG status bars, HP/Gold counters, and button hints before word lookup"
+            checked={settings.enable_hud_filter !== false}
+            onChange={(v) => updateSetting("enable_hud_filter", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Remember Dialogue Area"
+            description="Auto mode learns where dialogue appears in each game. Turn off if text moves."
+            checked={!!settings.enable_roi_cache}
+            onChange={(v) => updateSetting("enable_roi_cache", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Fix Missing Voicing Marks"
+            description="Use the dictionary to restore marks like ゛ and ゜ in words."
+            checked={settings.enable_mecab_dakuten_fix !== false}
+            onChange={(v) => updateSetting("enable_mecab_dakuten_fix", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Show Suggested Corrections"
+            description="Choose a suggested change such as か to が. Select it again to undo."
+            checked={settings.enable_soft_hints !== false}
+            onChange={(v) => updateSetting("enable_soft_hints", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Retry Hard-to-Read Text"
+            description="Try MangaOCR when MeikiOCR is unsure. This can take several seconds."
+            checked={settings.auto_ocr_fallback !== false}
+            onChange={(v) => updateSetting("auto_ocr_fallback", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Wait for Stable Typewriter Text"
+            description="Sample two close frames so animated dialogue finishes printing before OCR"
+            checked={!!settings.stable_capture}
+            onChange={(v) => updateSetting("stable_capture", v)}
+          />
+        </PanelSectionRow>
+
+      </PanelSection>
+
       {/* ── Dictionary Display ── */}
       <PanelSection title="📖 Dictionary Display">
         <PanelSectionRow>
@@ -657,60 +714,6 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
 
       {/* ── Local AI & Memory (Experimental / Optional) ── */}
       <PanelSection title="🤖 Local AI & Memory">
-        <PanelSectionRow>
-          <ToggleField
-            label="Filter Game HUD & UI Noise"
-            description="Drop RPG status bars, HP/Gold counters, and button hints before word lookup"
-            checked={settings.enable_hud_filter !== false}
-            onChange={(v) => updateSetting("enable_hud_filter", v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Per-Game Auto Dialogue ROI Cache"
-            description="Learn and lock each game's dialogue box area in Auto mode for faster OCR"
-            checked={!!settings.enable_roi_cache}
-            onChange={(v) => updateSetting("enable_roi_cache", v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="MeCab & LM Dakuten Recovery"
-            description="Restore dropped voicing marks (゛/゜) using MeCab spans, native 2x crops, and N-gram LM"
-            checked={settings.enable_mecab_dakuten_fix !== false}
-            onChange={(v) => updateSetting("enable_mecab_dakuten_fix", v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Borderline Dakuten Soft-Hints"
-            description="Underline ambiguous characters so you can click to flip (e.g. か ↔ が)"
-            checked={settings.enable_soft_hints !== false}
-            onChange={(v) => updateSetting("enable_soft_hints", v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Confidence-Gated OCR Fallback"
-            description="Start fast with MeikiOCR and lazily escalate low-confidence crops to MangaOCR"
-            checked={settings.auto_ocr_fallback !== false}
-            onChange={(v) => updateSetting("auto_ocr_fallback", v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Wait for Stable Typewriter Text"
-            description="Sample two close frames so animated dialogue finishes printing before OCR"
-            checked={!!settings.stable_capture}
-            onChange={(v) => updateSetting("stable_capture", v)}
-          />
-        </PanelSectionRow>
-
         <PanelSectionRow>
           <SliderField
             label="AI CPU Thread Cap"

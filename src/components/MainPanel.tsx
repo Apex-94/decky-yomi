@@ -104,7 +104,6 @@ export const MainPanel: FC = () => {
     setActiveTab("read");
     try {
       const appId = String((Router as any)?.MainRunningApp?.appid ?? "");
-      shortcutManager.setActiveAppId(appId);
       const result = await call<[region: any, appId?: string], AnalysisResult>(
         "capture_and_analyze",
         region ?? null,
@@ -275,7 +274,10 @@ export const MainPanel: FC = () => {
           <DictionaryResults
             result={analysisResult}
             engineStatus={engineStatus}
-            onResultUpdate={(updated) => setAnalysisResult(updated)}
+            onResultUpdate={(updated) => {
+              setText((draft) => draft === analysisResult?.raw_text ? updated.raw_text : draft);
+              setAnalysisResult(updated);
+            }}
             onRetry={() => { void handleCapture(); }}
             onAdjustRegion={() => { void handleAdjustRegion(); }}
             onOpenSetup={() => setActiveTab(missingRequired ? "setup" : "settings")}

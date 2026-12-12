@@ -1,3 +1,4 @@
+import { Router } from "@decky/ui";
 import { call } from "@decky/api";
 import type { AnalysisResult, Settings } from "./types";
 
@@ -105,11 +106,6 @@ class ShortcutManager {
 
   private currentTrigger: string = "L4";
   private isRunning = false;
-  private activeAppId: string = "";
-
-  public setActiveAppId(appId: string): void {
-    this.activeAppId = appId || "";
-  }
 
   public updateResult(result: AnalysisResult): void {
     this.updateState({ result, error: null });
@@ -387,7 +383,7 @@ class ShortcutManager {
       const result = await call<[region: any, appId?: string], AnalysisResult>(
         "capture_and_analyze",
         region ?? null,
-        this.activeAppId
+        String((Router as any)?.MainRunningApp?.appid ?? "")
       );
       clearTimeout(loadingRevealTimer);
 

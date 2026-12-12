@@ -1,3 +1,4 @@
+import { flipOcrHint } from "../utils/ocrHints";
 import { surfaceReading } from "../utils/readings";
 import { useState, useEffect, FC } from "react";
 import {
@@ -196,34 +197,9 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
                     key={hIdx}
                     type="button"
                     onClick={async () => {
-                      const nextText =
-                        result.raw_text.slice(0, hint.start) +
-                        hint.replacement +
-                        result.raw_text.slice(hint.end);
                       try {
-                        const updated = await call<[string, string], AnalysisResult>(
-                          "analyze_text",
-                          nextText,
-                          result.image_path || ""
-                        );
-                        if (updated && !updated.error) {
-                          const delta = hint.replacement.length - (hint.end - hint.start);
-                          const nextHints: OcrHint[] = (result.soft_hints ?? []).map((h) => {
-                            if (h.start === hint.start && h.end === hint.end) {
-                              return {
-                                ...hint,
-                                original: hint.replacement,
-                                replacement: hint.original,
-                                end: hint.start + hint.replacement.length,
-                              };
-                            }
-                            if (h.start >= hint.end) {
-                              return { ...h, start: h.start + delta, end: h.end + delta };
-                            }
-                            return h;
-                          });
-                          onResultUpdate({ ...updated, soft_hints: nextHints });
-                        }
+                        const updated = await flipOcrHint(result, hint);
+                        if (updated) onResultUpdate(updated);
                       } catch {
                         // Keep existing results on transient error
                       }
@@ -238,7 +214,7 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
                       cursor: "pointer",
                     }}
                   >
-                    Flip {hint.original} ↔ {hint.replacement}
+                    Change {hint.original} to {hint.replacement}
                   </button>
                 ))}
               </div>

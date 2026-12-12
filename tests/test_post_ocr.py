@@ -200,6 +200,8 @@ class PostOcrTests(unittest.TestCase):
             plugin.config = {"enable_mecab_dakuten_fix": True, "auto_segment": True, "skip_particles": True}
             with patch.object(main, "morphological_tagger", _FakeMeCabTagger()), patch.object(main, "dictionary_engine", None):
                 res = asyncio.run(plugin.analyze_text("木製のウインドベルのようにさわつく。"))
+                manual = asyncio.run(plugin.analyze_text("木製のウインドベルのようにさわつく。", correct_ocr=False))
+            self.assertEqual(manual["raw_text"], "木製のウインドベルのようにさわつく。")
             self.assertEqual(res["raw_text"], "木製のウインドベルのようにざわつく。")
             self.assertEqual(len(res["ocr_fixes"]), 1)
             self.assertEqual(res["ocr_fixes"][0]["replacement"], "ざわつく")

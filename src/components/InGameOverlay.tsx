@@ -1,6 +1,7 @@
+import { flipOcrHint } from "../utils/ocrHints";
 import { surfaceReading } from "../utils/readings";
 import { FC, useState, useEffect, useRef, useCallback } from "react";
-import { findModuleChild, showModal, ModalRoot, Focusable, findSP, Router } from "@decky/ui";
+import { findModuleChild, showModal, ModalRoot, Focusable, findSP } from "@decky/ui";
 import type { ShowModalResult } from "@decky/ui";
 import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
@@ -244,8 +245,6 @@ const OverlayResultsCard: FC = () => {
   const detailSenseRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useEffect(() => {
-    const appId = String((Router as any)?.MainRunningApp?.appid ?? "");
-    if (appId) shortcutManager.setActiveAppId(appId);
     return shortcutManager.subscribe((newState) => {
       setState(newState);
       if (newState.result?.words.length && newState.result !== lastResult.current) {
@@ -319,32 +318,9 @@ const OverlayResultsCard: FC = () => {
     const cur = state.result;
     if (!cur?.raw_text) return;
     shortcutManager.resetAutoDismiss();
-    const nextText =
-      cur.raw_text.slice(0, hint.start) + hint.replacement + cur.raw_text.slice(hint.end);
     try {
-      const updated = await call<[string, string], AnalysisResult>(
-        "analyze_text",
-        nextText,
-        cur.image_path || ""
-      );
-      if (updated && !updated.error) {
-        const delta = hint.replacement.length - (hint.end - hint.start);
-        const nextHints: OcrHint[] = (cur.soft_hints ?? []).map((h) => {
-          if (h.start === hint.start && h.end === hint.end) {
-            return {
-              ...hint,
-              original: hint.replacement,
-              replacement: hint.original,
-              end: hint.start + hint.replacement.length,
-            };
-          }
-          if (h.start >= hint.end) {
-            return { ...h, start: h.start + delta, end: h.end + delta };
-          }
-          return h;
-        });
-        shortcutManager.updateResult({ ...updated, soft_hints: nextHints });
-      }
+      const updated = await flipOcrHint(cur, hint);
+      if (updated && shortcutManager.getState().result === cur) shortcutManager.updateResult(updated);
     } catch {
       // Keep current overlay result on transient error
     }
@@ -682,7 +658,7 @@ const OverlayResultsCard: FC = () => {
                         cursor: "pointer",
                       }}
                     >
-                      Flip {hint.original} ↔ {hint.replacement}
+                      Change {hint.original} to {hint.replacement}
                     </button>
                   ))}
                 </div>
@@ -1214,8 +1190,6 @@ export const InGameOverlay: FC = () => {
   const [modalActive, setModalActive] = useState<boolean>(false);
 
   useEffect(() => {
-    const appId = String((Router as any)?.MainRunningApp?.appid ?? "");
-    if (appId) shortcutManager.setActiveAppId(appId);
     return shortcutManager.subscribe((newState) => {
       setState(newState);
     });
