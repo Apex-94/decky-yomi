@@ -224,6 +224,7 @@ export function installLoader({ call, ownerChanged, trace }) {
           addRoute(path, component, props) { routes.set(path, { component, props }); renderRoute(); },
           removeRoute(path) { routes.delete(path); if (activeRoute === path) { activeRoute = null; } renderRoute(); },
         },
+        useQuickAccessVisible: () => false,
         toaster: {
           toast({ title, body, duration }) {
             const toast = document.querySelector("#toast");

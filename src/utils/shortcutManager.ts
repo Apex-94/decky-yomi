@@ -1,5 +1,24 @@
+import { Router } from "@decky/ui";
 import { call } from "@decky/api";
 import type { AnalysisResult, Settings } from "./types";
+
+export function runningAppId(): string {
+  const id = Router?.MainRunningApp?.appid;
+  return id ? String(id) : "";
+}
+
+export function captureMethod(settings: Settings, appId: string): "live" | "ocr" {
+  return appId && (settings.live_dialogue_app_id === appId || settings.live_capture_apps?.includes(appId))
+    ? "live" : "ocr";
+}
+
+export function tagDialogue(result: AnalysisResult): AnalysisResult {
+  const app = Router?.MainRunningApp;
+  if (app && result.dialogue && String(app.appid) === result.dialogue.app_id) {
+    result.dialogue.game = app.display_name;
+  }
+  return result;
+}
 
 export interface RegionPreview {
   visible: boolean;
@@ -102,6 +121,13 @@ class ShortcutManager {
     detailsOpen: false,
     regionPreview: { visible: false, x: 0, y: 70, w: 100, h: 30, pinned: false },
   };
+
+  // Menu navigation must not invalidate the game's current dialogue.
+  private quickAccessVisible = false;
+
+  public setQuickAccessVisible(visible: boolean): void {
+    this.quickAccessVisible = visible;
+  }
 
   private currentTrigger: string = "L4";
   private isRunning = false;
@@ -296,7 +322,7 @@ class ShortcutManager {
       return;
     }
     try {
-      const res = await call<[], { success: boolean; buttons: string[] }>("get_hidraw_button_state");
+      const res = await call<[boolean], { success: boolean; buttons: string[] }>("get_hidraw_button_state", this.state.visible || this.quickAccessVisible);
       if (res?.success && Array.isArray(res.buttons) && res.buttons.includes("B")) {
         this.pendingBRelease = true;
         if (this.releaseFallbackTimer) clearTimeout(this.releaseFallbackTimer);
@@ -354,15 +380,13 @@ class ShortcutManager {
       visible: false,
       holding: false,
       loading: true,
-      loadingMessage: "Capturing screen...",
+      loadingMessage: "Reading dialogue...",
       error: null,
       result: null,
       detailsOpen: false,
     });
 
-    // Give Gamescope/CEF a frame (~90ms) to paint without any overlay before PipeWire captures
-    await new Promise((r) => setTimeout(r, 90));
-
+    const hiddenAt = Date.now();
     // Show the loading indicator only after capture_screen (~230ms) has grabbed the clean frame
     const loadingRevealTimer = setTimeout(() => {
       if (this.state.loading) {
@@ -374,10 +398,17 @@ class ShortcutManager {
     }, 450);
 
     try {
-      const result = await call<[region: any], AnalysisResult>(
-        "capture_and_analyze",
-        region ?? null
-      );
+      const appId = runningAppId();
+      const live = !region && appId && captureMethod(await call<[], Settings>("get_settings"), appId) === "live";
+      let result: AnalysisResult;
+      if (live) {
+        result = tagDialogue(await call<[string], AnalysisResult>("capture_live_dialogue", appId));
+      } else {
+        // Allow Gamescope to paint without the overlay only when a screenshot is needed.
+        const delay = 90 - (Date.now() - hiddenAt);
+        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+        result = await call<[any, string], AnalysisResult>("capture_and_analyze", region ?? null, appId);
+      }
       clearTimeout(loadingRevealTimer);
 
       if (result.error) {
@@ -497,8 +528,8 @@ class ShortcutManager {
     if (this.currentTrigger === "none" && !this.state.visible) return;
 
     try {
-      const res = await call<[], { success: boolean; buttons: string[] }>(
-        "get_hidraw_button_state"
+      const res = await call<[boolean], { success: boolean; buttons: string[] }>(
+        "get_hidraw_button_state", this.state.visible || this.quickAccessVisible
       );
       if (!res || !res.success) {
         this.hidrawActive = false;

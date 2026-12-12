@@ -49,10 +49,10 @@ export const VocabList: FC = () => {
     }
   };
 
-  const handleExport = async (spreadsheetSafe: boolean = false) => {
+  const handleExport = async (spreadsheetSafe: boolean = false, examples = false) => {
     setExporting(true);
     try {
-      const path = await call<[boolean], string>("export_vocab_csv", spreadsheetSafe);
+      const path = examples ? await call<[], string>("export_dialogue_examples") : await call<[boolean], string>("export_vocab_csv", spreadsheetSafe);
       setExportPath(path);
       try {
         toaster.toast({
@@ -95,6 +95,13 @@ export const VocabList: FC = () => {
           </ButtonItem>
         </PanelSectionRow>
 
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={exporting || totalCount === 0}
+            description="One row per saved dialogue example. Copy any exported PNG files into Anki’s collection.media folder."
+            onClick={() => handleExport(false, true)}>
+            Export dialogue examples for Anki
+          </ButtonItem>
+        </PanelSectionRow>
         {exportPath && (
           <PanelSectionRow>
             <div

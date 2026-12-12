@@ -35,5 +35,8 @@ test_runs/
 installer-tmp/
 installer-venv/
 
+# Local compiled helper outputs (built on demand or in CI releases)
+/backend/bin/
+
 # Local development notes
 /JAPANESE_PARITY_NOTES.md

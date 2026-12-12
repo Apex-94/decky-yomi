@@ -8,8 +8,8 @@ import {
   DialogButton,
 } from "@decky/ui";
 import { call, trace } from "../utils/diagnostics";
-import { toaster } from "@decky/api";
-import { resolveRegionBox, shortcutManager } from "../utils/shortcutManager";
+import { toaster, useQuickAccessVisible } from "@decky/api";
+import { captureMethod, resolveRegionBox, runningAppId, shortcutManager, tagDialogue } from "../utils/shortcutManager";
 import { OCRPanel } from "./OCRPanel";
 import { DictionaryResults } from "./DictionaryResults";
 import { VocabList } from "./VocabList";
@@ -27,6 +27,11 @@ const TAB_LABELS: Record<Tab, string> = {
 };
 
 export const MainPanel: FC = () => {
+  const quickAccessVisible = useQuickAccessVisible();
+  useEffect(() => {
+    shortcutManager.setQuickAccessVisible(quickAccessVisible);
+    return () => shortcutManager.setQuickAccessVisible(false);
+  }, [quickAccessVisible]);
   const [activeTab, setActiveTab] = useState<Tab>("read");
   const [analysisResult, setAnalysisResult] = useState<AnalysisResult | null>(null);
   const [text, setText] = useState("");
@@ -51,7 +56,7 @@ export const MainPanel: FC = () => {
         }
         if (!didInitialSetupCheck.current) {
           didInitialSetupCheck.current = true;
-          if (!status.ocr || !status.segmentation || !status.dictionary) {
+          if (!status.segmentation || !status.dictionary) {
             setActiveTab("setup");
           }
         }
@@ -98,14 +103,17 @@ export const MainPanel: FC = () => {
     }
   };
 
-  const handleCapture = async (region?: any) => {
+  const handleCapture = async (region?: any, mode?: "ocr" | "live" | "frame" | "calibrate") => {
     setLoading(true);
     setActiveTab("read");
     try {
-      const result = await call<[region: any], AnalysisResult>(
-        "capture_and_analyze",
-        region ?? null
-      );
+      const appId = runningAppId();
+      const action = mode ?? (region ? "ocr" : captureMethod(await call<[], Settings>("get_settings"), appId));
+      const result = action === "live" || action === "frame"
+        ? tagDialogue(await call<[string, boolean, boolean], AnalysisResult>(
+            "capture_live_dialogue", appId, false, action === "frame"))
+        : await call<[any, string, boolean], AnalysisResult>(
+            "capture_and_analyze", region ?? null, appId, action === "calibrate");
       setAnalysisResult(result);
       if (result.raw_text) setText(result.raw_text);
       if (!result.error) {
@@ -210,7 +218,7 @@ export const MainPanel: FC = () => {
               }}
             >
               ⚠️ {manualLookupReady
-                ? "OCR engine not installed yet. Manual text lookup is ready in Read."
+                ? "Live Dialogue and manual lookup are available. Install OCR only for screen capture."
                 : "Required engines are not downloaded yet."}
               <div style={{ marginTop: "6px" }}>
                 <ButtonItem layout="below" onClick={() => setActiveTab("setup")}>
@@ -258,6 +266,7 @@ export const MainPanel: FC = () => {
         <>
           <OCRPanel
             text={text}
+            speakerToRestore={text === analysisResult?.raw_text ? analysisResult.ocr_speaker : undefined}
             setText={setText}
             onCapture={handleCapture}
             loading={loading}
@@ -284,7 +293,7 @@ export const MainPanel: FC = () => {
           engineStatus={engineStatus}
           onInstalled={refreshEngineStatus}
           onPreviewRegion={() => { void handlePreviewRegion(); }}
-          onTestCapture={() => { void handleCapture(); }}
+          onTestCapture={() => { void handleCapture(undefined, "ocr"); }}
         />
       )}
 
@@ -294,7 +303,7 @@ export const MainPanel: FC = () => {
           engineStatus={engineStatus}
           onInstalled={refreshEngineStatus}
           onPreviewRegion={() => { void handlePreviewRegion(); }}
-          onTestCapture={() => { void handleCapture(); }}
+          onTestCapture={() => { void handleCapture(undefined, "ocr"); }}
         />
       )}
     </div>

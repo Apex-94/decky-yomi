@@ -4,6 +4,9 @@
 
 /** A single morpheme/word from MeCab segmentation */
 export interface WordInfo {
+  hint?: string;
+  encounters?: number;
+  game_reading?: string;
   surface: string;
   reading: string;
   lemma: string;
@@ -63,8 +66,25 @@ export interface WordResult {
   grammar?: GrammarInfo;
 }
 
+export interface DialogueContext {
+  app_id: string;
+  id: string;
+  speaker: string;
+  previous: string;
+  source: string;
+  mine: boolean;
+  frame?: boolean;
+  game?: string;
+  encounters?: number;
+}
+
 /** Full pipeline result from capture_and_analyze */
 export interface AnalysisResult {
+  available?: boolean;
+  dialogue?: DialogueContext;
+  pair?: { id: string; app_id: string; expected: string };
+  text_source?: "live";
+  ocr_speaker?: string;
   raw_text: string;
   words: WordResult[];
   image_path: string;
@@ -72,8 +92,97 @@ export interface AnalysisResult {
   error?: string;
 }
 
+export interface DetectedGameEngine {
+  app_id: string;
+  running: boolean;
+  engine: string;
+  engine_detail: string;
+  providers?: string[];
+  game_pid: number;
+  game_dir: string;
+  exe_path: string;
+  compat_data_path: string;
+  hook_supported: boolean;
+  hook_installed: boolean;
+  hook_path: string;
+  needs_restart: boolean;
+  anti_cheat_detected?: string;
+}
+
+export interface TextractorThreadInfo {
+  thread_id: string;
+  hook_name: string;
+  preview: string;
+  jp_hits: number;
+  label?: string;
+  screen_similarity?: number | null;
+  rank?: number;
+}
+
+export interface ProtonHookStatus {
+  running: boolean;
+  backend?: string;
+  detected_engine?: string;
+  win_pid: number | null;
+  active_thread_id: string;
+  active_label?: string;
+  confidence?: string;
+  selection?: string;
+  verified?: number;
+  last_verification?: string;
+  offsets?: Record<string, string>;
+  selected_thread_id: string;
+  last_error: string;
+  threads: TextractorThreadInfo[];
+}
+
+export interface LunaHookInstallPlan {
+  dest_dir: string;
+  cli_source: "local_compile" | "local_prebuilt" | "github_release_asset";
+  needs_cli_download: boolean;
+  has_checksums?: boolean;
+  dll_files: string[];
+  dll_urls: string[];
+  cli_files: string[];
+  cli_urls: string[];
+}
+
+export interface LiveDialogueStatus {
+  enabled: boolean;
+  app_id: string;
+  connected: boolean;
+  has_line: boolean;
+  source?: string;
+  age?: number | null;
+  calibration?: { samples: number; confusions: [string,number][]; region: number[] | null };
+  socket_path: string;
+  bridge_port: number;
+  needs_restart?: boolean;
+  textractor_installed?: boolean;
+  lunahook_installed?: boolean;
+  proton_status?: ProtonHookStatus | null;
+  engine_info?: DetectedGameEngine | null;
+}
+
+export interface LiveDialogueHistoryItem {
+  id?: string;
+  speaker?: string;
+  text: string;
+  ts: number;
+}
+
+export interface LiveDialogueHistoryResponse {
+  app_id: string;
+  lines: LiveDialogueHistoryItem[];
+}
+
 /** Plugin settings */
 export interface Settings {
+  live_dialogue_app_id?: string;
+  live_capture_apps?: string[];
+  live_reading_mode?: "immersion" | "assisted" | "study" | "review";
+  live_mining_context?: boolean;
+  textractor_hook_codes?: Record<string, string>;
   ocr_mode: "fullscreen" | "bottom_30" | "bottom_40" | "center" | "custom" | "region" | "auto";
   custom_region_x?: number;
   custom_region_y?: number;

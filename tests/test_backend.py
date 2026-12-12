@@ -598,7 +598,8 @@ for line in sys.stdin:
         shutil.copy2(os.path.join(PLUGIN_DIR, "scripts", "deploy.sh"), os.path.join(fake_repo, "scripts", "deploy.sh"))
         shutil.copy2(os.path.join(PLUGIN_DIR, "defaults", "config.json"), os.path.join(fake_repo, "defaults", "config.json"))
         shutil.copy2(os.path.join(PLUGIN_DIR, "assets", "icon.png"), os.path.join(fake_repo, "assets", "icon.png"))
-        for bfile in ("__init__.py", "japanese.py", "grammar.py", "local_ai.py", "engine_worker.py", "controller_monitor.py", "install_deps.sh", "requirements.txt", "requirements-input.txt"):
+        for bfile in ("__init__.py", "japanese.py", "grammar.py", "local_ai.py", "engine_worker.py", "controller_monitor.py",
+                      "DeckyYomi.js", "rpgmaker.py", "ocr_layout.py", "install_deps.sh", "requirements.txt", "requirements-input.txt"):
             shutil.copy2(os.path.join(PLUGIN_DIR, "backend", bfile), os.path.join(fake_repo, "backend", bfile))
         with open(os.path.join(fake_repo, "dist", "index.js"), "w", encoding="utf-8") as f:
             f.write("// stub bundle\n")
@@ -617,6 +618,7 @@ for line in sys.stdin:
         for rel in (
             "plugin.json", "package.json", "LICENSE", "README.md", "main.py",
             "dist/index.js", "defaults/config.json", "assets/icon.png",
+            "backend/DeckyYomi.js", "backend/rpgmaker.py", "backend/ocr_layout.py",
             "backend/japanese.py", "backend/engine_worker.py", "backend/requirements.txt", "backend/requirements-input.txt",
         ):
             self.assertTrue(os.path.isfile(os.path.join(target_plugin, rel)), f"Missing deployed file: {rel}")

@@ -1,3 +1,4 @@
+import { CaptureMethod } from "./CaptureMethod";
 import { useEffect, useState, FC } from "react";
 import {
   PanelSection,
@@ -13,8 +14,15 @@ import {
 import { call } from "../utils/diagnostics";
 import { openFilePicker, FileSelectionType, toaster } from "@decky/api";
 import { DownloadManager } from "./DownloadManager";
-import { shortcutManager, resolveRegionBox } from "../utils/shortcutManager";
-import type { AIStatus, CustomDictInfo, EngineStatus, Settings } from "../utils/types";
+import { shortcutManager, resolveRegionBox, runningAppId } from "../utils/shortcutManager";
+import type {
+  AIStatus,
+  CustomDictInfo,
+  EngineStatus,
+  LiveDialogueStatus,
+  LunaHookInstallPlan,
+  Settings,
+} from "../utils/types";
 
 interface SettingsPanelProps {
   engineStatus?: EngineStatus | null;
@@ -50,11 +58,96 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
       .catch(() => {});
   };
 
+  const [liveStatus, setLiveStatus] = useState<LiveDialogueStatus | null>(null);
+  const [installingTextractor, setInstallingTextractor] = useState(false);
+  const [pendingLunaPlan, setPendingLunaPlan] = useState<LunaHookInstallPlan | null>(null);
+  const [attachingHook, setAttachingHook] = useState(false);
+  const [adapterMessage, setAdapterMessage] = useState("");
+  const [changingAdapter, setChangingAdapter] = useState(false);
+  const [hookCodeDraft, setHookCodeDraft] = useState("");
+
+  const refreshLiveStatus = async () => {
+    try {
+      const status = await call<[appId: string], LiveDialogueStatus>(
+        "get_live_dialogue_status",
+        runningAppId()
+      );
+      setLiveStatus(status);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleRequestLunaHookPlan = async () => {
+    try {
+      const plan = await call<[], LunaHookInstallPlan>("get_lunahook_install_plan");
+      if (plan.needs_cli_download && plan.has_checksums === false) {
+        setImportStatus("This build lacks helper checksums. Install the release ZIP or use local mingw-w64 compilers.");
+        return;
+      }
+      setPendingLunaPlan(plan);
+    } catch (e) {
+      setImportStatus("Failed to inspect LunaHook install plan: " + String(e));
+    }
+  };
+
+  const handleConfirmInstallLunaHook = async () => {
+    setInstallingTextractor(true);
+    try {
+      const res = await call<[confirmDownload: boolean], { installed?: boolean; requires_confirmation?: boolean; warning?: string }>(
+        "install_lunahook",
+        true
+      );
+      if (res?.warning) {
+        setImportStatus("LunaHook installed with warning: " + res.warning);
+      } else if (res?.installed) {
+        setPendingLunaPlan(null);
+        setImportStatus("✅ LunaHook installed. Use Attach Hook when ready on single-player Proton games.");
+      }
+      await refreshLiveStatus();
+    } catch (e) {
+      setImportStatus("Failed to install LunaHook: " + String(e));
+    }
+    setInstallingTextractor(false);
+  };
+
+  const handleAttachProtonHook = async () => {
+    setAttachingHook(true);
+    try {
+      const res = await call<[appId: string], { ok?: boolean; error?: string }>(
+        "attach_proton_hook",
+        runningAppId()
+      );
+      if (res?.ok) {
+        setImportStatus("🪝 Attached Proton hook to game process.");
+      } else if (res?.error) {
+        setImportStatus("⚠️ " + res.error);
+      }
+      await refreshLiveStatus();
+    } catch (e) {
+      setImportStatus("Failed to attach Proton hook: " + String(e));
+    }
+    setAttachingHook(false);
+  };
+
+  const handleDetachProtonHook = async () => {
+    setAttachingHook(true);
+    try {
+      await call<[], { ok?: boolean }>("detach_proton_hook");
+      setImportStatus("🔌 Detached Proton hook from game process.");
+      await refreshLiveStatus();
+    } catch (e) {
+      setImportStatus("Failed to detach Proton hook: " + String(e));
+    }
+    setAttachingHook(false);
+  };
+
   const refreshAiStatus = () => {
     call<[], AIStatus>("get_ai_status")
       .then(setAiStatus)
       .catch(() => {});
     refreshCustomDicts();
+    refreshLiveStatus();
   };
 
   useEffect(() => {
@@ -72,6 +165,8 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         setSlmEndpointDraft(loaded.ai_slm_endpoint ?? "");
         setSlmModelDraft(loaded.ai_slm_model ?? "");
         setSlmApiKeyDraft("");
+        const currentApp = runningAppId();
+        setHookCodeDraft((loaded.textractor_hook_codes && currentApp && loaded.textractor_hook_codes[currentApp]) || "");
       })
       .catch((e) => {
         settled = true;
@@ -302,6 +397,10 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
     );
   }
 
+  const appId = runningAppId();
+  const engine = liveStatus?.engine_info;
+  const canUseProton = !!appId && engine?.app_id === appId && !engine.anti_cheat_detected &&
+    (engine.providers?.includes("lunahook") ?? engine.engine === "proton_win32");
   return (
     <>
       {/* ── Hardware Controls & Shortcuts ── */}
@@ -325,6 +424,327 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
             }}
           />
         </PanelSectionRow>
+      </PanelSection>
+
+      <PanelSection title="Live dialogue">
+        <CaptureMethod settings={settings} disabled={saving} onChange={updated => {
+          setSettings(updated);
+          void refreshLiveStatus();
+        }} />
+        {engine?.app_id === appId && engine?.providers?.includes("rpgmaker_plugin") && (
+          <>
+            <PanelSectionRow>
+              <ButtonItem layout="below"
+                description={engine.hook_installed
+                  ? "Removes the Yomi plugin and its registration. Restart the game to finish."
+                  : "Adds DeckyYomi.js and registers it in the game’s js/plugins.js. Restart to send visible messages to Yomi. Remove it here before disabling the stream."}
+                disabled={changingAdapter || (!engine.hook_installed && (!liveStatus?.enabled || liveStatus.bridge_port !== 8767))}
+                onClick={async () => {
+                  setChangingAdapter(true);
+                  const install = !engine.hook_installed;
+                  try {
+                    const result = await call<[string, boolean], {ok: boolean; error?: string}>(
+                      "set_rpgmaker_adapter", appId, install);
+                    setAdapterMessage(result.ok ? (install ? "Installed. Restart the game to begin." : "Removed. Restart the game to finish.") : result.error || "Could not update adapter.");
+                    await refreshLiveStatus();
+                  } catch (error) { setAdapterMessage(String(error)); }
+                  finally { setChangingAdapter(false); }
+                }}>
+                {engine.hook_installed ? "Remove RPG Maker dialogue plugin" : "Install RPG Maker dialogue plugin"}
+              </ButtonItem>
+            </PanelSectionRow>
+            {adapterMessage && <PanelSectionRow><small>{adapterMessage}</small></PanelSectionRow>}
+          </>
+        )}
+        {liveStatus?.enabled && (
+          <>
+            <PanelSectionRow>
+              <DropdownItem label="Reading assistance"
+                description="Hints use your last 50 prepared lines and saved vocabulary."
+                rgOptions={[
+                  { label: "Immersion", data: "immersion" },
+                  { label: "Assisted · new and revisited words", data: "assisted" },
+                  { label: "Study · encounter counts", data: "study" },
+                  { label: "Review · saved vocabulary", data: "review" },
+                ]}
+                selectedOption={settings.live_reading_mode || "immersion"}
+                onChange={(opt) => updateSetting("live_reading_mode", opt.data)} />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField label="Save dialogue examples"
+                description="Keep the speaker, previous line and encounter count when saving a word. Save the same word again to add another example. Screenshots require a separate read."
+                checked={!!settings.live_mining_context}
+                onChange={(value) => updateSetting("live_mining_context", value)} />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <div style={{fontSize: "12px", lineHeight: 1.5}}>
+                {liveStatus.source || "Waiting for live dialogue"}
+                {liveStatus.age != null && <div>Line changed {liveStatus.age}s ago at refresh</div>}
+                {liveStatus.proton_status && <>
+                  <div>Selection · {liveStatus.proton_status.selection} · {liveStatus.proton_status.verified || 0} OCR matches</div>
+                  {liveStatus.proton_status.last_verification && (
+                    <div>Last OCR check · {liveStatus.proton_status.last_verification}</div>
+                  )}
+                  {liveStatus.proton_status.active_label && <div>
+                    Thread {liveStatus.proton_status.active_label} · {liveStatus.proton_status.selection === "manual"
+                      ? "chosen manually" : liveStatus.proton_status.confidence}
+                  </div>}
+                  {!liveStatus.proton_status.active_label && (
+                    <div>For the current sentence, choose the matching text under Dialogue thread.</div>
+                  )}
+                </>}
+                {!!liveStatus.calibration?.samples && <div>
+                  {liveStatus.calibration.samples} confirmed pairs · {liveStatus.calibration.confusions.map(([pair,n]) => pair + " ×" + n).join(", ")}
+                  {liveStatus.calibration.region && <div>Frequent region (x, y, width, height) · {liveStatus.calibration.region.join(", ")}%</div>}
+                </div>}
+              </div>
+            </PanelSectionRow>
+          </>
+        )}
+        {liveStatus?.calibration?.region && liveStatus.calibration.samples >= 2 && (
+          <PanelSectionRow>
+            <ButtonItem layout="below" description="Replaces your custom OCR crop for all games."
+              onClick={() => {
+                const [x,y,w,h] = liveStatus.calibration!.region!;
+                return updateSettingsBatch({ocr_mode: "custom", custom_region_x: Math.max(0, Math.min(x,100-w)),
+                  custom_region_y: Math.max(0, Math.min(y,100-h)), custom_region_w: w, custom_region_h: h});
+              }}>
+              Use suggested region as custom crop
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+        {liveStatus?.engine_info?.running && (
+          <PanelSectionRow>
+            <div style={{ fontSize: "11px", color: "#8ab4f8", lineHeight: 1.4, padding: "2px 0" }}>
+              🎮 Engine: <strong>{liveStatus.engine_info.engine_detail}</strong>
+              {liveStatus.engine_info.game_pid > 0 && ` (PID ${liveStatus.engine_info.game_pid})`}
+            </div>
+          </PanelSectionRow>
+        )}
+        {liveStatus?.enabled && (
+          <PanelSectionRow>
+            <div style={{ fontSize: "11px", color: "#9aa0a6", lineHeight: 1.45, padding: "4px 0" }}>
+              <div>
+                {liveStatus.connected
+                  ? liveStatus.has_line
+                    ? `🟢 Adapter connected (App ${liveStatus.app_id}) — line ready`
+                    : `🟡 Adapter connected (App ${liveStatus.app_id}) — waiting for line`
+                  : `⚪ Waiting for adapter (App ${liveStatus.app_id})`}
+              </div>
+              {liveStatus.engine_info?.engine === "renpy" && liveStatus.engine_info.hook_installed && (
+                <div>
+                  {liveStatus.needs_restart
+                    ? "🔁 Ren'Py hook installed — restart game (or Shift+R) once to load it"
+                    : "✅ Ren'Py hook installed"}
+                </div>
+              )}
+              {liveStatus.proton_status && (() => {
+                const hookName = liveStatus.proton_status.backend === "lunahook" ? "LunaHook" : "Textractor";
+                const engSuffix = liveStatus.proton_status.detected_engine ? ` (${liveStatus.proton_status.detected_engine})` : "";
+                return (
+                  <div>
+                    {liveStatus.proton_status.running
+                      ? liveStatus.proton_status.threads.length > 0
+                        ? `🪝 ${hookName}${engSuffix} attached (Win PID ${liveStatus.proton_status.win_pid ?? "?"}) — ${liveStatus.proton_status.threads.length} thread(s)`
+                        : `🪝 ${hookName}${engSuffix} attached (Win PID ${liveStatus.proton_status.win_pid ?? "?"}) — 0 text threads yet (advance dialogue, add H-code, or use OCR)`
+                      : `⚠️ ${hookName} stopped${liveStatus.proton_status.last_error ? `: ${liveStatus.proton_status.last_error}` : ""}`}
+                  </div>
+                );
+              })()}
+              {liveStatus.bridge_port > 0 && (
+                <div>Bridge: <code>http://127.0.0.1:{liveStatus.bridge_port}/push</code> / <code>/ws</code></div>
+              )}
+              <div>Socket: <code>{liveStatus.socket_path}</code></div>
+            </div>
+          </PanelSectionRow>
+        )}
+        {liveStatus?.engine_info?.anti_cheat_detected && (
+          <PanelSectionRow>
+            <div style={{ fontSize: "11px", color: "#ff9b9b", lineHeight: 1.4, padding: "2px 0" }}>
+              🛡️ {liveStatus.engine_info.anti_cheat_detected} detected — process hooking is disabled to protect your account. Use OCR instead.
+            </div>
+          </PanelSectionRow>
+        )}
+        {liveStatus && canUseProton && !liveStatus.lunahook_installed && !pendingLunaPlan && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              onClick={handleRequestLunaHookPlan}
+              disabled={installingTextractor}
+            >
+              {installingTextractor
+                ? "⏳ Downloading LunaHook..."
+                : liveStatus.textractor_installed
+                  ? "⬆️ Upgrade Proton Hook to LunaHook (250+ engines)"
+                  : "⬇️ Install LunaHook Proton Hook (~5 MB)"}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+        {pendingLunaPlan && (
+          <>
+            <PanelSectionRow>
+              <div
+                style={{
+                  fontSize: "11px",
+                  lineHeight: 1.45,
+                  padding: "8px 10px",
+                  borderRadius: "6px",
+                  background: "rgba(255, 255, 255, 0.06)",
+                  border: pendingLunaPlan.needs_cli_download
+                    ? "1px solid rgba(255, 193, 7, 0.55)"
+                    : "1px solid rgba(88, 166, 255, 0.45)",
+                }}
+              >
+                <div style={{ fontWeight: "bold", marginBottom: "4px" }}>
+                  📦 Confirm LunaHook External Downloads
+                </div>
+                <div>
+                  • DLLs (<code>LunaHost/LunaHook x86 &amp; x64</code>) from{" "}
+                  <code>github.com/HIllya51/LunaTranslator</code>
+                </div>
+                {pendingLunaPlan.needs_cli_download ? (
+                  <div style={{ color: "#ffd166", marginTop: "4px" }}>
+                    ⚠️ No local <code>mingw-w64</code> compiler found. Prebuilt CI binaries{" "}
+                    (<code>{pendingLunaPlan.cli_files.join(", ")}</code>) will also be downloaded from{" "}
+                    <code>github.com/Apex-94/decky-yomi/releases</code>.
+                  </div>
+                ) : (
+                  <div style={{ marginTop: "4px" }}>
+                    • CLI helpers (<code>{pendingLunaPlan.cli_files.join(", ")}</code>) will be built locally from{" "}
+                    <code>backend/lunahook_cli.c</code>.
+                  </div>
+                )}
+                <div style={{ marginTop: "4px", color: "#9aa0a6" }}>
+                  Target: <code>{pendingLunaPlan.dest_dir}</code>
+                </div>
+              </div>
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                onClick={handleConfirmInstallLunaHook}
+                disabled={installingTextractor}
+              >
+                {installingTextractor ? "⏳ Downloading & staging..." : "✅ Agree & Download Files"}
+              </ButtonItem>
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                onClick={() => setPendingLunaPlan(null)}
+                disabled={installingTextractor}
+              >
+                ✕ Cancel
+              </ButtonItem>
+            </PanelSectionRow>
+          </>
+        )}
+        {liveStatus?.enabled &&
+          canUseProton &&
+          (liveStatus.lunahook_installed || liveStatus.textractor_installed) &&
+          !liveStatus.engine_info?.anti_cheat_detected && (
+            <PanelSectionRow>
+              {liveStatus.proton_status?.running ? (
+                <ButtonItem
+                  layout="below"
+                  onClick={handleDetachProtonHook}
+                  disabled={attachingHook}
+                >
+                  {attachingHook ? "⏳ Detaching..." : "🔌 Detach Hook from Process"}
+                </ButtonItem>
+              ) : (
+                <ButtonItem
+                  layout="below"
+                  description="Manual only (never auto-attaches). Avoid attaching to online/anti-cheat games."
+                  onClick={handleAttachProtonHook}
+                  disabled={attachingHook || !liveStatus.engine_info?.hook_supported}
+                >
+                  {attachingHook ? "⏳ Attaching hook..." : "🪝 Attach Hook to Game Process (Manual)"}
+                </ButtonItem>
+              )}
+            </PanelSectionRow>
+          )}
+        {liveStatus?.enabled && canUseProton && (
+          <>
+            <PanelSectionRow>
+              <TextField
+                label="Custom Textractor H-Code (optional)"
+                description="For custom-rendered Proton engines where auto-hooks find 0 threads"
+                value={hookCodeDraft}
+                onChange={(e) => setHookCodeDraft(e.target.value)}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                onClick={async () => {
+                  await call<[appId: string, hookCode: string], any>(
+                    "send_textractor_hook",
+                    liveStatus.app_id,
+                    hookCodeDraft
+                  );
+                  await refreshLiveStatus();
+                }}
+              >
+                🪝 Apply H-Code
+              </ButtonItem>
+            </PanelSectionRow>
+          </>
+        )}
+        {liveStatus?.proton_status && liveStatus.proton_status.threads.length > 0 && (
+          <PanelSectionRow>
+            <DropdownItem
+              label="Dialogue thread"
+              description="Likely dialogue appears first. Optional OCR checks show screen similarity."
+              rgOptions={[
+                { label: "Auto (Best Japanese)", data: "" },
+                ...liveStatus.proton_status.threads.slice()
+                  .sort((a, b) => (b.rank ?? 0) - (a.rank ?? 0) || (b.screen_similarity ?? -1) - (a.screen_similarity ?? -1))
+                  .map((th) => ({
+                    label: [
+                      th.screen_similarity != null ? `${th.screen_similarity}%` : "",
+                      th.label, th.hook_name, liveStatus.proton_status?.offsets?.[th.thread_id],
+                      th.preview || "(empty)",
+                    ].filter(Boolean).join(" · "),
+                    data: th.thread_id,
+                  })),
+              ]}
+              selectedOption={liveStatus.proton_status.selected_thread_id || ""}
+              onChange={async (opt) => {
+                await call<[threadId: string], any>("select_textractor_thread", opt.data);
+                await refreshLiveStatus();
+              }}
+            />
+          </PanelSectionRow>
+        )}
+        {liveStatus?.proton_status && (
+          <PanelSectionRow>
+            <ButtonItem layout="below" onClick={async () => {
+              await call<[string], unknown>("select_textractor_thread", "");
+              await refreshLiveStatus();
+            }}>Reset dialogue selection</ButtonItem>
+          </PanelSectionRow>
+        )}
+        {liveStatus?.enabled && (
+          <PanelSectionRow>
+            <ButtonItem layout="below" onClick={refreshLiveStatus}>
+              🔄 Refresh Live Status
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+        {!appId && settings.live_dialogue_app_id && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              onClick={async () => {
+                await updateSetting("live_dialogue_app_id", "");
+                await refreshLiveStatus();
+              }}
+            >
+              🛑 Disable Live Stream (App {settings.live_dialogue_app_id})
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
       </PanelSection>
 
       {/* ── OCR Engine & Processing ── */}
@@ -659,7 +1079,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
       <PanelSection title="🤖 Local AI & Memory">
         <PanelSectionRow>
           <ToggleField
-            label="Confidence-Gated OCR Fallback"
+            label="Retry low-confidence OCR with MangaOCR"
             description="Start fast with MeikiOCR and lazily escalate low-confidence crops to MangaOCR"
             checked={settings.auto_ocr_fallback !== false}
             onChange={(v) => updateSetting("auto_ocr_fallback", v)}

@@ -10,9 +10,20 @@ const { outputText } = ts.transpileModule(source, {
 });
 
 let pressed = [];
-async function call(route) {
-  if (route === "get_settings") return { hotkey_trigger: "L4" };
-  if (route === "get_hidraw_button_state") return { success: true, buttons: pressed };
+let menuOrOverlay;
+const router = {};
+const captures = [];
+let liveApps = [];
+async function call(route, visible) {
+  if (route === "get_settings") return { hotkey_trigger: "L4", live_capture_apps: liveApps };
+  if (route.startsWith("capture_")) {
+    captures.push(route);
+    return { error: "No current dialogue" };
+  }
+  if (route === "get_hidraw_button_state") {
+    menuOrOverlay = visible;
+    return { success: true, buttons: pressed };
+  }
   return {};
 }
 
@@ -31,12 +42,13 @@ const api = {};
 vm.runInNewContext(outputText, {
   exports: api,
   require: name => {
+    if (name === "@decky/ui") return { Router: router };
     assert.equal(name, "@decky/api");
     return { call };
   },
   setInterval,
   clearInterval,
-  setTimeout: fakeSetTimeout,
+  setTimeout: (fn, ms) => ms <= 90 ? setTimeout(fn, ms) : fakeSetTimeout(fn, ms),
   clearTimeout: fakeClearTimeout,
   Date,
 });
@@ -45,6 +57,13 @@ async function main() {
   const sm = api.shortcutManager;
   const actions = [];
   const unsub = sm.onAction(a => actions.push(a));
+
+  sm.setQuickAccessVisible(true);
+  await sm.pollButtons();
+  assert.equal(menuOrOverlay, true);
+  sm.setQuickAccessVisible(false);
+  await sm.pollButtons();
+  assert.equal(menuOrOverlay, false);
 
   // Bring overlay up with sample result
   sm.updateState({
@@ -148,6 +167,19 @@ async function main() {
   timerEntry.fn();
   assert.equal(sm.getState().visible, false);
 
+  // No implicit screenshot on live miss. Switching games or methods changes the route.
+  router.MainRunningApp = { appid: 42 };
+  liveApps = ["42"];
+  await sm.triggerCapture();
+  assert.equal(sm.getState().error, "No current dialogue");
+  assert.deepEqual(captures.splice(0), ["capture_live_dialogue"]);
+  router.MainRunningApp = { appid: 99 };
+  await sm.triggerCapture();
+  assert.deepEqual(captures.splice(0), ["capture_and_analyze"]);
+  router.MainRunningApp = { appid: 42 };
+  liveApps = [];
+  await sm.triggerCapture();
+  assert.deepEqual(captures.splice(0), ["capture_and_analyze"]);
   unsub();
   sm.stop();
   console.log("ShortcutManager v0.2.0 controller tests passed.");

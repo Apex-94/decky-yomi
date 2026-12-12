@@ -1,4 +1,8 @@
 {
+  "live_dialogue_app_id": "",
+  "live_capture_apps": [],
+  "live_reading_mode": "immersion",
+  "live_mining_context": false,
   "ocr_mode": "bottom_30",
   "custom_region_x": 0,
   "custom_region_y": 70,
