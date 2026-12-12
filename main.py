@@ -41,6 +41,7 @@ from backend.local_ai import (
     save_secret_api_key,
     select_dialogue_region,
 )
+from backend.ocr_layout import filter_menu_groups, split_nameplate
 from backend.post_ocr import (
     DakutenMicroCNN,
     DialogueROICache,
@@ -1958,7 +1959,7 @@ class Plugin:
             max(c["bbox"][3] for c in chars),
         ]
 
-    def _run_meiki_detailed(self, image_path: str) -> dict:
+    def _run_meiki_detailed(self, image_path: str, with_layout=False) -> dict:
         """Run MeikiOCR synchronously and return text + confidence/box metrics."""
         import numpy as np
         from PIL import Image
@@ -2001,6 +2002,10 @@ class Plugin:
 
         results = self._filter_furigana_boxes(results)
         results = self._order_vertical_boxes(results)
+        speaker = ""
+        if with_layout and self.config.get("ocr_mode") == "auto":
+            results = filter_menu_groups(results, self._result_box_bounds, img_h)
+            speaker, results = split_nameplate(results, self._result_box_bounds, img_h)
         results = strip_trailing_cursor_artifact(results)
         joined_text, all_chars = join_ocr_lines_with_chars(results)
         confs = [float(ch["conf"]) for ch in all_chars if "conf" in ch and ch.get("char") != " "]
@@ -2008,6 +2013,7 @@ class Plugin:
         min_conf = min(confs) if confs else 1.0
         return {
             "text": joined_text,
+            "speaker": speaker,
             "mean_conf": round(mean_conf, 3),
             "min_conf": round(min_conf, 3),
             "box_count": len(results),
@@ -2022,7 +2028,7 @@ class Plugin:
         """Run MeikiOCR synchronously on an image file and return joined text."""
         return self._run_meiki_detailed(image_path)["text"]
 
-    def _run_meiki_clahe_retry(self, image_path: str) -> Optional[dict]:
+    def _run_meiki_clahe_retry(self, image_path: str, with_layout=False) -> Optional[dict]:
         """Retry MeikiOCR on a CLAHE luminance-enhanced copy for faint/low-contrast lines."""
         import tempfile
         import numpy as np
@@ -2037,7 +2043,7 @@ class Plugin:
             os.close(fd)
             try:
                 Image.fromarray(enhanced_rgb).save(tmp_path)
-                return self._run_meiki_detailed(tmp_path)
+                return self._run_meiki_detailed(tmp_path, with_layout)
             finally:
                 self._cleanup_file(tmp_path)
         except Exception as e:
@@ -2136,19 +2142,21 @@ class Plugin:
         """Run Japanese OCR on an image. Returns recognized text."""
         if getattr(sys, "frozen", False):
             return await self._worker_call("run_ocr", image_path)
+        text, _ = await self._read_frame(image_path)
+        return text
+
+    async def _read_frame(self, image_path: str, with_layout=False):
+        """Keep character scores and boxes paired with the selected OCR result."""
         if meiki_ocr_engine is None and manga_ocr_engine is None and not manga_ocr_deferred:
-            return "ERROR: OCR engine not loaded"
+            return "ERROR: OCR engine not loaded", {}
 
         preferred = self.config.get("ocr_engine", "meikiocr")
         loop = asyncio.get_event_loop()
 
         if preferred == "meikiocr" and meiki_ocr_engine is not None:
             try:
-                details = await loop.run_in_executor(None, self._run_meiki_detailed, image_path)
+                details = await loop.run_in_executor(None, self._run_meiki_detailed, image_path, with_layout)
                 text = details["text"]
-                self._last_ocr_chars = details.get("chars") or []
-                self._last_ocr_results = details.get("results") or []
-                self._last_ocr_dims = (details.get("img_w", 0), details.get("img_h", 0))
 
                 # Track 5 (E7a): CLAHE contrast boost for faint/low-confidence lines before escalating
                 if (
@@ -2156,12 +2164,10 @@ class Plugin:
                     and details["box_count"] > 0
                     and details["mean_conf"] < 0.75
                 ):
-                    clahe_details = await loop.run_in_executor(None, self._run_meiki_clahe_retry, image_path)
+                    clahe_details = await loop.run_in_executor(None, self._run_meiki_clahe_retry, image_path, with_layout)
                     if clahe_details and clahe_details["text"] and clahe_details["mean_conf"] > details["mean_conf"] + 0.03:
                         details = clahe_details
                         text = details["text"]
-                        self._last_ocr_chars = details.get("chars") or []
-                        self._last_ocr_results = details.get("results") or []
 
                 vertical_escalate = (
                     self.config.get("enable_lazy_vertical_manga_ocr", True)
@@ -2187,26 +2193,25 @@ class Plugin:
                                 f"Low MeikiOCR confidence ({details['mean_conf']}); escalated to manga-ocr ({fb_regions} regions)"
                             )
                             text = fb_text
-                            self._last_ocr_chars = []
-                            self._last_ocr_results = []
+                            details = {}
                 if self.config.get("auto_copy_clipboard", False) and text:
                     try:
                         subprocess.run(["wl-copy", text], check=False)
                     except Exception:
                         pass
                 self._log_ocr_result("MeikiOCR result", text)
-                return text
+                return text, details
             except Exception as e:
                 decky.logger.warning(f"MeikiOCR failed ({e}); falling back to manga-ocr")
                 if manga_ocr_engine is None:
                     await loop.run_in_executor(None, self._load_manga_ocr_sync)
                 if manga_ocr_engine is None:
-                    return f"ERROR: OCR failed: {str(e)}"
+                    return f"ERROR: OCR failed: {str(e)}", {}
 
         if manga_ocr_engine is None:
             await loop.run_in_executor(None, self._load_manga_ocr_sync)
         if manga_ocr_engine is None:
-            return "ERROR: OCR engine not loaded"
+            return "ERROR: OCR engine not loaded", {}
 
         try:
             text, region_count = await loop.run_in_executor(None, self._run_manga_ocr_sync, image_path)
@@ -2219,10 +2224,10 @@ class Plugin:
                     pass
 
             self._log_ocr_result("OCR result", text, regions=region_count)
-            return text
+            return text, {}
         except Exception as e:
             decky.logger.error(f"OCR failed: {e}")
-            return f"ERROR: OCR failed: {str(e)}"
+            return f"ERROR: OCR failed: {str(e)}", {}
 
     @traced
     async def detect_dialogue_region(self, image_path: str = "") -> dict:
@@ -2322,47 +2327,49 @@ class Plugin:
         The main entry point called from the frontend.
         Captures screen → OCR → segments → looks up every word.
         """
-        used_cached_roi = False
+        auto = region is None and self.config.get("ocr_mode") == "auto"
+        cache = self._get_roi_cache() if auto and app_id and self.config.get("enable_roi_cache") else None
+        cached = cache.get_roi(app_id) if cache else None
         if region is None:
-            if (
-                app_id
-                and self.config.get("enable_roi_cache", False)
-                and self.config.get("ocr_mode") == "auto"
-            ):
-                cached = self._get_roi_cache().get_roi(app_id)
-                if cached:
-                    region = cached
-                    used_cached_roi = True
-            if region is None:
-                region = self.get_configured_region()
+            region = self.get_configured_region()
+        # Retry an empty cached crop once on the full screen. Manual crops are independent.
+        for crop in ([cached, region] if cached else [region]):
+            image_path = await self._capture_stable_frame(crop)
+            if image_path.startswith("ERROR"):
+                return {"error": image_path}
+            try:
+                using_cache = cached is not None and crop is cached
+                result, boxes, width, height = await self._analyze_frame(image_path, auto and not using_cache)
+                if using_cache and not result.get("raw_text") and not result.get("error", "").startswith("ERROR"):
+                    cache.reset_automatic_roi(app_id)
+                    continue
+                if cache and not using_cache and boxes:
+                    cache.update_from_capture(app_id, boxes, width, height)
+                published = self._publish_latest_capture(image_path)
+                if "image_path" in result:
+                    result["image_path"] = published
+                self.latest_result = result
+                return result
+            finally:
+                self._cleanup_file(image_path)
 
-        # Step 1: Capture into a request-private file (optionally waiting for animation to settle)
-        image_path = await self._capture_stable_frame(region)
-        if isinstance(image_path, str) and image_path.startswith("ERROR"):
-            return {"error": image_path}
-
-        try:
-            # Step 2: OCR from the request-private file
-            raw_text = await self.run_ocr(image_path)
-            if (
-                app_id
-                and not used_cached_roi
-                and self.config.get("enable_roi_cache", False)
-                and self.config.get("ocr_mode") == "auto"
-            ):
-                dims = getattr(self, "_last_ocr_dims", (0, 0))
-                last_res = getattr(self, "_last_ocr_results", None)
-                if last_res and dims[0] > 0 and dims[1] > 0:
-                    self._get_roi_cache().update_from_capture(app_id, last_res, dims[0], dims[1])
-            published_path = self._publish_latest_capture(image_path)
-            if raw_text.startswith("ERROR"):
-                return {"error": raw_text}
-
-            result = await self.analyze_text(raw_text, published_path)
-            self.latest_result = result
-            return result
-        finally:
-            self._cleanup_file(image_path)
+    async def _analyze_frame(self, image_path: str, with_layout: bool):
+        """Keep full OCR evidence in the worker. Only compact geometry crosses the pipe."""
+        if getattr(sys, "frozen", False):
+            return await self._worker_call("_analyze_frame", image_path, with_layout)
+        text, details = await self._read_frame(image_path, with_layout)
+        if text.startswith("ERROR"):
+            return {"error": text}, [], 0, 0
+        result = await self.analyze_text(text, image_path, details.get("chars"))
+        if details.get("speaker"):
+            result["ocr_speaker"] = details["speaker"]
+        boxes = []
+        if with_layout:
+            for line in details.get("results", []):
+                bounds = self._result_box_bounds(line)
+                if bounds:
+                    boxes.append({"text": line.get("text", ""), "bbox": list(map(int, bounds))})
+        return result, boxes, details.get("img_w", 0), details.get("img_h", 0)
 
     async def get_hidraw_button_state(self) -> dict:
         """Return currently pressed controller buttons (including L4/R4/L5/R5)."""
@@ -2377,7 +2384,7 @@ class Plugin:
         return getattr(self, "latest_result", None) or {"raw_text": "", "words": []}
 
     @traced
-    async def analyze_text(self, raw_text: str, image_path: str = "") -> dict:
+    async def analyze_text(self, raw_text: str, image_path: str = "", chars=None) -> dict:
         raw_text = raw_text.strip()
         if not raw_text:
             return {"error": "No text detected. Try a smaller region or enter text manually."}
@@ -2422,7 +2429,7 @@ class Plugin:
             post = apply_post_ocr_corrections(
                 raw_text,
                 tagger=morphological_tagger,
-                chars=getattr(self, "_last_ocr_chars", None),
+                chars=chars,
                 bgr_image=bgr_img,
                 dictionary_exists=dict_exists,
                 kenlm_reranker=kenlm_reranker if self.config.get("enable_kenlm_rerank", False) else None,
@@ -2433,7 +2440,6 @@ class Plugin:
             raw_text = post["text"]
             ocr_fixes = post["applied_fixes"]
             soft_hints = post["soft_hints"]
-            self._last_ocr_chars = None
 
         words = (await self.segment_text(raw_text) if self.config.get("auto_segment", True)
                  else [{"surface": raw_text, "reading": "", "lemma": raw_text, "pos": "unknown"}])

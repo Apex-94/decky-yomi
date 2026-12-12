@@ -130,8 +130,8 @@ async def run_split_ground_truth(p, gt_path: str, engine: str, ocr_mode: str | N
         img_path = os.path.join(os.path.dirname(gt_path), item["image"])
         expected = item["expected_dialogue"]
         t0 = time.perf_counter()
-        raw_ocr = await p.run_ocr(img_path)
-        analysis = await p.analyze_text(raw_ocr, img_path) if raw_ocr and not raw_ocr.startswith("ERROR") else {}
+        raw_ocr, details = await p._read_frame(img_path, with_layout=True)
+        analysis = await p.analyze_text(raw_ocr, img_path, details.get("chars")) if raw_ocr and not raw_ocr.startswith("ERROR") else {}
         ocr_ms = (time.perf_counter() - t0) * 1000
         actual = analysis.get("raw_text") or raw_ocr
         fixes_total += len(analysis.get("ocr_fixes") or [])
@@ -195,9 +195,9 @@ async def run_split_b_folder(p, folder: str, engine: str, ocr_mode: str | None =
     for name in files:
         path = os.path.join(folder, name)
         t0 = time.perf_counter()
-        text = await p.run_ocr(path)
+        text, details = await p._read_frame(path, with_layout=True)
         t1 = time.perf_counter()
-        await p.analyze_text(text, path) if text and not text.startswith("ERROR") else None
+        await p.analyze_text(text, path, details.get("chars")) if text and not text.startswith("ERROR") else None
         t2 = time.perf_counter()
         latencies.append((t1 - t0) * 1000)
         analyze_latencies.append((t2 - t1) * 1000)

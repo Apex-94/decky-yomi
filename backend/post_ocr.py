@@ -256,6 +256,11 @@ class DialogueROICache:
             return None
         return entry.get("roi")
 
+    def reset_automatic_roi(self, app_id: str) -> bool:
+        if self._data.get(str(app_id), {}).get("manual"):
+            return False
+        return self.reset_roi(app_id)
+
     def reset_roi(self, app_id: str) -> bool:
         key = str(app_id)
         if key in self._data:

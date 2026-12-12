@@ -76,6 +76,7 @@ export interface OcrHint {
 
 /** Full pipeline result from capture_and_analyze */
 export interface AnalysisResult {
+  ocr_speaker?: string;
   raw_text: string;
   words: WordResult[];
   image_path: string;
