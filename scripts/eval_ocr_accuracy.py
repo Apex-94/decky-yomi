@@ -160,7 +160,7 @@ async def run_split_ground_truth(p, gt_path: str, engine: str, ocr_mode: str | N
             f"char={char_recall*100:5.1f}% word={word_recall*100:5.1f}% "
             f"acc={norm_acc*100:5.1f}% dak_err={dak_err} ocr={ocr_ms:5.1f}ms"
         )
-        if char_recall < 0.9 or dak_err > 0:
+        if exp_norm != act_norm:
             print(f"  EXP: {expected}")
             print(f"  ACT: {actual}")
 
@@ -172,7 +172,7 @@ async def run_split_ground_truth(p, gt_path: str, engine: str, ocr_mode: str | N
         f"OVERALL ({engine}, mode={p.config.get('ocr_mode')}, {n} images): "
         f"char_recall={sum(char_recalls)/n*100:.2f}% "
         f"word_recall={sum(word_recalls)/n*100:.2f}% "
-        f"norm_acc={sum(norm_accs)/n*100:.2f}% "
+        f"norm_acc={sum(norm_accs)/n*100:.2f}% exact={norm_accs.count(1.0)}/{n} "
         f"DER={der:.2f}% ({dak_err_total}/{dak_cap_total}) "
         f"fixes={fixes_total} hints={hints_total} "
         f"P50={percentile(latencies, 50):.1f}ms P95={percentile(latencies, 95):.1f}ms "

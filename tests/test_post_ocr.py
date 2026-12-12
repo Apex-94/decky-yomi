@@ -471,6 +471,15 @@ class PostOcrTests(unittest.TestCase):
 
 
 class RowEvidenceTest(unittest.TestCase):
+    def test_duplicate_detections_require_shared_pixels(self):
+        from backend.post_ocr import _distinct_detections
+        first = dict(bbox=[100, 20, 120, 300])
+        duplicate = dict(bbox=[100, 22, 120, 301])
+        neighbor = dict(bbox=[75, 20, 95, 300])
+        partial = dict(bbox=[100, 250, 120, 410])
+        self.assertEqual(_distinct_detections([first, duplicate, neighbor, partial]),
+                         [first, neighbor, partial])
+
     def test_vertical_retry_includes_undecoded_edges_and_preserves_good_rows(self):
         from PIL import Image
         crops = []
@@ -488,6 +497,49 @@ class RowEvidenceTest(unittest.TestCase):
             result = main.Plugin()._run_manga_on_boxes(path, [first, second], recognize)
         self.assertEqual(result, ("最初の行次の行", 1))
         self.assertEqual(crops, [(28, 102)])
+
+    def test_clipped_quote_needs_a_resolved_bracket(self):
+        from backend.post_ocr import _merge_row_evidence
+        original = self.row("「い物", [0, 34, 54])
+        original["chars"][0]["bbox"][2] = 27
+        retry = self.row("「買い物", [0, 14, 34, 54], conf=.95)
+        self.assertEqual(_merge_row_evidence(original, retry, None)["text"], retry["text"])
+        retry["chars"][0]["bbox"][2] = 30
+        self.assertIs(_merge_row_evidence(original, retry, None), original)
+
+    @staticmethod
+    def row(text, positions=None, conf=.8):
+        xs = positions if positions is not None else range(0, 20*len(text), 20)
+        return dict(text=text, chars=[dict(char=c, bbox=[x, 0, x+18, 20], conf=conf)
+                                     for c, x in zip(text, xs)])
+
+    def test_missing_glyph_requires_gap_and_preserves_other_evidence(self):
+        from backend.post_ocr import _merge_row_evidence
+        original = self.row("明は晴れ", [0, 40, 60, 80])
+        retry = self.row("明日は晴れ")
+        merged = _merge_row_evidence(original, retry, None)
+        self.assertEqual(merged["text"], retry["text"])
+        self.assertIs(merged["chars"][2], original["chars"][1])
+        retry["chars"][1]["bbox"] = [40, 0, 58, 20]
+        self.assertIs(_merge_row_evidence(original, retry, None), original)
+
+    def test_substitution_requires_agreeing_crops_and_voicing_family(self):
+        from backend.post_ocr import _merge_row_evidence
+        original = self.row("かんばれ")
+        voiced = self.row("がんばれ")
+        different = self.row("ふんばれ")
+        self.assertIs(_merge_row_evidence(original, voiced, different), original)
+        self.assertIs(_merge_row_evidence(original, different, different), original)
+        self.assertEqual(_merge_row_evidence(original, voiced, voiced)["text"], "がんばれ")
+
+    def test_horizontal_stroke_requires_kana_neighbors_and_visual_alternative(self):
+        from backend.post_ocr import _merge_row_evidence
+        for text, expected in (("ケ一キ", "ケーキ"), ("第一章", "第一章")):
+            original = self.row(text)
+            retry = self.row(text.replace("一", "ー"), conf=.95)
+            self.assertIs(_merge_row_evidence(original, retry, retry), original)
+            original["chars"][1]["top_k"] = [("一", .8), ("ー", .35)]
+            self.assertEqual(_merge_row_evidence(original, retry, retry)["text"], expected)
 
 
 if __name__ == "__main__":
