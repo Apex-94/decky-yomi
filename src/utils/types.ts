@@ -4,6 +4,9 @@
 
 /** A single morpheme/word from MeCab segmentation */
 export interface WordInfo {
+  hint?: string;
+  encounters?: number;
+  game_reading?: string;
   surface: string;
   reading: string;
   lemma: string;
@@ -63,9 +66,23 @@ export interface WordResult {
   grammar?: GrammarInfo;
 }
 
+export interface DialogueContext {
+  app_id: string;
+  id: string;
+  speaker: string;
+  previous: string;
+  source: string;
+  mine: boolean;
+  frame?: boolean;
+  game?: string;
+  encounters?: number;
+}
+
 /** Full pipeline result from capture_and_analyze */
 export interface AnalysisResult {
   available?: boolean;
+  dialogue?: DialogueContext;
+  pair?: { id: string; app_id: string; expected: string };
   text_source?: "live";
   ocr_speaker?: string;
   raw_text: string;
@@ -129,6 +146,11 @@ export interface LiveDialogueStatus {
   app_id: string;
   connected: boolean;
   has_line: boolean;
+  source?: string;
+  age?: number | null;
+  fallbacks?: number;
+  ocr_only?: boolean;
+  calibration?: { samples: number; confusions: [string,number][]; region: number[] | null };
   socket_path: string;
   bridge_port: number;
   needs_restart?: boolean;
@@ -139,6 +161,8 @@ export interface LiveDialogueStatus {
 }
 
 export interface LiveDialogueHistoryItem {
+  id?: string;
+  speaker?: string;
   text: string;
   ts: number;
 }
@@ -151,6 +175,8 @@ export interface LiveDialogueHistoryResponse {
 /** Plugin settings */
 export interface Settings {
   live_dialogue_app_id?: string;
+  live_reading_mode?: "immersion" | "assisted" | "study" | "review";
+  live_mining_context?: boolean;
   textractor_hook_codes?: Record<string, string>;
   ocr_mode: "fullscreen" | "bottom_30" | "bottom_40" | "center" | "custom" | "region" | "auto";
   custom_region_x?: number;

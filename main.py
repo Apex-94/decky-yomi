@@ -32,6 +32,7 @@ if os.path.exists(PY_MODULES) and PY_MODULES not in sys.path:
     sys.path.insert(0, PY_MODULES)
 
 from backend.text_source import DialogueSource, boot_time, load_dialogue_history
+from backend.live_study import LiveStudy
 from backend import rpgmaker
 from backend.ocr_layout import filter_menu_groups, split_nameplate
 from backend.live_adapters import LoopbackHookBridge
@@ -2262,6 +2263,11 @@ class Plugin:
             "app_id": source.path.stem,
             "connected": connected,
             "has_line": source.current() is not None,
+            "source": (source.entry or {}).get("source", "socket") if connected else "",
+            "age": round(max(0, boot_time() - source.changed_at), 1) if source.entry else None,
+            "fallbacks": source.fallbacks,
+            "ocr_only": source.ocr_only,
+            "calibration": source.study.summary(),
             "socket_path": str(source.path),
             "bridge_port": bridge.port if bridge else 0,
             "needs_restart": bool(self._hook_needs_restart and not connected),
@@ -2271,25 +2277,60 @@ class Plugin:
             "engine_info": engine_info,
         }
 
-    @traced
-    async def capture_live_dialogue(self, app_id: str = "") -> dict:
-        """Read and analyze the latest line from the active live dialogue source."""
+    async def set_session_ocr(self, app_id: str, enabled: bool) -> dict:
         source = self.live_source
-        if source and app_id and app_id == source.path.stem:
-            line = source.current()
-            if line is not None:
-                result = await self.analyze_text(line, source="live")
-                self.latest_result = result
-                return {**result, "available": True}
-        if source and app_id == source.path.stem:
-            ttl_left = round(source.deadline - boot_time(), 2)
-            decky.logger.info(
-                f"capture_live_dialogue miss: app={app_id!r} "
-                f"connected={bool(source.client)} "
-                f"has_text={bool(source.text)} "
-                f"ttl={ttl_left} "
-                f"runner={bool(self.proton_runner and self.proton_runner.status().get('running'))}"
-            )
+        if not source or source.app_id != app_id:
+            return {"ok": False}
+        source.ocr_only = bool(enabled)
+        return {"ok": True}
+
+    async def confirm_ocr_pair(self, app_id: str, pair_id: str) -> dict:
+        source = self.live_source
+        return {"ok": bool(source and source.app_id == app_id and source.study.learn(pair_id))}
+
+    async def record_live_lookup(self, entry_id: str, surface: str) -> None:
+        """Count local dictionary detail views without retaining the sentence."""
+        source = self.live_source
+        if (source and entry_id and 0 < len(surface) <= 64
+                and any(e.get("id") == entry_id and surface in e["text"] for e in source.history)):
+            source.study.lookups[surface] += 1
+            if len(source.study.lookups) > 512:
+                del source.study.lookups[next(iter(source.study.lookups))]
+
+    async def analyze_history_line(self, app_id: str, entry_id: str) -> dict:
+        source = self.live_source
+        if source and source.app_id == app_id and entry_id:
+            for entry in source.history:
+                if entry.get("id") == entry_id:
+                    return await source.study.analyze(entry)
+        return {"error": "This history entry is no longer available."}
+
+    @traced
+    async def capture_live_dialogue(self, app_id: str = "", automatic: bool = False, with_frame: bool = False) -> dict:
+        """Pin the occurrence selected at the moment of the request."""
+        source = self.live_source
+        if source and app_id == source.app_id:
+            if source.current() and source.entry and not (automatic and source.ocr_only):
+                entry = source.entry
+                frame = None
+                if with_frame and self.config.get("live_mining_context"):
+                    path = await self._capture_once(self.get_configured_region())
+                    if not path.startswith("ERROR"):
+                        try:
+                            if source.entry is entry and source.current() and Path(path).stat().st_size <= 5_000_000:
+                                frame = Path(path).read_bytes()
+                        finally:
+                            self._cleanup_file(path)
+                result = await source.study.analyze(entry)
+                if with_frame and "dialogue" in result:
+                    if frame:
+                        source.study.frame = (entry["id"], entry["text"], frame)
+                    result["dialogue"]["frame"] = bool(frame)
+                if source is self.live_source and entry in source.history:
+                    self.latest_result = result
+                    return {**result, "available": True}
+            if automatic:
+                source.fallbacks += 1
         return {
             "available": False,
             "raw_text": "",
@@ -2330,7 +2371,10 @@ class Plugin:
             or self.config.get("live_dialogue_app_id", "")
         )
         if source and target_app == source.path.stem:
+            source.study.stop()
             source.clear_history()
+            source.study = LiveStudy(self, source)
+            source.on_line = source.study.schedule
             return {"ok": True, "app_id": target_app}
         hpath = self._live_history_path(target_app)
         if hpath:
@@ -2375,6 +2419,13 @@ class Plugin:
             result = await self.analyze_text(raw_text, published_path)
             if isinstance(reading, dict):
                 result["ocr_speaker"] = reading["speaker"]
+            if (reference and source is self.live_source and reference is source.entry
+                    and source.current() and 0 < len(raw_text) <= 512 and len(reference["text"]) <= 512):
+                pair_id = uuid.uuid4().hex
+                detected = await self.detect_dialogue_region(image_path)
+                if source is self.live_source and reference is source.entry and source.current():
+                    source.study.pair = (pair_id, raw_text, reference["text"], detected.get("region"))
+                    result["pair"] = {"id": pair_id, "app_id": app_id, "expected": reference["text"]}
             self.latest_result = result
             return result
         finally:
@@ -2418,7 +2469,7 @@ class Plugin:
         if history is None:
             history = []
             self.dialogue_history = history
-        if not history or history[-1] != raw_text:
+        if source != "live" and (not history or history[-1] != raw_text):
             history.append(raw_text)
             if len(history) > 5:
                 del history[:-5]
@@ -2453,19 +2504,18 @@ class Plugin:
         glosses: list | None = None,
         grammar: dict | None = None,
         mode: str = "word",
+        entry_id: str = "",
     ) -> dict:
         """Explain grammar & nuance in context via configured AI endpoint or deterministic notes."""
         global slm_explainer
         if slm_explainer is None:
             slm_explainer = LocalSlmExplainer()
         endpoint = self.config.get("ai_slm_endpoint", "")
-        live_ctx = (
-            [entry["text"] for entry in self.live_source.history if entry.get("text") != sentence]
-            if self.live_source
-            else []
-        )
-        manual_ctx = [h for h in getattr(self, "dialogue_history", []) if h != sentence]
-        history = (live_ctx or manual_ctx)[-4:]
+        if entry_id:
+            source = self.live_source
+            history = source.previous(entry_id, sentence) if source else []
+        else:
+            history = [h for h in getattr(self, "dialogue_history", []) if h != sentence][-4:]
         try:
             return await asyncio.to_thread(
                 slm_explainer.explain,
@@ -3178,7 +3228,10 @@ class Plugin:
         if current_bridge:
             await current_bridge.stop()
         if current:
+            current.study.stop()
             await current.stop()
+            if current.study.task:
+                await asyncio.gather(current.study.task, return_exceptions=True)
 
         replacement = None
         replacement_bridge = None
@@ -3189,6 +3242,8 @@ class Plugin:
                 app_id,
                 history_path=self._live_history_path(app_id),
             )
+            replacement.study = LiveStudy(self, replacement)
+            replacement.on_line = replacement.study.schedule
             await replacement.start()
             try:
                 bridge = LoopbackHookBridge(replacement.path, port=8767)
