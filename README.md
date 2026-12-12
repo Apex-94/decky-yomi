@@ -67,6 +67,23 @@ sudo systemctl restart plugin_loader
 
 If you want to pre-install Python dependencies manually before deploying, run `./backend/install_deps.sh`.
 
+## Live dialogue and study
+
+Enable **Settings → Live dialogue** for the running game. A game adapter can send the current sentence directly. Proton attachment requires a separate manual action. With automatic thread selection, use **Read → Verify dialogue with screen OCR** on two different lines. Short answers or conflicting sources can require more observations. Hold the shortcut for automatic OCR fallback, or choose **Read Live Dialogue** to request only the stream.
+
+For **RPG Maker MV/MZ**, start the game, enable the stream, choose **Install RPG Maker dialogue plugin** and restart the game. The button appears for recognized unpacked desktop layouts. The game must allow NW.js to use Node HTTP and use standard message windows. Installation writes `js/plugins/DeckyYomi.js` and appends a registration to `js/plugins.js` under the game root or `www/`. Use **Remove RPG Maker dialogue plugin** while the game is running and restart to undo it. Disabling the listener leaves the plugin installed. The plugin checks for the matching game on the local bridge before sending text.
+
+**Auto** OCR can separate a likely speaker name from the sentence and exclude groups of small menu labels. The overlay and Read tab show the possible speaker. If it belongs in the sentence, use **Include … in editable text** and **Look up text**. Manual crops bypass these layout rules.
+
+- **Settings** shows source status when opened or refreshed. Reset a mistaken selection, choose a thread manually, or use OCR for shortcuts until the listener stops.
+- **Read** keeps up to 50 occurrences per game on disk and lists the latest 30. Selecting one pins its sentence. AI explanations can use the preceding four entries from that session. Clear History removes the backlog. Saved vocabulary and exports have their own copies.
+- **Reading assistance** defaults to Immersion. Assisted flags new and revisited terms, Study shows recent encounter counts, and Review highlights saved vocabulary. Counts cover up to 50 locally analyzed lines.
+- **Verify dialogue with screen OCR** can also compare a live line with a full screen capture. Confirm a pair only when the game line matches the visible dialogue. Settings shows session statistics and offers a custom crop after multiple samples. Confirmations never rewrite a sentence.
+
+To keep additional examples, enable **Save dialogue examples**. Each time you save a sense on a different live line, the plugin keeps a separate example with its preceding line, speaker if available, game and encounter count. **Read dialogue with screenshot for mining** optionally captures the configured region. Save the word before requesting another screenshot. The last requested frame stays in memory until replaced, history is cleared or the listener stops.
+
+**Vocab → Export dialogue examples for Anki** creates a separate TSV in the plugin settings directory under `dialogue-export/`. Use a note type with Example ID as its first field, then Word, Reading, Meaning, Sentence, Speaker, Previous, Game, Encounters and Image. Display Word on the card front. Copy any exported PNGs to Anki’s `collection.media` folder. The regular vocabulary TSV keeps its existing columns.
+
 ## Controls in Overlay
 
 - **D-Pad Left / Right**: Move between words
