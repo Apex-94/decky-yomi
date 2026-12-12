@@ -1,5 +1,5 @@
 import { call } from "./diagnostics";
-import type { DictEntry, DictSense, WordInfo, WordResult } from "./types";
+import type { DialogueContext, DictEntry, DictSense, WordInfo, WordResult } from "./types";
 
 export interface EntryChoice {
   word: WordInfo;
@@ -51,7 +51,7 @@ export function senseSaveKey(choice: SenseChoice, wordIdx: number): string {
 export function cardFields({ word, entry }: EntryChoice, sentence: string): [string, string, string, string, string, string] {
   return [
     entry.headword ?? entry.kanji[0] ?? entry.kana[0] ?? word.surface,
-    entry.reading ?? entry.kana[0] ?? word.reading,
+    word.game_reading ?? entry.reading ?? entry.kana[0] ?? word.reading,
     entry.senses.map(s => s.glosses.join(", ")).join("; "),
     word.pos, sentence, "",
   ];
@@ -64,7 +64,7 @@ export function senseCardFields(
   const pos = sense.pos?.length ? sense.pos.join(", ") : word.pos;
   return [
     entry.headword ?? entry.kanji[0] ?? entry.kana[0] ?? word.surface,
-    entry.reading ?? entry.kana[0] ?? word.reading,
+    word.game_reading ?? entry.reading ?? entry.kana[0] ?? word.reading,
     sense.glosses.join(", "),
     pos,
     sentence,
@@ -78,21 +78,26 @@ export async function saveChoice(choice: EntryChoice, sentence: string) {
   if (!result.saved) throw new Error(result.error || "Could not save vocabulary");
 }
 
-export async function saveSenseChoice(choice: SenseChoice, sentence: string) {
-  const fields = senseCardFields(choice, sentence);
-  const result = await call<typeof fields, { saved: boolean; error?: string }>("save_word", ...fields);
+async function saveWithContext(fields: ReturnType<typeof cardFields>, word: WordInfo, dialogue?: DialogueContext) {
+  const args: [...typeof fields, DialogueContext?] = [...fields];
+  if (dialogue?.mine) args.push({ ...dialogue, encounters: word.encounters });
+  const result = await call<typeof args, { saved: boolean; error?: string }>("save_word", ...args);
   if (!result.saved) throw new Error(result.error || "Could not save vocabulary");
 }
 
-export async function saveUnknownWord(word: WordInfo, sentence: string) {
+export async function saveSenseChoice(choice: SenseChoice, sentence: string, dialogue?: DialogueContext) {
+  const fields = senseCardFields(choice, sentence);
+  return saveWithContext(fields, choice.word, dialogue);
+}
+
+export async function saveUnknownWord(word: WordInfo, sentence: string, dialogue?: DialogueContext) {
   const fields: [string, string, string, string, string, string] = [
     word.surface,
-    word.reading,
+    word.game_reading ?? word.reading,
     "",
     word.pos,
     sentence,
     "",
   ];
-  const result = await call<typeof fields, { saved: boolean; error?: string }>("save_word", ...fields);
-  if (!result.saved) throw new Error(result.error || "Could not save vocabulary");
+  return saveWithContext(fields, word, dialogue);
 }

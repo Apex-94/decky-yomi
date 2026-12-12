@@ -7,7 +7,7 @@ import {
   TextField,
 } from "@decky/ui";
 import { call } from "../utils/diagnostics";
-import { shortcutManager, resolveRegionBox } from "../utils/shortcutManager";
+import { shortcutManager, resolveRegionBox, tagDialogue } from "../utils/shortcutManager";
 import type {
   Region,
   Settings,
@@ -18,7 +18,7 @@ import type {
 } from "../utils/types";
 
 interface OCRPanelProps {
-  onCapture: (region?: Region, mode?: "auto" | "ocr" | "live") => void;
+  onCapture: (region?: Region, mode?: "auto" | "ocr" | "live" | "frame" | "calibrate") => void;
   loading: boolean;
   text: string;
   speakerToRestore?: string;
@@ -93,13 +93,18 @@ export const OCRPanel: FC<OCRPanelProps> = ({
     void refreshLiveHistory(settingsCache?.live_dialogue_app_id || "");
   };
 
-  const handleSelectHistoryLine = async (line: string) => {
+  const handleSelectHistoryLine = async (entry: LiveDialogueHistoryItem) => {
+    const line = entry.text;
     if (!line || !manualLookupReady) return;
     setText(line);
     setAnalyzing(true);
     setError("");
     try {
-      onAnalyze(await call<[string, string, string], AnalysisResult>("analyze_text", line, "", "live"));
+      const result = entry.id
+        ? await call<[string, string], AnalysisResult>("analyze_history_line", settingsCache?.live_dialogue_app_id || "", entry.id)
+        : await call<[string, string, string], AnalysisResult>("analyze_text", line, "", "live");
+      if (result.error) setError(result.error);
+      else onAnalyze(tagDialogue(result));
     } catch (e) {
       setError(String(e));
     } finally {
@@ -155,6 +160,22 @@ export const OCRPanel: FC<OCRPanelProps> = ({
         </PanelSectionRow>
       )}
 
+      {settingsCache?.live_dialogue_app_id && (
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={loading || !ocrReady}
+            onClick={() => onCapture(undefined, "calibrate")}>
+            Verify dialogue with screen OCR
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
+      {settingsCache?.live_dialogue_app_id && settingsCache.live_mining_context && (
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={loading} onClick={() => onCapture(undefined, "frame")}>
+            Read dialogue with screenshot for mining
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
+
       {liveHistory.length > 0 && (
         <PanelSectionRow>
           <DropdownItem
@@ -179,7 +200,7 @@ export const OCRPanel: FC<OCRPanelProps> = ({
               }
               if (opt.data !== "") {
                 const entry = liveHistory[Number(opt.data)];
-                if (entry?.text) void handleSelectHistoryLine(entry.text);
+                if (entry?.text) void handleSelectHistoryLine(entry);
               }
             }}
           />

@@ -159,6 +159,7 @@ const SentenceStrip: FC<SentenceStripProps> = ({
                 ? "rgba(255, 255, 255, 0.08)"
                 : "rgba(255, 255, 255, 0.03)",
               border: isSelected ? "2px solid #ffffff" : "1px solid rgba(255, 255, 255, 0.16)",
+              boxShadow: w.word.hint ? "inset 0 -3px #f2cc60" : undefined,
               borderBottom: isSelected
                 ? "3px solid #79c0ff"
                 : hasLookup
@@ -297,7 +298,7 @@ const OverlayResultsCard: FC = () => {
       setSavingWord(true);
       setSaveError("");
       try {
-        await saveSenseChoice(choice, state.result?.raw_text ?? "");
+        await saveSenseChoice(choice, state.result?.raw_text ?? "", state.result?.dialogue);
         setSavedSet((prev) => new Set(prev).add(key));
       } catch (error) {
         setSaveError(String(error));
@@ -305,7 +306,7 @@ const OverlayResultsCard: FC = () => {
       setSavingWord(false);
       shortcutManager.resetAutoDismiss();
     },
-    [state.result?.raw_text]
+    [state.result]
   );
 
   const handleGrammarBusyChange = useCallback((busy: boolean) => {
@@ -610,7 +611,7 @@ const OverlayResultsCard: FC = () => {
             }}
           >
             <div style={{ flex: 1, minWidth: 0 }}>
-              {state.result.text_source === "live" && <small>Game dialogue</small>}
+              {state.result.text_source === "live" && <small>{state.result.dialogue?.speaker || "Game dialogue"}{selectedWord?.word.hint && " · " + selectedWord.word.hint}</small>}
               {state.result.ocr_speaker && <small>Possible speaker · {state.result.ocr_speaker}</small>}
               <SentenceStrip
                 rawText={state.result.raw_text}
@@ -1029,6 +1030,7 @@ const OverlayResultsCard: FC = () => {
                 <GrammarDetail
                   wordResult={selectedWord}
                   sentence={state.result.raw_text}
+                  entryId={state.result.dialogue?.id}
                   headword={headword}
                   glosses={selectedChoice?.sense.glosses}
                   variant="overlay"

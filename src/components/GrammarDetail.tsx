@@ -6,6 +6,7 @@ import type { WordResult } from "../utils/types";
 interface GrammarDetailProps {
   wordResult: WordResult;
   sentence: string;
+  entryId?: string;
   headword?: string;
   glosses?: string[];
   variant?: "overlay" | "panel";
@@ -23,6 +24,7 @@ interface ExplainResponse {
 export const GrammarDetail: FC<GrammarDetailProps> = ({
   wordResult,
   sentence,
+  entryId = "",
   headword,
   glosses,
   variant = "overlay",
@@ -38,14 +40,25 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
   const grammar = wordResult.grammar;
   const word = wordResult.word;
 
+  // Count deliberate detail views locally. Browsing never requests an AI explanation.
+  useEffect(() => {
+    if (!entryId) return;
+    const timer = setTimeout(() => {
+      void call<[string, string], void>("record_live_lookup", entryId, word.surface).catch(() => {});
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [entryId, word.surface]);
+
+  const generation = useRef(0);
   useEffect(() => {
     setExplainingMode(null);
     setExplanation(null);
     onBusyChangeRef.current?.(false);
     return () => {
+      generation.current++;
       onBusyChangeRef.current?.(false);
     };
-  }, [word.surface, sentence, grammar?.summary]);
+  }, [word.surface, sentence, grammar?.summary, entryId]);
 
   if (!grammar && !sentence) return null;
 
@@ -67,9 +80,10 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
     onBusyChange?.(true);
     setExplainingMode(mode);
     setExplanationMode(mode);
+    const request = generation.current;
     try {
       const res = await call<
-        [string, string, string, string, string[], Record<string, any> | undefined, "word" | "sentence"],
+        [string, string, string, string, string[], Record<string, any> | undefined, "word" | "sentence", string],
         ExplainResponse
       >(
         "explain_grammar_ai",
@@ -79,20 +93,22 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
         resolvedHeadword,
         resolvedGlosses,
         grammar,
-        mode
+        mode, entryId
       );
-      setExplanation(res);
+      if (request === generation.current) setExplanation(res);
     } catch (e) {
-      setExplanation({
+      if (request === generation.current) setExplanation({
         explained: false,
         text: "",
         source: "error",
         error: String(e),
       });
     } finally {
-      setExplainingMode(null);
-      onBusyChange?.(false);
-      onInteraction?.();
+      if (request === generation.current) {
+        setExplainingMode(null);
+        onBusyChange?.(false);
+        onInteraction?.();
+      }
     }
   };
 

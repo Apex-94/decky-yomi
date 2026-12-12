@@ -463,6 +463,62 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
             {adapterMessage && <PanelSectionRow><small>{adapterMessage}</small></PanelSectionRow>}
           </>
         )}
+        {liveStatus?.enabled && (
+          <>
+            <PanelSectionRow>
+              <DropdownItem label="Reading assistance"
+                description="Hints use your last 50 prepared lines and saved vocabulary."
+                rgOptions={[
+                  { label: "Immersion", data: "immersion" },
+                  { label: "Assisted · new and revisited words", data: "assisted" },
+                  { label: "Study · encounter counts", data: "study" },
+                  { label: "Review · saved vocabulary", data: "review" },
+                ]}
+                selectedOption={settings.live_reading_mode || "immersion"}
+                onChange={(opt) => updateSetting("live_reading_mode", opt.data)} />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField label="Save dialogue examples"
+                description="Keep the speaker, previous line and encounter count when saving a word. Save the same word again to add another example. Screenshots require a separate read."
+                checked={!!settings.live_mining_context}
+                onChange={(value) => updateSetting("live_mining_context", value)} />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField label="Use OCR for shortcuts this session"
+                checked={!!liveStatus.ocr_only}
+                onChange={async (value) => {
+                  await call<[string, boolean], unknown>("set_session_ocr", liveStatus.app_id, value);
+                  await refreshLiveStatus();
+                }} />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <div style={{fontSize: "12px", lineHeight: 1.5}}>
+                {liveStatus.source || "No source"} · {liveStatus.fallbacks || 0} OCR fallbacks
+                {liveStatus.age != null && <div>Line changed {liveStatus.age}s ago at refresh</div>}
+                {liveStatus.proton_status && <>
+                  <div>Selection · {liveStatus.proton_status.selection} · {liveStatus.proton_status.verified || 0} OCR matches</div>
+                  <div>Use Verify in Read on two different lines to calibrate automatic selection.</div>
+                </>}
+                {!!liveStatus.calibration?.samples && <div>
+                  {liveStatus.calibration.samples} confirmed pairs · {liveStatus.calibration.confusions.map(([pair,n]) => pair + " ×" + n).join(", ")}
+                  {liveStatus.calibration.region && <div>Frequent region (x, y, width, height) · {liveStatus.calibration.region.join(", ")}%</div>}
+                </div>}
+              </div>
+            </PanelSectionRow>
+          </>
+        )}
+        {liveStatus?.calibration?.region && liveStatus.calibration.samples >= 2 && (
+          <PanelSectionRow>
+            <ButtonItem layout="below" description="Replaces your custom OCR crop for all games."
+              onClick={() => {
+                const [x,y,w,h] = liveStatus.calibration!.region!;
+                return updateSettingsBatch({ocr_mode: "custom", custom_region_x: Math.max(0, Math.min(x,100-w)),
+                  custom_region_y: Math.max(0, Math.min(y,100-h)), custom_region_w: w, custom_region_h: h});
+              }}>
+              Use suggested region as custom crop
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
         {liveStatus?.engine_info?.running && (
           <PanelSectionRow>
             <div style={{ fontSize: "11px", color: "#8ab4f8", lineHeight: 1.4, padding: "2px 0" }}>

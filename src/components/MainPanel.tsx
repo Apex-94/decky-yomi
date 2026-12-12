@@ -9,7 +9,7 @@ import {
 } from "@decky/ui";
 import { call, trace } from "../utils/diagnostics";
 import { toaster } from "@decky/api";
-import { resolveRegionBox, runningAppId, shortcutManager } from "../utils/shortcutManager";
+import { resolveRegionBox, runningAppId, shortcutManager, tagDialogue } from "../utils/shortcutManager";
 import { OCRPanel } from "./OCRPanel";
 import { DictionaryResults } from "./DictionaryResults";
 import { VocabList } from "./VocabList";
@@ -98,25 +98,26 @@ export const MainPanel: FC = () => {
     }
   };
 
-  const handleCapture = async (region?: any, mode: "auto" | "ocr" | "live" = "auto") => {
+  const handleCapture = async (region?: any, mode: "auto" | "ocr" | "live" | "frame" | "calibrate" = "auto") => {
     setLoading(true);
     setActiveTab("read");
     try {
       const appId = runningAppId();
       let result: AnalysisResult | null = null;
-      if (mode === "live" || (mode === "auto" && !region && appId)) {
-        const liveResult = await call<[appId: string], AnalysisResult>(
+      const explicitLive = mode === "live" || mode === "frame";
+      if (explicitLive || (mode === "auto" && !region && appId)) {
+        const liveResult = await call<[string, boolean, boolean], AnalysisResult>(
           "capture_live_dialogue",
-          appId
+          appId, !explicitLive, mode === "frame"
         );
-        if (mode === "live" || liveResult.available) {
-          result = liveResult;
+        if (explicitLive || liveResult.available) {
+          result = tagDialogue(liveResult);
         }
       }
       if (!result) {
-        result = await call<[region: any], AnalysisResult>(
+        result = await call<[any, string, boolean], AnalysisResult>(
           "capture_and_analyze",
-          region ?? null
+          region ?? null, appId, mode === "calibrate"
         );
       }
       setAnalysisResult(result);

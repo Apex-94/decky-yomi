@@ -40,6 +40,7 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
   const [expandedWord, setExpandedWord] = useState<number | null>(null);
   const [savedKeys, setSavedKeys] = useState<Set<string>>(new Set());
   const [saveErrors, setSaveErrors] = useState<Record<string, string>>({});
+  const [pairStatus, setPairStatus] = useState("");
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
 
@@ -48,6 +49,7 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
   }, []);
 
   useEffect(() => {
+    setPairStatus("");
     setSavedKeys(new Set());
     setSaveErrors({});
     setExpandedWord(null);
@@ -137,7 +139,7 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
       return next;
     });
     try {
-      await saveSenseChoice(choice, result.raw_text);
+      await saveSenseChoice(choice, result.raw_text, result.dialogue);
       setSavedKeys((prev) => new Set(prev).add(key));
       onSaveWord?.();
     } catch (e) {
@@ -158,7 +160,7 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
       return next;
     });
     try {
-      await saveUnknownWord(word, result.raw_text);
+      await saveUnknownWord(word, result.raw_text, result.dialogue);
       setSavedKeys((prev) => new Set(prev).add(key));
       onSaveWord?.();
     } catch (e) {
@@ -172,6 +174,31 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
 
   return (
     <PanelSection title={`📖 Words (${visibleCount})`}>
+      {result.dialogue && (
+        <PanelSectionRow>
+          <small>
+            {result.dialogue.speaker || "Game dialogue"}
+            {result.dialogue.mine && " · Save a word to keep this example"}
+            {result.dialogue.frame && " with its screenshot"}
+            {result.dialogue.frame === false && " · Screenshot unavailable"}
+            {result.dialogue.previous && <div>Previous · {result.dialogue.previous}</div>}
+          </small>
+        </PanelSectionRow>
+      )}
+      {result.pair && (
+        <PanelSectionRow>
+          <ButtonItem layout="below" description={"Live line · " + result.pair.expected}
+            disabled={!!pairStatus} onClick={async () => {
+              const pair = result.pair!;
+              try {
+                const response = await call<[string, string], {ok: boolean}>("confirm_ocr_pair", pair.app_id, pair.id);
+                setPairStatus(response.ok ? "Pair recorded for this session" : "Pair expired. Capture again.");
+              } catch { setPairStatus("Could not record pair"); }
+            }}>
+            {pairStatus || "Confirm the live line matches the screen"}
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
       {result.raw_text && (
         <PanelSectionRow>
           <div
@@ -218,7 +245,7 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
                 >
                   <span style={{ fontSize: "16px", fontWeight: "bold", overflowWrap: "anywhere" }}>
                     {isExpanded ? "▾ " : "▸ "}
-                    {word.surface}
+                    {word.surface} {word.hint && <small>· {word.hint}</small>}
                   </span>
                   {reading && (
                     <span style={{ fontSize: "12px", opacity: 0.72, flexShrink: 0 }}>
@@ -359,10 +386,11 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
                   );
                 })}
 
-                {wordResult.grammar && (
+                {(wordResult.grammar || result.dialogue) && (
                   <GrammarDetail
                     wordResult={wordResult}
                     sentence={result.raw_text || ""}
+                    entryId={result.dialogue?.id}
                     variant="panel"
                   />
                 )}

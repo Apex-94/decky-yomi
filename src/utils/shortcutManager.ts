@@ -7,6 +7,14 @@ export function runningAppId(): string {
   return id ? String(id) : "";
 }
 
+export function tagDialogue(result: AnalysisResult): AnalysisResult {
+  const app = Router?.MainRunningApp;
+  if (app && result.dialogue && String(app.appid) === result.dialogue.app_id) {
+    result.dialogue.game = app.display_name;
+  }
+  return result;
+}
+
 export interface RegionPreview {
   visible: boolean;
   x: number;
@@ -381,12 +389,12 @@ class ShortcutManager {
       const appId = runningAppId();
       let result: AnalysisResult | null = null;
       if (!region && appId) {
-        const liveResult = await call<[appId: string], AnalysisResult>(
+        const liveResult = await call<[string, boolean], AnalysisResult>(
           "capture_live_dialogue",
-          appId
+          appId, true
         );
         if (liveResult.available) {
-          result = liveResult;
+          result = tagDialogue(liveResult);
         }
       }
       if (!result) {

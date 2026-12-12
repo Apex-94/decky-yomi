@@ -2701,6 +2701,10 @@ class Plugin:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_vocab_word ON vocabulary(word)"
         )
+        conn.execute("""CREATE TABLE IF NOT EXISTS dialogue_examples (
+            word_id INTEGER NOT NULL, occurrence TEXT NOT NULL, sentence TEXT NOT NULL,
+            speaker TEXT, previous TEXT, game TEXT, encounters INTEGER, frame BLOB,
+            PRIMARY KEY(word_id, occurrence))""")
         conn.commit()
         conn.close()
         decky.logger.info(f"Vocab DB ready at {self.vocab_db_path}")
@@ -2714,27 +2718,43 @@ class Plugin:
         pos: str = "",
         context: str = "",
         game_name: str = "",
+        dialogue: dict | None = None,
     ) -> dict:
         """Save a word to the vocabulary database."""
+        from contextlib import closing
         try:
-            conn = sqlite3.connect(self.vocab_db_path)
-            existing = conn.execute(
-                "SELECT id FROM vocabulary WHERE word = ? AND reading = ? AND meaning = ?",
-                (word, reading, meaning),
-            ).fetchone()
-            if existing:
-                conn.close()
-                return {"saved": True, "id": existing[0], "duplicate": True}
-            cur = conn.execute(
-                """INSERT INTO vocabulary
-                   (word, reading, meaning, pos, context_sentence, game_name)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (word, reading, meaning, pos, context, game_name),
-            )
-            word_id = cur.lastrowid
-            conn.commit()
-            conn.close()
-            return {"saved": True, "word": word, "id": word_id}
+            source = self.live_source
+            entry = None
+            if (source and dialogue and self.config.get("live_mining_context")
+                    and source.app_id == dialogue.get("app_id")):
+                entry = next((e for e in source.history if e.get("id") == dialogue.get("id")
+                              and e["text"] == context), None)
+            if entry and self.config.get("tag_game_name", True):
+                game_name = str(dialogue.get("game") or f"Steam {source.app_id}")[:128]
+            with closing(sqlite3.connect(self.vocab_db_path)) as conn, conn:
+                existing = conn.execute(
+                    "SELECT id FROM vocabulary WHERE word = ? AND reading = ? AND meaning = ?",
+                    (word, reading, meaning),
+                ).fetchone()
+                if existing:
+                    word_id = existing[0]
+                else:
+                    word_id = conn.execute(
+                        """INSERT INTO vocabulary
+                           (word, reading, meaning, pos, context_sentence, game_name)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (word, reading, meaning, pos, context, game_name),
+                    ).lastrowid
+                if entry:
+                    prev = source.previous(entry["id"], context)
+                    frame = source.study.frame
+                    image = (frame[2] if dialogue.get("frame") and frame
+                             and frame[:2] == (entry["id"], context) else None)
+                    conn.execute("""INSERT INTO dialogue_examples VALUES (?,?,?,?,?,?,?,?)
+                        ON CONFLICT(word_id, occurrence) DO UPDATE SET frame=coalesce(excluded.frame,frame)""",
+                        (word_id, entry["id"], context, entry.get("speaker", ""),
+                         prev[-1] if prev else "", game_name, int(dialogue.get("encounters") or 0), image))
+            return {"saved": True, "word": word, "id": word_id, "duplicate": bool(existing)}
         except Exception as e:
             decky.logger.error(f"Failed to save word '{word}': {e}")
             return {"saved": False, "error": str(e)}
@@ -2763,10 +2783,38 @@ class Plugin:
     async def delete_word(self, word_id: int) -> dict:
         """Delete a word from vocabulary."""
         conn = sqlite3.connect(self.vocab_db_path)
+        conn.execute("DELETE FROM dialogue_examples WHERE word_id = ?", (word_id,))
         conn.execute("DELETE FROM vocabulary WHERE id = ?", (word_id,))
         conn.commit()
         conn.close()
         return {"deleted": True, "id": word_id}
+
+    async def export_dialogue_examples(self) -> str:
+        """Export the optional examples separately from the existing seven-column TSV."""
+        return await asyncio.to_thread(self._export_dialogue_examples)
+
+    def _export_dialogue_examples(self):
+        import csv
+        from contextlib import closing
+        import html
+        output = Path(self.data_dir, "dialogue-export")
+        output.mkdir(mode=0o700, exist_ok=True)
+        target = output / "examples.tsv"
+        with closing(sqlite3.connect(self.vocab_db_path)) as conn, target.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.writer(fh, delimiter="\t")
+            fh.write("#separator:tab\n#html:true\n#columns:Example ID\tWord\tReading\tMeaning\tSentence\tSpeaker\tPrevious\tGame\tEncounters\tImage\n")
+            rows = conn.execute("""SELECT v.word,v.reading,v.meaning,e.sentence,e.speaker,
+                e.previous,e.game,e.encounters,e.frame,e.occurrence,e.word_id FROM dialogue_examples e
+                JOIN vocabulary v ON v.id=e.word_id ORDER BY e.rowid""")
+            for row in rows:
+                image = ""
+                if row[8]:
+                    name = "yomi-" + hashlib.sha256(row[8]).hexdigest()[:24] + ".png"
+                    (output / name).write_bytes(row[8])
+                    image = f'<img src="{name}">'
+                fields = [html.escape(str(val)).replace("\n", "<br>") for val in row[:8]]
+                writer.writerow([f"yomi-{row[10]}-{row[9]}", *fields, image])
+        return str(target)
 
     @traced
     async def export_vocab_csv(self, spreadsheet_safe: bool | None = None) -> str:
