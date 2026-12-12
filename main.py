@@ -41,7 +41,8 @@ from backend.local_ai import (
     save_secret_api_key,
     select_dialogue_region,
 )
-from backend.ocr_layout import filter_menu_groups, split_nameplate
+from backend.ocr_layout import (filter_menu_groups, filter_dialogue_extras, split_nameplate,
+                                recover_next_reply, vertical_split)
 from backend.post_ocr import (
     DakutenMicroCNN,
     DialogueROICache,
@@ -2004,7 +2005,13 @@ class Plugin:
         results = self._order_vertical_boxes(results)
         speaker = ""
         if with_layout and self.config.get("ocr_mode") == "auto":
+            results = recover_next_reply(
+                results, self._result_box_bounds, bgr,
+                lambda row: run_meiki_with_topk(meiki_ocr_engine, row),
+            )
             results = filter_menu_groups(results, self._result_box_bounds, img_h)
+            if self.config.get("enable_hud_filter", True):
+                results = filter_dialogue_extras(results, self._result_box_bounds, img_h)
             speaker, results = split_nameplate(results, self._result_box_bounds, img_h)
         results = strip_trailing_cursor_artifact(results)
         joined_text, all_chars = join_ocr_lines_with_chars(results)
@@ -2119,22 +2126,36 @@ class Plugin:
             bounds = self._result_box_bounds(item) or item.get("bbox")
             if not bounds or len(bounds) != 4:
                 continue
+            # The detector can see edge glyphs missed by the first recognizer.
+            detected = item.get("detected_bbox")
+            if item.get("is_vertical") and detected:
+                bounds[1] = min(bounds[1], detected[1])
+                bounds[3] = max(bounds[3], detected[3])
             x1 = max(0, int(bounds[0]) - 6)
             y1 = max(0, int(bounds[1]) - 6)
             x2 = min(w, int(bounds[2]) + 6)
             y2 = min(h, int(bounds[3]) + 6)
             if x2 <= x1 or y2 <= y1:
                 continue
-            crop = img.crop((x1, y1, x2, y2))
-            if self.config.get("ocr_preprocess", True):
-                try:
+            # Keep reliable columns and horizontal text in mixed layouts.
+            scores = [c["conf"] for c in item.get("chars", []) if "conf" in c]
+            original = item.get("text", "")
+            if (original and "�" not in original and scores
+                    and sum(scores) / len(scores) >= 0.85):
+                chunks.append(original)
+                continue
+            cut = vertical_split(item, bounds[1], bounds[3])
+            spans = [(y1, cut), (cut, y2)] if cut else [(y1, y2)]
+            parts = []
+            for start, end in spans:
+                crop = img.crop((x1, start, x2, end))
+                if self.config.get("ocr_preprocess", True):
                     crop = ImageEnhance.Contrast(crop).enhance(1.3)
-                except Exception:
-                    pass
-            chunk = (active_engine(crop) or "").strip()
-            used += 1
-            if chunk and not all(c in "・．.。、,，!！?？ー-―… " for c in chunk):
-                chunks.append(chunk)
+                chunk = (active_engine(crop) or "").strip()
+                used += 1
+                if chunk and not all(c in "・．.。、,，!！?？ー-―… " for c in chunk):
+                    parts.append(chunk)
+            chunks.append("".join(parts) if len(parts) == len(spans) else original)
         return "".join(chunks), used
 
     @traced
@@ -2182,7 +2203,7 @@ class Plugin:
                         v_boxes = [r for r in (details.get("results") or []) if r.get("is_vertical")]
                         if vertical_escalate and v_boxes:
                             fb_text, fb_regions = await loop.run_in_executor(
-                                None, self._run_manga_on_boxes, image_path, v_boxes, fallback_engine
+                                None, self._run_manga_on_boxes, image_path, details["results"], fallback_engine
                             )
                         else:
                             fb_text, fb_regions = await loop.run_in_executor(
@@ -2193,7 +2214,7 @@ class Plugin:
                                 f"Low MeikiOCR confidence ({details['mean_conf']}); escalated to manga-ocr ({fb_regions} regions)"
                             )
                             text = fb_text
-                            details = {}
+                            details = {"speaker": details.get("speaker", "")}
                 if self.config.get("auto_copy_clipboard", False) and text:
                     try:
                         subprocess.run(["wl-copy", text], check=False)
