@@ -73,6 +73,8 @@ Enable **Settings → Live dialogue** for the running game. A game adapter can s
 
 For **RPG Maker MV/MZ**, start the game, enable the stream, choose **Install RPG Maker dialogue plugin** and restart the game. The button appears for recognized unpacked desktop layouts. The game must allow NW.js to use Node HTTP and use standard message windows. Installation writes `js/plugins/DeckyYomi.js` and appends a registration to `js/plugins.js` under the game root or `www/`. Use **Remove RPG Maker dialogue plugin** while the game is running and restart to undo it. Disabling the listener leaves the plugin installed. The plugin checks for the matching game on the local bridge before sending text.
 
+For **Godot 4 and Unity TextMeshPro**, the [source adapters](scripts/adapters/README.md) let a cooperating game or mod send the selected dialogue widget to the listener. These require integration in the game project or a supported mod. Engine detection alone cannot enable them.
+
 **Auto** OCR can separate a likely speaker name from the sentence and exclude groups of small menu labels. The overlay and Read tab show the possible speaker. If it belongs in the sentence, use **Include … in editable text** and **Look up text**. Manual crops bypass these layout rules.
 
 - **Settings** shows source status when opened or refreshed. Reset a mistaken selection, choose a thread manually, or use OCR for shortcuts until the listener stops.

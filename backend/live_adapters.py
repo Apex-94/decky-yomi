@@ -367,7 +367,7 @@ class LoopbackHookBridge:
 
         app.router.add_get("/health", health)
         app.router.add_post("/push", push)
-        engine_route = "/{engine:rpgmaker|renpy}/{app_id}"
+        engine_route = "/{engine:rpgmaker|renpy|godot|unity}/{app_id}"
         app.router.add_head(engine_route, check_game)
         app.router.add_post(engine_route, push)
         app.router.add_get("/ws", ws_handler)

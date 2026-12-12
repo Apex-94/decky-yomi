@@ -119,7 +119,7 @@ class LiveAdaptersTest(unittest.TestCase):
                 port = await bridge.start()
                 try:
                     async with aiohttp.ClientSession() as session:
-                        for engine in ("renpy", "rpgmaker"):
+                        for engine in ("renpy", "rpgmaker", "godot", "unity"):
                             url = f"http://127.0.0.1:{port}/{engine}"
                             async with session.head(url + "/400420") as resp:
                                 self.assertEqual(resp.status, 204)
