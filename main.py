@@ -32,6 +32,7 @@ if os.path.exists(PY_MODULES) and PY_MODULES not in sys.path:
     sys.path.insert(0, PY_MODULES)
 
 from backend.text_source import DialogueSource, boot_time, load_dialogue_history
+from backend import rpgmaker
 from backend.live_adapters import LoopbackHookBridge
 from backend.engine_detector import (
     detect_game_engine,
@@ -2180,6 +2181,27 @@ class Plugin:
         """Return the atomic per-game learned hook profile store (`hook_profiles.json`)."""
         base = Path(self.data_dir or "/tmp")
         return HookProfileStore(base / "hook_profiles.json")
+
+    @traced
+    async def set_rpgmaker_adapter(self, app_id: str, enabled: bool) -> dict:
+        """Only modify the detected game on explicit install/remove requests."""
+        if not (isinstance(app_id, str) and app_id.isascii() and app_id.isdecimal()
+                and len(app_id) <= 20 and type(enabled) is bool):
+            return {"ok": False, "error": "Invalid game or action."}
+        async with self._get_source_lock():
+            if enabled and (not self.live_source or self.live_source.app_id != app_id
+                            or not self.live_bridge or self.live_bridge.port != 8767):
+                return {"ok": False, "error": "Enable the game stream and check the local bridge first."}
+            info = await asyncio.to_thread(detect_game_engine, app_id)
+            if (not info.running or info.framework != "rpgmaker" or info.anti_cheat_detected
+                    or "rpgmaker_plugin" not in info.providers):
+                return {"ok": False, "error": "No supported RPG Maker game is running."}
+            try:
+                await asyncio.to_thread(rpgmaker.update_adapter, info.game_dir, app_id, enabled)
+            except (ValueError, OSError) as exc:
+                return {"ok": False, "error": str(exc)}
+            self._hook_needs_restart = enabled
+            return {"ok": True}
 
     @traced
     async def detect_running_engine(self, app_id: str = "") -> dict:

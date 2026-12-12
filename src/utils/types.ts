@@ -79,6 +79,7 @@ export interface DetectedGameEngine {
   running: boolean;
   engine: string;
   engine_detail: string;
+  providers?: string[];
   game_pid: number;
   game_dir: string;
   exe_path: string;

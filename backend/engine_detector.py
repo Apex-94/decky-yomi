@@ -15,6 +15,8 @@ import re
 import socket
 from typing import Any, Optional
 
+from backend import rpgmaker
+
 MANAGED_HOOK_MARKER = "# DECKY_YOMI_MANAGED_HOOK"
 HOOK_FILENAME = "yomi_live_hook.rpy"
 
@@ -67,6 +69,8 @@ init -999 python:
     class _YomiRenpyPublisher(object):
         def __init__(self):
             self.lock = threading.Lock()
+            self.ready = threading.Event()
+            self.utterance = 0
             self.sock = None
             self.seq = 0
             self.state = "cleared"
@@ -82,21 +86,30 @@ init -999 python:
             t.start()
 
         def _send_http_fallback(self, payload):
+            conn = None
             try:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 conn = _yomi_httplib.HTTPConnection(_YOMI_BRIDGE_HOST, _YOMI_BRIDGE_PORT, timeout=0.8)
-                conn.request("POST", "/push", body=body, headers={"Content-Type": "application/json"})
+                path = "/renpy/" + _YOMI_APP_ID
+                conn.request("HEAD", path)
                 resp = conn.getresponse()
                 resp.read()
-                conn.close()
+                if resp.status != 204 or resp.getheader("X-Decky-Yomi") != "renpy-v1":
+                    return False
+                conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                resp.read()
                 return 200 <= resp.status < 300
             except Exception:
                 return False
+            finally:
+                if conn is not None:
+                    conn.close()
 
-        def _send_unlocked(self, state, text=""):
+        def _send_unlocked(self, state, text, utterance):
             if not _YOMI_APP_ID:
                 return
-            payload = {"seq": self.seq, "state": state}
+            payload = {"seq": self.seq, "state": state, "source": "renpy", "utterance": str(utterance)}
             if state == "visible":
                 payload["text"] = text
             try:
@@ -118,22 +131,27 @@ init -999 python:
                     except Exception:
                         pass
                     self.sock = None
-            if self._send_http_fallback({"state": state, "text": text}):
+            if self._send_http_fallback(payload):
                 self.seq += 1
 
         def _heartbeat_loop(self):
             while True:
-                time.sleep(1.0)
+                self.ready.wait(1.0)
                 with self.lock:
-                    if self.state in ("visible", "partial", "cleared"):
-                        self._send_unlocked(self.state, self.text)
+                    if not self.ready.is_set() and self.state != "visible":
+                        continue
+                    self.ready.clear()
+                    snapshot = self.state, self.text, self.utterance
+                self._send_unlocked(*snapshot)
 
         def publish(self, state, text=""):
             self._ensure_thread()
             with self.lock:
+                if state == "partial":
+                    self.utterance += 1
                 self.state = state
                 self.text = text if state == "visible" else ""
-                self._send_unlocked(self.state, self.text)
+                self.ready.set()
 
     def _yomi_get_config(name, default=None):
         try:
@@ -143,15 +161,15 @@ init -999 python:
 
     _yomi_pub = _YomiRenpyPublisher()
     _yomi_current_text = ""
+    _yomi_filtered_text = ""
+    _yomi_showing = False
     _yomi_prev_filter = _yomi_get_config("say_menu_text_filter", None)
 
     def _yomi_text_filter(s):
-        global _yomi_current_text
+        global _yomi_filtered_text
         if _yomi_prev_filter is not None:
             s = _yomi_prev_filter(s)
-        cleaned = _yomi_clean_tags(s)
-        if cleaned.strip():
-            _yomi_current_text = cleaned
+        _yomi_filtered_text = _yomi_to_text(s)
         return s
 
     try:
@@ -160,7 +178,7 @@ init -999 python:
         pass
 
     def _yomi_char_callback(event, interact=True, **kwargs):
-        global _yomi_current_text
+        global _yomi_current_text, _yomi_filtered_text, _yomi_showing
         if not interact:
             return
         if event == "show":
@@ -170,20 +188,21 @@ init -999 python:
                     what = getattr(renpy.store, "_last_say_what", None)
                 except Exception:
                     what = None
-            cleaned = _yomi_clean_tags(what)
-            if cleaned.strip():
-                _yomi_current_text = cleaned
+            # Character callbacks give offsets in the original, tagged string.
+            # Keep earlier text still on screen, excluding future pause segments.
+            raw = _yomi_to_text(what) or _yomi_filtered_text
+            end = kwargs.get("end")
+            if isinstance(end, int):
+                raw = raw[:max(0, end)]
+            _yomi_current_text = _yomi_clean_tags(raw)
+            _yomi_showing = True
             _yomi_pub.publish("partial")
-        elif event == "slow_done":
-            if not _yomi_current_text.strip():
-                try:
-                    what = getattr(renpy.store, "_last_say_what", None)
-                except Exception:
-                    what = None
-                _yomi_current_text = _yomi_clean_tags(what)
+        elif event == "slow_done" and _yomi_showing:
             if _yomi_current_text.strip():
                 _yomi_pub.publish("visible", _yomi_current_text)
-        elif event == "end":
+        elif event == "end" or (event == "interact_done" and kwargs.get("exception")):
+            _yomi_showing = False
+            _yomi_filtered_text = ""
             _yomi_current_text = ""
             _yomi_pub.publish("cleared")
 
@@ -300,7 +319,7 @@ def _collect_steam_app_procs(app_id: str, proc_root: Path = Path("/proc")) -> tu
         if ppid is not None:
             children.setdefault(ppid, []).append(pid)
         joined = " ".join(cmd)
-        if marker in joined and ("reaper" in cmd[0] or "SteamLaunch" in joined):
+        if re.search(r"(?<!\w)" + re.escape(marker) + r"(?!\d)", joined) and ("reaper" in cmd[0] or "SteamLaunch" in joined):
             root_pids.append(pid)
 
     if not root_pids:
@@ -538,7 +557,8 @@ def _extract_game_paths(tree: list[tuple[int, list[str]]]) -> tuple[int, str, st
             best_dir = str(Path(py_arg).parent)
         else:
             p = Path(exe)
-            if p.parent.name in ("linux-x86_64", "linux-i686", "linux-aarch64", "linux-arm64") and p.parent.parent.name == "lib":
+            if (p.parent.name.removeprefix("py3-") in ("linux-x86_64", "linux-i686", "linux-aarch64", "linux-arm64")
+                    and p.parent.parent.name == "lib"):
                 best_dir = str(p.parent.parent.parent)
             elif p.exists():
                 best_dir = str(p.parent)
@@ -695,7 +715,7 @@ def detect_game_engine(app_id: str, proc_root: Path = Path("/proc")) -> Detected
             arch_label = f"/{info.pe_arch}" if info.pe_arch else ""
             info.engine_detail = f"Unity ({backend}, Proton{arch_label}) — LunaHook + :8767 bridge"
         else:
-            providers.extend(["loopback_bridge", "heap_scanner", "ocr"])
+            providers.extend(["loopback_bridge", "ocr"])
             if info.anti_cheat_detected:
                 info.engine_detail = f"Unity ({backend}) — {info.anti_cheat_detected} detected (process hook disabled)"
             else:
@@ -705,13 +725,20 @@ def detect_game_engine(app_id: str, proc_root: Path = Path("/proc")) -> Detected
 
     if info.framework == "rpgmaker":
         info.engine = "rpgmaker"
+        js = rpgmaker.plugin_directory(info.game_dir)
+        if js and not info.anti_cheat_detected:
+            providers.append("rpgmaker_plugin")
+            info.hook_installed = rpgmaker.installed(js, app_id)
+            info.hook_path = str(js / "plugins" / rpgmaker.SCRIPT.name)
         if proton_hook_ready:
             info.hook_supported = True
             providers.extend(["lunahook", "loopback_bridge", "ocr"])
             info.engine_detail = "RPG Maker MV/MZ (Proton) — LunaHook + :8767 bridge"
         else:
-            providers.extend(["loopback_bridge", "heap_scanner", "ocr"])
+            providers.extend(["loopback_bridge", "ocr"])
             info.engine_detail = "RPG Maker MV/MZ — bridge ready on :8767"
+        if "rpgmaker_plugin" in providers:
+            info.engine_detail = "RPG Maker MV/MZ — desktop dialogue plugin available"
         info.providers = providers
         return info
 
@@ -722,7 +749,7 @@ def detect_game_engine(app_id: str, proc_root: Path = Path("/proc")) -> Detected
             providers.extend(["lunahook", "loopback_bridge", "ocr"])
             info.engine_detail = "Godot (Proton) — LunaHook + :8767 bridge"
         else:
-            providers.extend(["loopback_bridge", "heap_scanner", "ocr"])
+            providers.extend(["loopback_bridge", "ocr"])
             info.engine_detail = "Godot — bridge ready on :8767"
         info.providers = providers
         return info
@@ -741,7 +768,7 @@ def detect_game_engine(app_id: str, proc_root: Path = Path("/proc")) -> Detected
         return info
 
     info.engine = "native"
-    info.providers = ["loopback_bridge", "heap_scanner", "ocr"]
+    info.providers = ["loopback_bridge", "ocr"]
     info.engine_detail = "Native Linux game (OCR fallback / :8767 bridge)"
     return info
 

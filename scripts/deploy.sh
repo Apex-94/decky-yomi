@@ -22,7 +22,7 @@ echo "==> Syncing runtime files to $PLUGIN_DIR..."
 mkdir -p "$PLUGIN_DIR/dist" "$PLUGIN_DIR/backend" "$PLUGIN_DIR/defaults" "$PLUGIN_DIR/assets"
 cp -r dist/* "$PLUGIN_DIR/dist/"
 cp main.py "$PLUGIN_DIR/"
-cp backend/*.py backend/*.sh backend/requirements.txt "$PLUGIN_DIR/backend/"
+cp backend/*.py backend/DeckyYomi.js backend/*.sh backend/requirements.txt "$PLUGIN_DIR/backend/"
 if [ -f backend/lunahook_cli.c ]; then
   cp backend/lunahook_cli.c "$PLUGIN_DIR/backend/"
 fi

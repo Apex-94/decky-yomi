@@ -61,6 +61,8 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
   const [installingTextractor, setInstallingTextractor] = useState(false);
   const [pendingLunaPlan, setPendingLunaPlan] = useState<LunaHookInstallPlan | null>(null);
   const [attachingHook, setAttachingHook] = useState(false);
+  const [adapterMessage, setAdapterMessage] = useState("");
+  const [changingAdapter, setChangingAdapter] = useState(false);
   const [hookCodeDraft, setHookCodeDraft] = useState("");
 
   const refreshLiveStatus = async () => {
@@ -391,6 +393,9 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
   }
 
   const appId = runningAppId();
+  const engine = liveStatus?.engine_info;
+  const canUseProton = !!appId && engine?.app_id === appId && !engine.anti_cheat_detected &&
+    (engine.providers?.includes("lunahook") ?? engine.engine === "proton_win32");
   return (
     <>
       {/* ── Hardware Controls & Shortcuts ── */}
@@ -429,6 +434,31 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
             }}
           />
         </PanelSectionRow>
+        {engine?.app_id === appId && engine?.providers?.includes("rpgmaker_plugin") && (
+          <>
+            <PanelSectionRow>
+              <ButtonItem layout="below"
+                description={engine.hook_installed
+                  ? "Removes the Yomi plugin and its registration. Restart the game to finish."
+                  : "Adds DeckyYomi.js and registers it in the game’s js/plugins.js. Restart to send visible messages to Yomi. Remove it here before disabling the stream."}
+                disabled={changingAdapter || (!engine.hook_installed && (!liveStatus?.enabled || liveStatus.bridge_port !== 8767))}
+                onClick={async () => {
+                  setChangingAdapter(true);
+                  const install = !engine.hook_installed;
+                  try {
+                    const result = await call<[string, boolean], {ok: boolean; error?: string}>(
+                      "set_rpgmaker_adapter", appId, install);
+                    setAdapterMessage(result.ok ? (install ? "Installed. Restart the game to begin." : "Removed. Restart the game to finish.") : result.error || "Could not update adapter.");
+                    await refreshLiveStatus();
+                  } catch (error) { setAdapterMessage(String(error)); }
+                  finally { setChangingAdapter(false); }
+                }}>
+                {engine.hook_installed ? "Remove RPG Maker dialogue plugin" : "Install RPG Maker dialogue plugin"}
+              </ButtonItem>
+            </PanelSectionRow>
+            {adapterMessage && <PanelSectionRow><small>{adapterMessage}</small></PanelSectionRow>}
+          </>
+        )}
         {liveStatus?.engine_info?.running && (
           <PanelSectionRow>
             <div style={{ fontSize: "11px", color: "#8ab4f8", lineHeight: 1.4, padding: "2px 0" }}>
@@ -447,7 +477,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
                     : `🟡 Adapter connected (App ${liveStatus.app_id}) — waiting for line`
                   : `⚪ Waiting for adapter (App ${liveStatus.app_id})`}
               </div>
-              {liveStatus.engine_info?.hook_installed && (
+              {liveStatus.engine_info?.engine === "renpy" && liveStatus.engine_info.hook_installed && (
                 <div>
                   {liveStatus.needs_restart
                     ? "🔁 Ren'Py hook installed — restart game (or Shift+R) once to load it"
@@ -481,7 +511,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
             </div>
           </PanelSectionRow>
         )}
-        {liveStatus?.engine_info?.engine === "proton_win32" && !liveStatus.lunahook_installed && !pendingLunaPlan && (
+        {liveStatus && canUseProton && !liveStatus.lunahook_installed && !pendingLunaPlan && (
           <PanelSectionRow>
             <ButtonItem
               layout="below"
@@ -556,7 +586,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
           </>
         )}
         {liveStatus?.enabled &&
-          liveStatus.engine_info?.engine === "proton_win32" &&
+          canUseProton &&
           (liveStatus.lunahook_installed || liveStatus.textractor_installed) &&
           !liveStatus.engine_info?.anti_cheat_detected && (
             <PanelSectionRow>
@@ -580,7 +610,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
               )}
             </PanelSectionRow>
           )}
-        {liveStatus?.enabled && liveStatus.engine_info?.engine === "proton_win32" && (
+        {liveStatus?.enabled && canUseProton && (
           <>
             <PanelSectionRow>
               <TextField

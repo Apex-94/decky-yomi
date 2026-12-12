@@ -75,6 +75,15 @@ class EngineDetectorTest(unittest.TestCase):
             exec(compile(py_block, "yomi_live_hook.rpy", "exec"), ns)
             self.assertEqual(len(cfg.all_character_callbacks), 1)
             self.assertIsNotNone(cfg.say_menu_text_filter)
+            callback = cfg.all_character_callbacks[0]
+            updates = []
+            ns["_yomi_pub"].publish = lambda *args: updates.append(args)
+            callback("show", what="先に{w}続き", end=2)
+            cfg.say_menu_text_filter("別の選択肢")
+            callback("slow_done")
+            callback("end")
+            callback("slow_done")
+            self.assertEqual(updates, [("partial",), ("visible", "先に"), ("cleared",)])
 
             # Uninstall removes managed file and stale .rpyc
             rpyc = hook_file.with_suffix(".rpyc")
@@ -89,6 +98,35 @@ class EngineDetectorTest(unittest.TestCase):
             self.assertFalse(ok2)
             self.assertFalse(uninstall_renpy_hook(info.game_dir))
             self.assertTrue(hook_file.exists())
+
+    def test_desktop_rpgmaker_install_remove_and_conflicts(self):
+        from backend import rpgmaker
+
+        for layout, windows in (("www", "rpg_windows.js"), ("", "rmmz_windows.js")):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                base = root / layout
+                (base / "data").mkdir(parents=True)
+                (base / "data/System.json").write_text("{}")
+                js = base / "js"
+                (js / "plugins").mkdir(parents=True)
+                (js / windows).touch()
+                registry = js / "plugins.js"
+                before = b"var $plugins = [];\r\n"
+                registry.write_bytes(before)
+                target = js / "plugins/DeckyYomi.js"
+                rpgmaker.update_adapter(root, "42", True)
+                rpgmaker.update_adapter(root, "42", True)
+                self.assertTrue(rpgmaker.installed(js, "42"))
+                self.assertEqual(registry.read_bytes(), before + rpgmaker.REGISTRATION)
+                rpgmaker.update_adapter(root, "42", False)
+                self.assertEqual(registry.read_bytes(), before)
+                self.assertFalse(target.exists())
+                target.write_text("// custom")
+                for enable in (True, False):
+                    with self.assertRaises(ValueError):
+                        rpgmaker.update_adapter(root, "42", enable)
+                self.assertEqual(target.read_text(), "// custom")
 
     def test_detects_unity_rpgmaker_and_proton_engines(self):
         with tempfile.TemporaryDirectory() as tmp:
