@@ -106,3 +106,9 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the high-level system diagram, captur
 ## License
 
 [GPL-3.0](LICENSE)
+
+### Automatic dialogue layout
+
+With **Auto-Detect Dialogue Box** selected, full-screen MeikiOCR can separate a short nameplate above the sentence. Read and the overlay show it as a possible speaker. Use **Include … in editable text** and **Look up text** to restore a misclassified first line. Manual crops bypass this step. An empty cached crop triggers one full-screen attempt. Only automatically learned regions are invalidated.
+
+Character scores and image-based corrections use the same private frame, including in the packaged worker. The evaluation script uses the same evidence as the capture pipeline. On the 20 local development screenshots with Auto mode, branch defaults and installed models, mean normalized dialogue accuracy rose from 93.00% to 99.02% and normalized exact matches rose from 9 to 18. These screenshots informed the layout rules. Performance on unseen games remains unmeasured.

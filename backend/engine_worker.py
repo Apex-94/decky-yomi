@@ -16,7 +16,7 @@ plugin.data_dir = data_dir
 plugin.config_path = os.path.join(data_dir, 'config.json')
 plugin._load_config()
 allowed = {
-    '_init_engines', 'get_engine_status', 'run_ocr', 'segment_text',
+    '_init_engines', 'get_engine_status', 'run_ocr', '_analyze_frame', 'segment_text',
     'analyze_text', 'lookup_word', 'detect_dialogue_region',
     'get_ai_status', 'download_ai_reranker', 'unload_ai_models',
 }

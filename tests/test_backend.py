@@ -471,16 +471,21 @@ class TestDeckyYomiBackend(unittest.TestCase):
                     second_captured.set()
                 return path
 
-            async def fake_ocr(image_path):
+            async def fake_ocr(image_path, with_layout):
                 with open(image_path, "rb") as f:
                     data = f.read().decode()
-                return "猫" if data == "PNG_PAYLOAD_1" else "犬"
+                word = "猫" if data == "PNG_PAYLOAD_1" else "犬"
+                return word, {"chars": [{"char": word}], "speaker": word + "さん"}
 
-            async def fake_analyze(raw_text, image_path=""):
+            async def fake_analyze(raw_text, image_path="", chars=None):
+                await asyncio.sleep(0)
+                self.assertEqual(chars, [{"char": raw_text}])
+                self.assertNotEqual(os.path.basename(image_path), "capture.png")
+                self.assertTrue(os.path.isfile(image_path))
                 return {"raw_text": raw_text, "words": [], "image_path": image_path, "timestamp": "t"}
 
             with patch.object(self.plugin, "capture_screen", side_effect=fake_capture), \
-                 patch.object(self.plugin, "run_ocr", side_effect=fake_ocr), \
+                 patch.object(self.plugin, "_read_frame", side_effect=fake_ocr), \
                  patch.object(self.plugin, "analyze_text", side_effect=fake_analyze):
                 t1 = asyncio.create_task(self.plugin.capture_and_analyze())
                 await capture_ready.wait()
@@ -489,6 +494,8 @@ class TestDeckyYomiBackend(unittest.TestCase):
 
             self.assertEqual(res1["raw_text"], "猫")
             self.assertEqual(res2["raw_text"], "犬")
+            self.assertEqual(res1["ocr_speaker"], "猫さん")
+            self.assertEqual(res2["ocr_speaker"], "犬さん")
             leftovers = [f for f in os.listdir(self.test_dir) if f.startswith("capture-")]
             self.assertEqual(leftovers, [])
             latest = os.path.join(self.test_dir, "capture.png")
@@ -497,6 +504,29 @@ class TestDeckyYomiBackend(unittest.TestCase):
                 self.assertIn(f.read(), (b"PNG_PAYLOAD_1", b"PNG_PAYLOAD_2"))
 
         asyncio.run(run())
+
+    def test_cached_crop_miss_retries_full_frame_once(self):
+        from unittest.mock import patch, Mock, call
+
+        self.plugin.config.update(ocr_mode="auto", enable_roi_cache=True)
+        cache = Mock()
+        crop = {"x": 10, "y": 60, "w": 80, "h": 20}
+        cache.get_roi.return_value = crop
+        boxes = [{"text": "帰ろう", "bbox": [14, 15, 50, 30]}]
+        replies = [({"error": "No text detected"}, [], 0, 0),
+                   ({"raw_text": "帰ろう"}, boxes, 1280, 800)]
+        with (patch.object(self.plugin, "_get_roi_cache", return_value=cache),
+              patch.object(self.plugin, "_capture_stable_frame", side_effect=["crop.png", "full.png"]) as frames,
+              patch.object(self.plugin, "_analyze_frame", side_effect=replies) as analyze,
+              patch.object(self.plugin, "_publish_latest_capture"),
+              patch.object(self.plugin, "_cleanup_file") as cleanup):
+            result = asyncio.run(self.plugin.capture_and_analyze(app_id="42"))
+        self.assertEqual(result["raw_text"], "帰ろう")
+        self.assertEqual(frames.await_args_list, [call(crop), call(None)])
+        self.assertEqual(analyze.await_args_list, [call("crop.png", False), call("full.png", True)])
+        self.assertEqual(cleanup.call_args_list, [call("crop.png"), call("full.png")])
+        cache.reset_automatic_roi.assert_called_once_with("42")
+        cache.update_from_capture.assert_called_once_with("42", boxes, 1280, 800)
 
     def test_frozen_worker_exit_clears_readiness_and_reinitializes_replacement(self):
         """Stopping the frozen worker clears readiness and re-initializes the replacement before its first request."""
