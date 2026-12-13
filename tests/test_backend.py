@@ -511,7 +511,8 @@ class TestDeckyYomiBackend(unittest.TestCase):
         self.plugin.config.update(ocr_mode="auto", enable_roi_cache=True)
         cache = Mock()
         crop = {"x": 10, "y": 60, "w": 80, "h": 20}
-        cache.get_roi.return_value = crop
+        cache.capture_roi.return_value = crop
+        cache.is_manual.return_value = False
         boxes = [{"text": "帰ろう", "bbox": [14, 15, 50, 30]}]
         replies = [({"error": "No text detected"}, [], 0, 0),
                    ({"raw_text": "帰ろう"}, boxes, 1280, 800)]
@@ -523,10 +524,10 @@ class TestDeckyYomiBackend(unittest.TestCase):
             result = asyncio.run(self.plugin.capture_and_analyze(app_id="42"))
         self.assertEqual(result["raw_text"], "帰ろう")
         self.assertEqual(frames.await_args_list, [call(crop), call(None)])
-        self.assertEqual(analyze.await_args_list, [call("crop.png", False), call("full.png", True)])
+        self.assertEqual(analyze.await_args_list, [call("crop.png", "crop"), call("full.png", True)])
         self.assertEqual(cleanup.call_args_list, [call("crop.png"), call("full.png")])
-        cache.reset_automatic_roi.assert_called_once_with("42")
-        cache.update_from_capture.assert_called_once_with("42", boxes, 1280, 800)
+        cache.cached_result.assert_called_once_with("42", readable=False, width=0, height=0)
+        cache.update_from_capture.assert_not_called()
 
     def test_frozen_worker_exit_clears_readiness_and_reinitializes_replacement(self):
         """Stopping the frozen worker clears readiness and re-initializes the replacement before its first request."""
