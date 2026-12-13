@@ -77,6 +77,16 @@ If you want to pre-install Python dependencies manually before deploying, run `.
 - **Y**: Re-capture and re-read
 - **B** (or hold `L4`): Close overlay
 
+Auto, Fullscreen and the two bottom presets can separate a possible speaker from the dialogue. Try Bottom 40% if a smaller crop cuts off the name. When **Remember Dialogue Area** (`DialogueROICache`) is enabled, learned profiles also preserve a separate `speaker_region` and expand wide dialogue bands to avoid horizontal or nameplate clipping. Manual selections keep their original boundaries.
+
+**OCR Accuracy → Retry Uncertain Speaker Names** is off by default. Enabling it downloads [VOCR6 Large](https://github.com/bee-san/vita-vn-ocr/releases/tag/v0.5.1-onnx.2) (`VOCR6.2_L_fast.onnx`, 2.5 MB, non-commercial use, SHA-256 verified) and reads uncertain name crops locally. MeikiOCR still reads the screen; a different reading appears beside the original as an optional suggestion.
+
+**OCR Accuracy → Suggest Missed Speakers** is off by default. Enabling it downloads `textspot8_int8.onnx` and `VOCR6.2_L_fast.onnx` (2.6 MB total, non-commercial use) and runs locally when layout rules find no speaker. Suggested names leave dialogue text, word lookup, and restoration controls unchanged.
+
+For **Bottom 40%**, enabling **Suggest Missed Speakers** reveals two additional experimental toggles (both off by default):
+- **Try Extra Speaker Suggestions**: Runs the bundled 26-feature logistic speaker ranker (`defaults/speaker-v1.json`, SHA-256 verified) when earlier checks abstain near quoted dialogue. If **Retry Uncertain Speaker Names** is also enabled, close top-2 character margins trigger a VOCR6 retry.
+- **Try Visual Layout Detector (YOLOX-Nano)**: Downloads and SHA-256-verifies an Apache-2.0 `YOLOX-Nano` (`960×256` FP32, `3.48 MB`) detector (`get_yolox_status` / `install_yolox`) with edge/disagreement-triggered adaptive `VOCR6` crop expansion and validated `speaker_region` worker fallback when earlier speaker checks abstain. Missing or unverified weights fall back safely without affecting dialogue capture.
+
 The overlay groups expressions such as 気をつけて and inflections such as 行った. The reading above each group follows the text on screen. Its dictionary entry shows the base form, such as 行く【いく】, with one sense displayed at a time. To fix a recognition error, open the **Read** tab, edit the captured text, and choose **Look up text**.
 
 Yomitan imports support term banks with plain or structured definitions. Structured definitions are displayed and exported as text. The import result lists skipped bank types, including frequency and pitch metadata.
@@ -125,7 +135,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the high-level system diagram, captur
 
 ## Third-Party Models & Dictionaries
 
-- **OCR Models & Runtimes:** [MeikiOCR](https://github.com/rtr46/meikiocr) ([ONNX Runtime](https://onnxruntime.ai/)), [manga-ocr](https://github.com/kha-white/manga-ocr) ([PyTorch](https://pytorch.org/) / [Transformers](https://huggingface.co/docs/transformers))
+- **OCR Models & Runtimes:** [MeikiOCR](https://github.com/rtr46/meikiocr) ([ONNX Runtime](https://onnxruntime.ai/)), [manga-ocr](https://github.com/kha-white/manga-ocr) ([PyTorch](https://pytorch.org/) / [Transformers](https://huggingface.co/docs/transformers)), optional [YOLOX-Nano](https://github.com/Megvii-BaseDetection/YOLOX) (Apache-2.0), optional [VOCR6 Large & TextSpot8](https://github.com/bee-san/vita-vn-ocr) (non-commercial)
 - **Japanese NLP & Dictionaries:** [fugashi](https://github.com/polm/fugashi) + [unidic-lite](https://github.com/polm/unidic-lite) (MeCab), [jamdict](https://github.com/neocl/jamdict) ([JMDict](https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project) + [KANJIDIC2](https://www.edrdg.org/wiki/index.php/KANJIDIC_Project)), Yomitan `.zip` & Pixiv dictionary formats
 
 ## License
