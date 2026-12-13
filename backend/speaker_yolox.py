@@ -1,0 +1,452 @@
+"""Optional conditional YOLOX-Nano 960x256 FP32 speaker detector and adaptive VOCR6 consensus."""
+from collections import Counter
+import hashlib
+from functools import lru_cache
+from pathlib import Path
+import tempfile
+import urllib.request
+
+import numpy as np
+
+from backend.speaker_candidates import _is_dialogue_text, _label, _looks_like_menu_or_status, _overlap
+from backend.speaker_classifier import norm
+from backend.speaker_ocr import MODEL, read_name
+
+YOLOX_MODEL = "yolox_nano_960x256_fp32.onnx"
+YOLOX_VERSION = "v3-real"
+YOLOX_INPUT_WH = (960, 256)
+ASSETS = {
+    YOLOX_MODEL: (3653876, "1ead48c76027ccde82749a0e25a61e127b73d26935606711475135f5b20f5c24"),
+}
+DEFAULT_YOLOX_URL = "https://github.com/Apex-94/decky-yomi/releases/download/yolox-models/" + YOLOX_MODEL
+
+_GRID_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _grid_and_strides(target_w: int, target_h: int) -> tuple[np.ndarray, np.ndarray]:
+    key = (target_w, target_h)
+    if key not in _GRID_CACHE:
+        grids, strides = [], []
+        for s in (8, 16, 32):
+            gh, gw = target_h // s, target_w // s
+            yv, xv = np.meshgrid(np.arange(gh), np.arange(gw), indexing="ij")
+            g = np.stack((xv, yv), axis=2).reshape(-1, 2).astype(np.float32)
+            grids.append(g)
+            strides.append(np.full((len(g), 1), float(s), dtype=np.float32))
+        _GRID_CACHE[key] = (np.concatenate(grids, axis=0), np.concatenate(strides, axis=0))
+    return _GRID_CACHE[key]
+
+
+@lru_cache(maxsize=1)
+def _load_yolox(path: Path, mtime: int, size: int):
+    import onnxruntime as ort
+    expected_size, expected_sha = ASSETS[path.name]
+    if size != expected_size:
+        raise ValueError("Invalid YOLOX model size")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected_sha:
+        raise ValueError("Invalid YOLOX model digest")
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 3
+    options.inter_op_num_threads = 1
+    options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    return ort.InferenceSession(data, options, providers=["CPUExecutionProvider"])
+
+
+def load_yolox_session(path: Path):
+    """Load and SHA-256 verify YOLOX-Nano ONNX session."""
+    stat = path.stat()
+    return _load_yolox(path, stat.st_mtime_ns, stat.st_size)
+
+
+def yolox_model_status(data_dir: str | Path, asset: str = YOLOX_MODEL) -> dict:
+    """Return installation and SHA-256 verification status for YOLOX-Nano."""
+    expected_size, expected_sha = ASSETS[asset]
+    path = Path(data_dir, "models", "yolox", asset)
+    status = {
+        "model": asset,
+        "version": YOLOX_VERSION,
+        "installed": False,
+        "verified": False,
+        "size": expected_size,
+        "sha256": expected_sha,
+        "path": str(path),
+        "error": "",
+    }
+    if not path.is_file():
+        status["error"] = "missing"
+        return status
+    status["installed"] = True
+    try:
+        actual_size = path.stat().st_size
+        if actual_size != expected_size:
+            status["error"] = "invalid_size"
+            return status
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected_sha:
+            status["error"] = "invalid_digest"
+            return status
+    except OSError:
+        status["error"] = "unreadable"
+        return status
+    status["verified"] = True
+    return status
+
+
+def install_detector(data_dir: str | Path, url: str | None = None, progress_cb=None, asset: str = YOLOX_MODEL) -> dict:
+    """Download and SHA-256 verify YOLOX-Nano ONNX weights before atomic placement."""
+    from backend.local_ai import build_ssl_context
+
+    status = yolox_model_status(data_dir, asset=asset)
+    if status["verified"]:
+        if progress_cb:
+            progress_cb(100, status["size"], status["size"])
+        return {**status, "already_installed": True}
+
+    source_url = (url or DEFAULT_YOLOX_URL).strip()
+    if not source_url.startswith("https://"):
+        raise ValueError("YOLOX download URL must use https://")
+
+    expected_size, expected_sha = ASSETS[asset]
+    path = Path(status["path"])
+    chunks = []
+    downloaded = 0
+    with urllib.request.urlopen(source_url, timeout=60, context=build_ssl_context()) as response:
+        while True:
+            chunk = response.read(65536)
+            if not chunk:
+                break
+            downloaded += len(chunk)
+            if downloaded > expected_size + 1:
+                raise ValueError("YOLOX download exceeded expected size")
+            chunks.append(chunk)
+            if progress_cb and expected_size > 0:
+                progress_cb(min(99, int(downloaded * 100 / expected_size)), downloaded, expected_size)
+
+    data = b"".join(chunks)
+    if len(data) != expected_size or hashlib.sha256(data).hexdigest() != expected_sha:
+        raise ValueError("YOLOX download failed SHA-256 verification")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        pending = Path(out.name)
+        try:
+            out.write(data)
+            out.close()
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
+    _load_yolox.cache_clear()
+    if progress_cb:
+        progress_cb(100, expected_size, expected_size)
+    return {**yolox_model_status(data_dir, asset=asset), "already_installed": False}
+
+
+def detect_regions(bgr: np.ndarray, model_path: Path, conf: float = 0.20, nms: float = 0.45) -> list[tuple[int, float, tuple[int, int, int, int]]]:
+    """Run letterboxed 960x256 YOLOX-Nano on a BGR crop and return [(class_id, score, (x1,y1,x2,y2))]."""
+    import cv2
+
+    H, W = bgr.shape[:2]
+    if H <= 0 or W <= 0:
+        return []
+    tw, th = YOLOX_INPUT_WH
+    scale = min(tw / W, th / H)
+    nw, nh = max(1, min(tw, round(W * scale))), max(1, min(th, round(H * scale)))
+    resized = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    canvas = np.full((th, tw, 3), 114, dtype=np.uint8)
+    canvas[:nh, :nw] = resized
+    arr = canvas.transpose(2, 0, 1).astype(np.float32)[None]
+
+    sess = load_yolox_session(model_path)
+    inp_name = sess.get_inputs()[0].name
+    pred = sess.run(None, {inp_name: arr})[0][0]
+
+    grid, st = _grid_and_strides(tw, th)
+    cx = (pred[:, 0:1] + grid[:, 0:1]) * st
+    cy = (pred[:, 1:2] + grid[:, 1:2]) * st
+    bw = np.exp(np.clip(pred[:, 2:3], -10, 10)) * st
+    bh = np.exp(np.clip(pred[:, 3:4], -10, 10)) * st
+    scores = pred[:, 4:5] * pred[:, 5:]
+    cls_ids = scores.argmax(axis=1)
+    cls_scores = scores[np.arange(len(scores)), cls_ids]
+    keep = cls_scores >= conf
+    if not np.any(keep):
+        return []
+
+    cx, cy, bw, bh = cx[keep, 0], cy[keep, 0], bw[keep, 0], bh[keep, 0]
+    cls_ids, cls_scores = cls_ids[keep], cls_scores[keep]
+    boxes_xyxy = np.stack([cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh], axis=1)
+    sx, sy = nw / W, nh / H
+
+    out = []
+    for c in range(pred.shape[1] - 5):
+        mask = cls_ids == c
+        if not np.any(mask):
+            continue
+        bc, sc_arr = boxes_xyxy[mask], cls_scores[mask]
+        idxs = cv2.dnn.NMSBoxes(
+            np.stack([bc[:, 0], bc[:, 1], bc[:, 2] - bc[:, 0], bc[:, 3] - bc[:, 1]], axis=1).tolist(),
+            sc_arr.tolist(),
+            conf,
+            nms,
+        )
+        if len(idxs) > 0:
+            for i in np.array(idxs).reshape(-1):
+                x1, y1, x2, y2 = bc[i]
+                ox1 = max(0, min(W, round(x1 / sx)))
+                oy1 = max(0, min(H, round(y1 / sy)))
+                ox2 = max(0, min(W, round(x2 / sx)))
+                oy2 = max(0, min(H, round(y2 / sy)))
+                if ox2 > ox1 and oy2 > oy1:
+                    out.append((int(c), float(sc_arr[i]), (ox1, oy1, ox2, oy2)))
+    return out
+
+
+def adaptive_read(rgb: np.ndarray, box: tuple[int, int, int, int], read_fn, *, m_lbl: str = "", allow_particle: bool = False) -> tuple[str, dict]:
+    """Run orig+sym VOCR6 first; expand left/right/wide only on disagreement or clipping risk."""
+    H, W = rgb.shape[:2]
+    x, y, r, b = map(int, box)
+    h = max(4, b - y)
+
+    def clip_rect(lx: int, ty: int, rx: int, by: int) -> tuple[int, int, int, int]:
+        return (max(0, lx), max(0, ty), min(W, rx), min(H, by))
+
+    p12 = round(0.12 * h)
+    raw_orig = read_fn(clip_rect(x, y, r, b))
+    raw_sym = read_fn(clip_rect(x - p12, y - p12, r + p12, b + p12))
+    if raw_orig.lstrip().startswith(("「", "『")) or raw_sym.lstrip().startswith(("「", "『")):
+        return "", {"rejected_quote": True, "views_used": 2, "agree": 0}
+
+    v_orig = _label(raw_orig, allow_particle=allow_particle)
+    v_sym = _label(raw_sym, allow_particle=allow_particle)
+    n_orig, n_sym = norm(v_orig), norm(v_sym)
+
+    need_left = (not v_orig or not v_sym or n_orig != n_sym or len(n_orig) <= 4 or (m_lbl and norm(m_lbl) != n_orig) or x <= 12)
+    need_full = (not v_orig or not v_sym or n_orig != n_sym or len(n_orig) <= 1 or (m_lbl and norm(m_lbl) != n_orig) or x <= 12 or r >= W - 12)
+    readings = [("orig", v_orig), ("sym", v_sym)]
+    views_used = 2
+
+    if need_left and x > p12:
+        left_rect = clip_rect(x - round(1.15 * h), y - round(0.25 * h), r + p12, b + p12)
+        if left_rect[2] > left_rect[0] and left_rect[3] > left_rect[1]:
+            raw_l = read_fn(left_rect)
+            views_used += 1
+            if not raw_l.lstrip().startswith(("「", "『")):
+                v_l = _label(raw_l, allow_particle=allow_particle)
+                readings.append(("left_exp", v_l))
+                nv_l = norm(v_l)
+                if nv_l and n_orig and len(nv_l) > len(n_orig) and nv_l.endswith(n_orig):
+                    # Corroborate a left-edge prefix extension with a wider left/top crop.
+                    lw_rect = clip_rect(x - round(1.65 * h), y - round(0.35 * h), r + p12, b + p12)
+                    if lw_rect != left_rect and lw_rect[2] > lw_rect[0] and lw_rect[3] > lw_rect[1]:
+                        raw_lw = read_fn(lw_rect)
+                        views_used += 1
+                        if not raw_lw.lstrip().startswith(("「", "『")):
+                            v_lw = _label(raw_lw, allow_particle=allow_particle)
+                            readings.append(("left_wide", v_lw))
+                            if norm(v_lw) != nv_l:
+                                need_full = True
+
+    if need_full:
+        exp_rects = (
+            ("right_exp", clip_rect(x - p12, y - round(0.10 * h), r + round(0.85 * h), b + p12)),
+            ("wide_exp", clip_rect(x - round(0.50 * h), y - round(0.20 * h), r + round(0.50 * h), b + round(0.20 * h))),
+        )
+        for tag, rect in exp_rects:
+            if rect[2] <= rect[0] or rect[3] <= rect[1]:
+                continue
+            raw_v = read_fn(rect)
+            views_used += 1
+            if raw_v.lstrip().startswith(("「", "『")):
+                continue
+            readings.append((tag, _label(raw_v, allow_particle=allow_particle)))
+
+    valid = [(tag, val) for tag, val in readings if val]
+    if not valid:
+        return "", {"views_used": views_used, "agree": 0}
+
+    for tag, val in valid:
+        nv = norm(val)
+        if tag in ("left_exp", "left_wide", "right_exp", "wide_exp") and len(nv) > len(n_orig) and n_orig and (nv.endswith(n_orig) or nv.startswith(n_orig)):
+            other_ext = sum(1 for _, ov in valid if norm(ov) == nv)
+            if other_ext >= 2 or (m_lbl and norm(m_lbl) == nv):
+                return val, {"views_used": views_used, "agree": other_ext, "meiki_agrees": bool(m_lbl and norm(m_lbl) == nv), "extended": True}
+
+    best_val, best_cnt = Counter(val for _, val in valid).most_common(1)[0]
+    meiki_agrees = bool(m_lbl and norm(m_lbl) == norm(best_val))
+    info = {
+        "views_used": views_used,
+        "agree": best_cnt,
+        "meiki_agrees": meiki_agrees,
+        "extended": False,
+    }
+    if meiki_agrees or (n_orig and n_orig == n_sym and best_cnt >= 2) or best_cnt >= 3:
+        return best_val, info
+    return "", info
+
+
+def _score_quality(feat: dict, quality_model: dict | None) -> float | None:
+    if not quality_model:
+        return None
+    order = quality_model.get("features") or ()
+    w = quality_model.get("w") or ()
+    if len(order) != len(w) or not order:
+        return None
+    z = float(quality_model.get("bias", 0.0)) + sum(float(wi) * float(feat.get(k, 0.0)) for k, wi in zip(order, w))
+    return float(1.0 / (1.0 + np.exp(-np.clip(z, -30.0, 30.0))))
+
+
+def detect_speaker(
+    rgb: np.ndarray,
+    original_rows: list,
+    bounds,
+    data_dir: str | Path,
+    read_fn=None,
+    *,
+    cached_speaker_roi: dict | None = None,
+    quality_model: dict | None = None,
+    box_out: list | None = None,
+    spk_th: float = 0.45,
+    dlg_th: float = 0.25,
+) -> tuple[str, str]:
+    """Run conditional YOLOX-Nano 960x256 FP32 + adaptive VOCR6 and optional speaker-region memory."""
+    if rgb is None or not original_rows:
+        return "", "empty"
+
+    rows = []
+    for r in original_rows:
+        rect = bounds(r)
+        if not rect or r.get("is_vertical"):
+            continue
+        t = (r.get("text") or "").strip()
+        if not t:
+            continue
+        confs = [float(c.get("conf", 1.0)) for c in (r.get("chars") or [])] or [1.0]
+        rows.append((rect, t, min(confs)))
+    if not rows:
+        return "", "empty"
+
+    H, W = rgb.shape[:2]
+    m_dlg = [(b, t) for b, t, _ in rows if _is_dialogue_text(t)]
+    has_quoted = any(t.startswith(("「", "『")) or t.endswith(("」", "』")) for _, t in m_dlg)
+
+    cache: dict[tuple[int, int, int, int], str] = {}
+
+    def read(box: tuple[int, int, int, int]) -> str:
+        if read_fn is not None:
+            return read_fn(box)
+        key = tuple(map(int, box))
+        if key not in cache:
+            x, y, r, b = key
+            cache[key] = read_name(rgb[y:b, x:r], Path(data_dir, "models", "vocr6", MODEL))
+        return cache[key]
+
+    cached_px = None
+    if isinstance(cached_speaker_roi, dict) and cached_speaker_roi.get("w", 0) > 0 and cached_speaker_roi.get("h", 0) > 0:
+        cx1 = max(0, min(W, round(cached_speaker_roi["x"] * W / 100.0)))
+        cy1 = max(0, min(H, round(cached_speaker_roi["y"] * H / 100.0)))
+        cx2 = max(0, min(W, round((cached_speaker_roi["x"] + cached_speaker_roi["w"]) * W / 100.0)))
+        cy2 = max(0, min(H, round((cached_speaker_roi["y"] + cached_speaker_roi["h"]) * H / 100.0)))
+        if cx2 > cx1 and cy2 > cy1:
+            cached_px = (cx1, cy1, cx2, cy2)
+
+    yolox_path = Path(data_dir, "models", "yolox", YOLOX_MODEL)
+    bgr = rgb[:, :, ::-1]
+    dets = []
+    yolox_status = "ok"
+    try:
+        dets = detect_regions(bgr, yolox_path, conf=0.20)
+    except FileNotFoundError:
+        yolox_status = "missing"
+    except Exception:
+        yolox_status = "unavailable"
+
+    spks = [(s, b) for c, s, b in dets if c == 0 and s >= spk_th]
+    dlgs = [(s, b) for c, s, b in dets if c == 1 and s >= dlg_th]
+    uis = [(s, b) for c, s, b in dets if c == 2 and s >= 0.40]
+
+    # When YOLOX did not locate a speaker (or is missing), fall back once to cached speaker_region
+    # if MeikiOCR confirms a dialogue scene and not a menu.
+    if not spks and cached_px and m_dlg and not _looks_like_menu_or_status(rows):
+        m_match = max(((_overlap(cached_px, mb), mt, mc) for mb, mt, mc in rows), default=(0.0, "", 0.0))
+        if not (m_match[0] >= 0.30 and m_match[1].lstrip().startswith(("「", "『"))):
+            m_lbl = _label(m_match[1], allow_particle=has_quoted) if m_match[0] >= 0.22 else ""
+            try:
+                name, info = adaptive_read(rgb, cached_px, read, m_lbl=m_lbl, allow_particle=has_quoted)
+            except FileNotFoundError:
+                return "", "missing"
+            except Exception:
+                return "", "unavailable"
+            if name and (info.get("meiki_agrees") or info.get("agree", 0) >= 2):
+                if box_out is not None:
+                    box_out.append(list(cached_px))
+                return name, "memory_suggested"
+        return "", yolox_status if yolox_status != "ok" else "abstained"
+
+    if yolox_status != "ok":
+        return "", yolox_status
+    if not spks or (not dlgs and not m_dlg):
+        return "", "abstained"
+    if uis and not dlgs and not has_quoted:
+        return "", "abstained"
+
+    best_name, best_score, best_box = "", 0.0, None
+    for s_conf, s_box in sorted(spks, key=lambda x: -x[0]):
+        if any(_overlap(s_box, ub) >= 0.5 and u_conf > s_conf for u_conf, ub in uis):
+            continue
+        if any(_overlap(s_box, db) >= 0.5 and d_conf > s_conf for d_conf, db in dlgs):
+            continue
+
+        sx1, sy1, sx2, sy2 = s_box
+        sh = max(1, sy2 - sy1)
+        all_dlg_boxes = [b for _, b in dlgs] + [b for b, _ in m_dlg]
+        linked = [
+            (db[1] - sy2) / sh
+            for db in all_dlg_boxes
+            if (-0.3 * sh <= db[1] - sy2 <= 4.5 * sh and db[0] - 4 * sh <= sx1 <= db[2])
+            or (0 <= db[0] - sx2 <= 5.0 * sh and min(db[3], sy2) - max(db[1], sy1) >= 0.3 * sh)
+        ]
+        if not linked:
+            continue
+
+        m_match = max(((_overlap(s_box, mb), mt, mc) for mb, mt, mc in rows), default=(0.0, "", 0.0))
+        if m_match[0] >= 0.30 and m_match[1].lstrip().startswith(("「", "『")):
+            continue
+        m_lbl = _label(m_match[1], allow_particle=has_quoted or s_conf >= 0.55) if m_match[0] >= 0.22 else ""
+
+        try:
+            name, info = adaptive_read(rgb, s_box, read, m_lbl=m_lbl, allow_particle=has_quoted or s_conf >= 0.55)
+        except FileNotFoundError:
+            return "", "missing"
+        except Exception:
+            return "", "unavailable"
+        if not name:
+            continue
+
+        nv = norm(name)
+        feat = {
+            "yolo_spk_conf": float(s_conf),
+            "yolo_dlg_conf": max((dc for dc, _ in dlgs), default=0.0),
+            "meiki_min_conf": float(m_match[2]) if m_match[0] >= 0.22 else 0.0,
+            "meiki_vocr_agree": float(bool(info.get("meiki_agrees"))),
+            "view_agree_norm": min(5, int(info.get("agree", 1))) / 5.0,
+            "views_used_norm": min(6, int(info.get("views_used", 2))) / 6.0,
+            "edge_near": float(sx1 <= 12 or sx2 >= W - 12),
+            "dlg_dist_h": float(np.clip(min(linked), -1.0, 5.0)),
+            "has_quoted": float(has_quoted),
+            "extended": float(bool(info.get("extended"))),
+            "ends_small_kana": float(nv.endswith(("ゃ", "ゅ", "ょ", "ャ", "ュ", "ョ", "っ", "ッ", "ぁ", "ぃ", "ぅ", "ぇ", "ぉ", "ァ", "ィ", "ゥ", "ェ", "ォ"))),
+            "len_norm": min(10, len(nv)) / 10.0,
+            "cached_roi_iou": float(_overlap(s_box, cached_px)) if cached_px else 0.0,
+        }
+        q_prob = _score_quality(feat, quality_model)
+        if q_prob is not None and q_prob < float(quality_model.get("threshold", 0.5)):
+            continue
+        score = q_prob if q_prob is not None else (s_conf + 0.1 * info.get("agree", 1) + (0.2 if info.get("meiki_agrees") else 0.0))
+        if score > best_score:
+            best_score, best_name, best_box = score, name, list(s_box)
+
+    if best_name:
+        if box_out is not None and best_box is not None:
+            box_out.append(best_box)
+        return best_name, "yolox_suggested"
+    return "", "abstained"
