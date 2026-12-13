@@ -1,0 +1,202 @@
+"""Generate 300 realistic Bottom-40% synthetic Japanese VN crops (corner pills, ornate plates, HUD bars)."""
+import json
+import random
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+ROOT = Path("/home/deck/Decky_yomi")
+MANI_5K = ROOT / "test_runs/task5_4/split_manifest.json"
+OUT_DIR = Path("/tmp/yolox_dev/synth_imgs")
+
+FONTS = [
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Black.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSerifCJK-Medium.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSerifCJK-Bold.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSerifCJK-Black.ttc",
+]
+
+NAMES = [
+    "サチコ", "委員長", "沢渡ココ", "亜子", "たくろう", "美咲", "伊織", "黒沢みさき",
+    "東武カイト", "あかね", "花子", "ユウキ", "白銀", "涼宮", "長門", "椎名まゆり",
+    "橘ありす", "神崎蘭子", "高垣楓", "新田美波", "藤原", "蒼井", "さくら", "風見一姫",
+    "周防天音", "松嶋みちる", "入巣蒔菜", "小嶺幸", "謎の声", "女子生徒", "店長", "先生",
+]
+
+LINES = [
+    "「おはようございます。今日もいい天気ですね。」",
+    "『も〜お〜…何いってんのよ！この子ったら！』",
+    "「ここは先負学園のマドンナ、舞ちゃんの家だぞ。」",
+    "いらっしゃい………あら、たくろう君。",
+    "「水着は用意してきたかい？サンオイルはあるかい？」",
+    "「思い立ったが吉日っていうじゃない。」",
+    "このまま立ち止まっているわけにはいかない。",
+    "「ふふ、そんなに慌てなくても逃げたりしないよ」",
+    "窓の外では春一番が桜の花びらを運んでいた。",
+    "「ちょっと待って！今なんて言ったの！？」",
+]
+
+HUD_LABELS = ["SKIP", "AUTO", "ALLSKIP", "Q.SAVE", "Q.LOAD", "SAVE", "LOAD", "MENU", "HISTORY", "CONFIG"]
+CHOICES = ["そのまま進む", "様子を見る", "話しかける", "立ち去る", "もう一度確認する"]
+
+
+def text_box(draw, xy, text, font, stroke_width=0):
+    bb = draw.textbbox(xy, text, font=font, stroke_width=stroke_width)
+    return [int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3])]
+
+
+def generate(n=300, seed=54):
+    rng = random.Random(seed)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    mani = json.loads(MANI_5K.read_text())
+    bg_paths = [it["path"] for it in mani["items"] if it["split"] == "train"]
+
+    items = []
+    for i in range(n):
+        W, H = rng.choice([(1280, 288), (1920, 432), (1024, 307), (1440, 432)])
+        # Sample top/upper crop of real train VN image and blur mildly so no background text causes false positives
+        bg_bgr = cv2.imread(rng.choice(bg_paths))
+        if bg_bgr is None:
+            bg_bgr = np.full((H, W, 3), 40, dtype=np.uint8)
+        else:
+            bh = bg_bgr.shape[0]
+            bg_bgr = cv2.resize(bg_bgr[: max(1, bh * 55 // 100)], (W, H))
+            bg_bgr = cv2.GaussianBlur(bg_bgr, (21, 21), 0)
+
+        img = Image.fromarray(cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2RGB)).convert("RGBA")
+        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        odraw = ImageDraw.Draw(overlay)
+
+        style = rng.choice(["classic_hud", "corner_pill", "ornate_dark", "beside_or_inline", "menu_neg"])
+        boxes = []
+
+        f_spk_path = rng.choice(FONTS)
+        f_dlg_path = rng.choice(FONTS)
+        fs_dlg = max(18, int(H * rng.uniform(0.068, 0.095)))
+        fs_spk = max(18, int(fs_dlg * rng.uniform(0.92, 1.25)))
+        font_spk = ImageFont.truetype(f_spk_path, fs_spk, index=0)
+        font_dlg = ImageFont.truetype(f_dlg_path, fs_dlg, index=0)
+        font_hud = ImageFont.truetype(FONTS[0], max(12, int(fs_dlg * 0.55)), index=0)
+
+        if style == "menu_neg":
+            # Pure choice/HUD screen without speaker
+            y_cur = int(H * 0.15)
+            for ch in rng.sample(CHOICES, rng.randint(2, 3)):
+                bw, bh = int(W * 0.45), int(fs_dlg * 1.6)
+                bx = (W - bw) // 2
+                odraw.rounded_rectangle([bx, y_cur, bx + bw, y_cur + bh], radius=8, fill=(20, 24, 42, 200), outline=(180, 190, 220, 220), width=2)
+                tx = bx + (bw - int(odraw.textlength(ch, font=font_dlg))) // 2
+                ty = y_cur + (bh - fs_dlg) // 2
+                odraw.text((tx, ty), ch, font=font_dlg, fill=(255, 255, 255, 255))
+                boxes.append([2, bx, y_cur, bx + bw, y_cur + bh])
+                y_cur += bh + int(H * 0.06)
+        else:
+            # Dialogue box geometry
+            box_x1 = int(W * rng.uniform(0.04, 0.14))
+            box_x2 = int(W * rng.uniform(0.86, 0.96))
+            box_y1 = int(H * rng.uniform(0.26, 0.38))
+            box_y2 = int(H * rng.uniform(0.86, 0.96))
+            alpha = rng.randint(155, 225)
+            bg_col = rng.choice([(16, 18, 28, alpha), (32, 22, 46, alpha), (240, 240, 245, alpha), (12, 34, 48, alpha)])
+            light_bg = bg_col[0] > 180
+            dlg_fill = (25, 25, 35, 255) if light_bg else (248, 248, 252, 255)
+            dlg_stroke = (255, 255, 255, 180) if light_bg else (0, 0, 0, 210)
+
+            if style != "corner_pill" or rng.random() < 0.7:
+                odraw.rounded_rectangle([box_x1, box_y1, box_x2, box_y2], radius=10, fill=bg_col, outline=(210, 210, 230, 180), width=2)
+                # Dialogue line(s)
+                line = rng.choice(LINES)
+                dx = box_x1 + int(W * rng.uniform(0.03, 0.12)) if style != "beside_or_inline" else box_x1 + int(W * 0.18)
+                dy = box_y1 + int((box_y2 - box_y1) * 0.18)
+                odraw.text((dx, dy), line, font=font_dlg, fill=dlg_fill, stroke_width=1, stroke_fill=dlg_stroke)
+                tb = text_box(odraw, (dx, dy), line, font_dlg, stroke_width=1)
+                boxes.append([1, max(0, tb[0] - 2), max(0, tb[1] - 2), min(W, tb[2] + 2), min(H, tb[3] + 2)])
+
+            name = rng.choice(NAMES)
+            if style == "corner_pill":
+                on_right = rng.random() < 0.5
+                nw = int(odraw.textlength(name, font=font_spk)) + int(fs_spk * 1.4)
+                nh = int(fs_spk * 1.55)
+                px1 = W - nw if on_right else int(W * 0.04)
+                py1 = int(H * rng.uniform(0.55, 0.72)) if not boxes else max(4, box_y1 - nh - 6)
+                pill_fill = rng.choice([(165, 160, 215, 215), (45, 48, 72, 210), (225, 185, 200, 215)])
+                odraw.rounded_rectangle([px1, py1, px1 + nw, py1 + nh], radius=nh // 2, fill=pill_fill)
+                tx = px1 + int(fs_spk * 0.55)
+                ty = py1 + (nh - fs_spk) // 2 - 2
+                odraw.text((tx, ty), name, font=font_spk, fill=(255, 255, 255, 245))
+                sb = text_box(odraw, (tx, ty), name, font_spk)
+                boxes.append([0, max(0, sb[0] - 4), max(0, sb[1] - 2), min(W, sb[2] + 4), min(H, sb[3] + 2)])
+            elif style == "ornate_dark":
+                nw = int(odraw.textlength(name, font=font_spk)) + int(fs_spk * 1.0)
+                nh = int(fs_spk * 1.5)
+                px1 = box_x1 + int(W * 0.02)
+                py1 = box_y1 + int((box_y2 - box_y1) * 0.20)
+                odraw.rectangle([px1 - 6, py1 - 4, px1 + nw, py1 + nh], fill=(18, 12, 24, 210), outline=(145, 110, 175, 200), width=2)
+                tx, ty = px1 + 6, py1 + (nh - fs_spk) // 2 - 2
+                odraw.text((tx + 2, ty + 2), name, font=font_spk, fill=(0, 0, 0, 210))
+                odraw.text((tx, ty), name, font=font_spk, fill=(235, 235, 242, 245), stroke_width=1, stroke_fill=(20, 20, 30, 230))
+                sb = text_box(odraw, (tx, ty), name, font_spk, stroke_width=1)
+                boxes.append([0, max(0, sb[0] - 4), max(0, sb[1] - 2), min(W, sb[2] + 4), min(H, sb[3] + 2)])
+            elif style == "beside_or_inline":
+                tx = box_x1 + int(W * 0.025)
+                ty = box_y1 + int((box_y2 - box_y1) * 0.18)
+                odraw.text((tx, ty), name, font=font_spk, fill=(255, 225, 130, 255), stroke_width=1, stroke_fill=(0, 0, 0, 220))
+                sb = text_box(odraw, (tx, ty), name, font_spk, stroke_width=1)
+                boxes.append([0, max(0, sb[0] - 4), max(0, sb[1] - 2), min(W, sb[2] + 4), min(H, sb[3] + 2)])
+            else:  # classic_hud
+                nw = int(odraw.textlength(name, font=font_spk)) + int(fs_spk * 1.0)
+                nh = int(fs_spk * 1.45)
+                px1 = box_x1 + int(W * rng.uniform(0.01, 0.06))
+                py1 = max(4, box_y1 - nh - int(H * rng.uniform(0.01, 0.05)))
+                odraw.rounded_rectangle([px1, py1, px1 + nw, py1 + nh], radius=6, fill=bg_col, outline=(210, 210, 230, 200), width=2)
+                tx = px1 + int(fs_spk * 0.45)
+                ty = py1 + (nh - fs_spk) // 2 - 2
+                odraw.text((tx, ty), name, font=font_spk, fill=dlg_fill, stroke_width=1, stroke_fill=dlg_stroke)
+                sb = text_box(odraw, (tx, ty), name, font_spk, stroke_width=1)
+                boxes.append([0, max(0, sb[0] - 4), max(0, sb[1] - 2), min(W, sb[2] + 4), min(H, sb[3] + 2)])
+
+            # Add bottom/corner HUD buttons on 70% of frames so detector learns class 2 UI rejection
+            if rng.random() < 0.70:
+                hx = int(W * rng.uniform(0.48, 0.62))
+                hy = min(H - int(fs_dlg * 0.9), box_y2 - int(fs_dlg * 0.75))
+                for lbl in rng.sample(HUD_LABELS, rng.randint(3, 5)):
+                    hw = int(odraw.textlength(lbl, font=font_hud)) + 14
+                    hh = int(fs_dlg * 0.65)
+                    if hx + hw >= box_x2:
+                        break
+                    odraw.rounded_rectangle([hx, hy, hx + hw, hy + hh], radius=4, fill=(35, 40, 60, 210), outline=(150, 160, 190, 200), width=1)
+                    odraw.text((hx + 7, hy + 2), lbl, font=font_hud, fill=(230, 235, 245, 240))
+                    boxes.append([2, hx, hy, hx + hw, hy + hh])
+                    hx += hw + 8
+
+        out_img = Image.alpha_composite(img, overlay).convert("RGB")
+        # Mild JPEG compression artifact for realism
+        bgr_out = cv2.cvtColor(np.array(out_img), cv2.COLOR_RGB2BGR)
+        ok, enc = cv2.imencode(".jpg", bgr_out, [cv2.IMWRITE_JPEG_QUALITY, rng.randint(75, 95)])
+        out_path = OUT_DIR / f"synth_{i:04d}.jpg"
+        out_path.write_bytes(enc.tobytes())
+        items.append({
+            "image": out_path.name,
+            "path": str(out_path),
+            "group": f"synth_{i}",
+            "fold": 0,
+            "w": W,
+            "h": H,
+            "crop_y0": 0,
+            "crop_boxes": boxes,
+            "source": "synth_vn",
+            "train_eligible": True,
+        })
+
+    Path("/tmp/yolox_dev/synth_items.json").write_text(json.dumps(items, indent=2, ensure_ascii=False))
+    print(f"Generated {len(items)} synthetic VN crops in {OUT_DIR}")
+
+
+if __name__ == "__main__":
+    generate()
