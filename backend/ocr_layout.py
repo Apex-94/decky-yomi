@@ -93,7 +93,7 @@ def filter_dialogue_extras(lines, bounds, height):
     return [line for i, line in enumerate(lines) if i not in omit]
 
 
-def split_nameplate(results, bounds, image_height):
+def split_nameplate(results, bounds, image_height, *, cropped=False):
     """Preserve possible speaker text separately so it can be restored."""
     if len(results) < 2 or any(box.get("is_vertical") for box in results[:2]):
         return "", results
@@ -104,7 +104,7 @@ def split_nameplate(results, bounds, image_height):
     bx, by, end, base = second
     h = base - by
     gap = by - bottom
-    if (h <= 0 or y < image_height / 2 or not 0.45*h <= bottom-y <= 1.4*h
+    if (h <= 0 or (not cropped and y < image_height / 2) or not 0.45*h <= bottom-y <= 1.4*h
             or not 0 < gap <= 1.8*h):
         return "", results
     label, body = ((box.get("text") or "").strip() for box in results[:2])
@@ -120,6 +120,8 @@ def split_nameplate(results, bounds, image_height):
             line = dict(results[0], text=label[pos:], chars=chars[pos:])
             return label[:pos], [line, *results[1:]]
 
+    # Diamonds framing a tab often read as middle dots. Keep internal dots.
+    label = label.strip("・◆◇ ")
     marked = label.startswith("【")
     name = label[1:].rstrip("】〕") if marked else label
     if not re.fullmatch(r"[ぁ-ゖァ-ヺ一-龯々ー・]{1,8}", name):

@@ -12,6 +12,7 @@ Implements the Steam Deck-safe post-OCR pipeline for Decky Yomi:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import hashlib
 import json
 import math
 import os
@@ -227,7 +228,7 @@ def filter_hud_and_ui_boxes(
 class DialogueROICache:
     """Per-Steam-app_id persistent Dialogue ROI learner and cache (Track 0 / E2)."""
 
-    def __init__(self, cache_path: str | Path, min_observations: int = 2):
+    def __init__(self, cache_path: str | Path, min_observations: int = 3):
         self.cache_path = Path(cache_path)
         self.min_observations = max(1, int(min_observations))
         self._data: dict[str, dict[str, Any]] = {}
@@ -255,6 +256,40 @@ class DialogueROICache:
         if not entry or not entry.get("locked"):
             return None
         return entry.get("roi")
+
+    def is_manual(self, app_id: str) -> bool:
+        return bool(self._data.get(str(app_id), {}).get("manual"))
+
+    def get_speaker_region(self, app_id: str) -> Optional[dict[str, float]]:
+        entry = self._data.get(str(app_id))
+        if not entry or not entry.get("locked"):
+            return None
+        return entry.get("speaker_region")
+
+    def capture_roi(self, app_id: str) -> Optional[dict]:
+        """Relearn legacy auto crops once. Never widen a player's explicit crop."""
+        entry = self._data.get(str(app_id), {})
+        if self.is_manual(app_id) or entry.get("layout_version") == 2:
+            return self.get_roi(app_id)
+        return None
+
+    def cached_result(self, app_id: str, *, readable: bool, width: int, height: int) -> None:
+        entry = self._data.get(str(app_id))
+        if not entry or entry.get("manual"):
+            return
+        roi = entry["roi"]
+        w, h = entry["screen"]
+        if width and height and (abs(width - w * roi["w"] / 100) > 2
+                                 or abs(height - h * roi["h"] / 100) > 2):
+            self.reset_automatic_roi(app_id)
+            return
+        # Narration is a valid hit even if no name is present.
+        failures = 0 if readable else entry.get("failures", 0) + 1
+        if failures >= 2:
+            self.reset_automatic_roi(app_id)
+        elif failures != entry.get("failures", 0):
+            entry["failures"] = failures
+            self._save()
 
     def reset_automatic_roi(self, app_id: str) -> bool:
         if self._data.get(str(app_id), {}).get("manual"):
@@ -291,20 +326,28 @@ class DialogueROICache:
         if entry.get("manual"):
             return entry.get("roi")
 
+        if entry.get("screen") != [img_w, img_h] or entry.get("layout_version") != 2:
+            entry = {"screen": [img_w, img_h], "layout_version": 2}
         prev_sigs = set(entry.get("prev_signatures") or [])
         curr_sigs = []
         changing_boxes = []
-        all_jp_boxes = []
 
         for item in results:
             txt = (item.get("text") or "").strip()
             bounds = _box_bounds(item)
+            if bounds and item.get("speaker"):
+                # A repeated label is static even while the dialogue changes.
+                entry["speaker_box"] = list(bounds)
+                sboxes = list(entry.get("speaker_boxes") or [])
+                sboxes.append(list(bounds))
+                entry["speaker_boxes"] = sboxes[-8:]
+                continue
             if not txt or not bounds or is_ui_hud_label(txt) or japanese_char_ratio(txt) < 0.25:
                 continue
             # Quantize coordinates to 2% grid so identical static HUD labels match across frames
             sig = f"{round(bounds[0] * 50 / img_w)}:{round(bounds[1] * 50 / img_h)}:{txt}"
+            sig = hashlib.sha256(sig.encode()).hexdigest()
             curr_sigs.append(sig)
-            all_jp_boxes.append(bounds)
             if prev_sigs and sig not in prev_sigs:
                 changing_boxes.append(bounds)
 
@@ -317,20 +360,57 @@ class DialogueROICache:
             # Keep bounded history
             entry["dynamic_boxes"] = entry["dynamic_boxes"][-24:]
 
-        if entry["observations"] >= self.min_observations and entry.get("dynamic_boxes"):
-            boxes = entry["dynamic_boxes"]
-            x1 = max(0.0, (min(b[0] for b in boxes) / img_w) * 100.0 - pad_pct)
-            y1 = max(0.0, (min(b[1] for b in boxes) / img_h) * 100.0 - pad_pct)
-            x2 = min(100.0, (max(b[2] for b in boxes) / img_w) * 100.0 + pad_pct)
-            y2 = min(100.0, (max(b[3] for b in boxes) / img_h) * 100.0 + pad_pct)
-            entry["roi"] = {
-                "x": round(x1, 2),
-                "y": round(y1, 2),
-                "w": round(max(1.0, x2 - x1), 2),
-                "h": round(max(1.0, y2 - y1), 2),
+        if entry.get("speaker_boxes"):
+            sboxes = entry["speaker_boxes"]
+            sx1 = max(0.0, (min(b[0] for b in sboxes) / img_w) * 100.0 - 3.0)
+            sy1 = max(0.0, (min(b[1] for b in sboxes) / img_h) * 100.0 - 3.0)
+            sx2 = min(100.0, (max(b[2] for b in sboxes) / img_w) * 100.0 + 3.0)
+            sy2 = min(100.0, (max(b[3] for b in sboxes) / img_h) * 100.0 + 3.0)
+            entry["speaker_region"] = {
+                "x": round(sx1, 2),
+                "y": round(sy1, 2),
+                "w": round(max(1.0, sx2 - sx1), 2),
+                "h": round(max(1.0, sy2 - sy1), 2),
                 "unit": "percent",
             }
-            entry["locked"] = True
+
+        if entry["observations"] >= self.min_observations and entry.get("dynamic_boxes"):
+            dyn_boxes = list(entry["dynamic_boxes"])
+            boxes = list(dyn_boxes)
+            has_speaker = bool(entry.get("speaker_boxes") or entry.get("speaker_box"))
+            if entry.get("speaker_boxes"):
+                boxes.extend(entry["speaker_boxes"])
+            elif entry.get("speaker_box"):
+                boxes.append(entry["speaker_box"])
+
+            heights = sorted(((b[3] - b[1]) / img_h) * 100.0 for b in dyn_boxes)
+            med_line_h = min(12.0, max(2.0, heights[len(heights) // 2]))
+            top_pad = max(pad_pct, min(1.0 * med_line_h, 5.0) if has_speaker else min(2.2 * med_line_h, 9.0))
+            bot_pad = max(pad_pct, min(1.8 * med_line_h, 8.0))
+
+            raw_x1 = (min(b[0] for b in boxes) / img_w) * 100.0
+            raw_x2 = (max(b[2] for b in boxes) / img_w) * 100.0
+            raw_y2 = (max(b[3] for b in boxes) / img_h) * 100.0
+            # Dialogue lines and opening quotes vary across frames; avoid horizontal slicing.
+            wide_band = raw_x1 <= 45.0 and raw_x2 >= 45.0
+            x1 = max(0.0, 0.0 if wide_band else raw_x1 - max(pad_pct, 12.0))
+            x2 = min(100.0, 100.0 if wide_band else raw_x2 + max(pad_pct, 25.0))
+            y1 = max(0.0, (min(b[1] for b in boxes) / img_h) * 100.0 - top_pad)
+            y2 = min(100.0, 100.0 if raw_y2 >= 75.0 else raw_y2 + bot_pad)
+            w_pct = max(1.0, x2 - x1)
+            h_pct = max(1.0, y2 - y1)
+            if h_pct > 55.0 or (w_pct * h_pct / 100.0) > 55.0:
+                entry.pop("roi", None)
+                entry["locked"] = False
+            else:
+                entry["roi"] = {
+                    "x": round(x1, 2),
+                    "y": round(y1, 2),
+                    "w": round(w_pct, 2),
+                    "h": round(h_pct, 2),
+                    "unit": "percent",
+                }
+                entry["locked"] = True
 
         self._data[key] = entry
         self._save()
