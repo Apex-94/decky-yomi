@@ -188,7 +188,8 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
               overflowWrap: "anywhere",
             }}
           >
-            {result.ocr_speaker && <div style={{ opacity: 0.75 }}>Possible speaker · {result.ocr_speaker}</div>}
+            {result.ocr_speaker && <div style={{ opacity: 0.75 }}>Possible speaker · {result.ocr_speaker}{result.ocr_speaker_suggestion && ` · Alternative · ${result.ocr_speaker_suggestion}`}</div>}
+            {result.ocr_speaker_candidate && <small style={{ display: "block" }}>Suggested speaker · {result.ocr_speaker_candidate}</small>}
             {result.raw_text}
             {(result.soft_hints?.length ?? 0) > 0 && onResultUpdate && (
               <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "6px" }}>

@@ -14,7 +14,7 @@ import { call } from "../utils/diagnostics";
 import { openFilePicker, FileSelectionType, toaster } from "@decky/api";
 import { DownloadManager } from "./DownloadManager";
 import { shortcutManager, resolveRegionBox } from "../utils/shortcutManager";
-import type { AIStatus, CustomDictInfo, EngineStatus, Settings } from "../utils/types";
+import type { AIStatus, CustomDictInfo, EngineStatus, Settings, YoloxStatus } from "../utils/types";
 
 interface SettingsPanelProps {
   engineStatus?: EngineStatus | null;
@@ -30,6 +30,8 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
   onTestCapture,
 }) => {
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [installingReader, setInstallingReader] = useState(false);
+  const [yoloxStatus, setYoloxStatus] = useState<YoloxStatus | null>(null);
   const [saving, setSaving] = useState(false);
   const [importingDict, setImportingDict] = useState(false);
   const [importStatus, setImportStatus] = useState<string | null>(null);
@@ -53,6 +55,9 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
   const refreshAiStatus = () => {
     call<[], AIStatus>("get_ai_status")
       .then(setAiStatus)
+      .catch(() => {});
+    call<[], YoloxStatus>("get_yolox_status")
+      .then(setYoloxStatus)
       .catch(() => {});
     refreshCustomDicts();
   };
@@ -540,11 +545,76 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         <PanelSectionRow>
           <ToggleField
             label="Remember Dialogue Area"
-            description="Auto mode learns where dialogue appears in each game. Turn off if text moves."
+            description="Auto mode remembers the dialogue and speaker area for each game. Turn off if text moves."
             checked={!!settings.enable_roi_cache}
             onChange={(v) => updateSetting("enable_roi_cache", v)}
           />
         </PanelSectionRow>
+
+        {(["enable_vocr6_retry", "enable_textspot_names"] as const).map((key) => {
+          const detect = key === "enable_textspot_names";
+          return (
+            <PanelSectionRow key={key}>
+              <ToggleField
+                label={detect ? "Suggest Missed Speakers" : "Retry Uncertain Speaker Names"}
+                description={detect
+                  ? "Experimental. Downloads TextSpot8 and VOCR6 Large (2.6 MB) from GitHub for non-commercial use. Suggestions leave the dialogue intact."
+                  : "Experimental. Downloads VOCR6 Large (2.5 MB) from GitHub for non-commercial use. Suggestions run offline."}
+                checked={!!settings[key]}
+                disabled={installingReader || saving}
+                onChange={async (enabled) => {
+                  if (!enabled) return updateSetting(key, false);
+                  setInstallingReader(true);
+                  try {
+                    const result = await call<[boolean], { ok?: boolean; error?: string }>("install_vocr6", detect);
+                    if (!result.ok) throw new Error(result.error || "Model unavailable");
+                    await updateSetting(key, true);
+                  } catch (error) {
+                    toaster.toast({ title: "Decky Yomi", body: String(error) });
+                  } finally {
+                    setInstallingReader(false);
+                  }
+                }}
+              />
+            </PanelSectionRow>
+          );
+        })}
+
+        {settings.enable_textspot_names && settings.ocr_mode === "bottom_40" && (
+          <>
+            <PanelSectionRow>
+              <ToggleField
+                label="Try Extra Speaker Suggestions"
+                description="Experimental. Checks unresolved names beside quoted dialogue in Bottom 40%. Leaves dialogue intact. If name retries are on, close character scores trigger a second reading."
+                checked={!!settings.enable_hybrid_speakers}
+                disabled={installingReader || saving}
+                onChange={(v) => updateSetting("enable_hybrid_speakers", v)}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField
+                label="Try Visual Layout Detector (YOLOX-Nano)"
+                description={`Experimental (${yoloxStatus?.verified ? `Verified ${yoloxStatus.version}, 3.5 MB` : "downloads & SHA-256 verifies Apache-2.0 960x256 model, 3.5 MB"}). Runs when earlier speaker checks abstain.`}
+                checked={!!settings.enable_yolox_speakers}
+                disabled={installingReader || saving}
+                onChange={async (enabled) => {
+                  if (!enabled) return updateSetting("enable_yolox_speakers", false);
+                  setInstallingReader(true);
+                  try {
+                    const result = await call<[], YoloxStatus & { ok?: boolean }>("install_yolox");
+                    setYoloxStatus(result);
+                    if (!result.ok) throw new Error(result.error || "YOLOX model unavailable");
+                    await updateSetting("enable_yolox_speakers", true);
+                  } catch (error) {
+                    toaster.toast({ title: "Decky Yomi", body: String(error) });
+                  } finally {
+                    setInstallingReader(false);
+                  }
+                }}
+              />
+            </PanelSectionRow>
+          </>
+        )}
 
         <PanelSectionRow>
           <ToggleField
