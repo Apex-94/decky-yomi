@@ -138,37 +138,45 @@ def eval_dataset(name, items, engine, yolox_onnx_path: Path, quality_model: dict
                 y_status = r_yolo["detector_status"]
                 if not pilot and r_yolo.get("detector_ms"):
                     yolo_times.append(float(r_yolo["detector_ms"]))
-                yolo_q_pred = yolo_pred
 
-                records.append({
+                rec = {
                     **it,
                     "pilot_auto": pilot_auto,
                     "pilot": pilot,
                     "cheap_menu": cheap,
                     "task24": t24,
                     "yolox": yolo_pred,
-                    "yolox_q": yolo_q_pred,
                     "y_status": y_status,
-                })
+                }
+                if quality_model:
+                    orig_detect = sy.detect_speaker
+                    with patch.object(main, "run_meiki_with_topk", return_value=raw), patch.object(
+                        sy,
+                        "detect_speaker",
+                        lambda *da, **dk: orig_detect(*da, **{**dk, "quality_model": quality_model}),
+                    ):
+                        r_yq = p._run_meiki_detailed(crop_path, "crop")
+                    rec["yolox_q"] = r_yq["speaker"] or r_yq["speaker_candidate"]
+                records.append(rec)
     finally:
         sy.ASSETS.clear()
         sy.ASSETS.update(orig_assets)
         sy._load_yolox.cache_clear()
 
-    arms = ("pilot_auto", "pilot", "cheap_menu", "task24", "yolox", "yolox_q")
+    arms = ("pilot_auto", "pilot", "cheap_menu", "task24", "yolox") + (("yolox_q",) if quality_model else ())
     res = {
         "n_readable": sum(1 for r in records if r["status"] == "readable"),
         "n_absent": sum(1 for r in records if r["status"] == "absent"),
         "scores": {a: score(records, a) for a in arms},
         "inc_precision_yolox": incremental_precision(records, "pilot", "yolox"),
-        "inc_precision_yolox_q": incremental_precision(records, "pilot", "yolox_q"),
+        **({"inc_precision_yolox_q": incremental_precision(records, "pilot", "yolox_q")} if quality_model else {}),
         "ci95_yolox_vs_pilot": bootstrap_ci(records, "pilot", "yolox"),
         "triggered_ms_p50_p95": [
             round(float(np.percentile(yolo_times, 50)), 2) if yolo_times else 0.0,
             round(float(np.percentile(yolo_times, 95)), 2) if yolo_times else 0.0,
         ],
         "diffs": [
-            {k: r[k] for k in ("i", "image", "status", "name", "pilot", "cheap_menu", "yolox", "yolox_q", "y_status")}
+            {k: r[k] for k in (("i", "image", "status", "name", "pilot", "cheap_menu", "yolox", "y_status") + (("yolox_q",) if quality_model else ()))}
             for r in records
             if norm(r["yolox"]) != norm(r["pilot"]) or (r["status"] == "readable" and norm(r["yolox"]) != norm(r["name"])) or (r["status"] == "absent" and norm(r["yolox"]))
         ],

@@ -593,8 +593,8 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
             </PanelSectionRow>
             <PanelSectionRow>
               <ToggleField
-                label="Try Visual Layout Detector (YOLOX-Nano)"
-                description={`Experimental (${yoloxStatus?.verified ? `Verified ${yoloxStatus.version}, 3.5 MB` : "downloads & SHA-256 verifies Apache-2.0 960x256 model, 3.5 MB"}). Runs when earlier speaker checks abstain.`}
+                label="Try Visual Layout Detector (Speaker Lite)"
+                description={`Experimental (${yoloxStatus?.verified ? `Verified ${yoloxStatus.version}, 3.5 MB` : "downloads & SHA-256 verifies Decky Yomi Speaker Detector Lite — YOLOX-Nano derivative, Apache-2.0, 3.5 MB"}). Runs when earlier speaker checks abstain.`}
                 checked={!!settings.enable_yolox_speakers}
                 disabled={installingReader || saving}
                 onChange={async (enabled) => {

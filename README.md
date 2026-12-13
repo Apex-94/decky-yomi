@@ -85,7 +85,7 @@ Auto, Fullscreen and the two bottom presets can separate a possible speaker from
 
 For **Bottom 40%**, enabling **Suggest Missed Speakers** reveals two additional experimental toggles (both off by default):
 - **Try Extra Speaker Suggestions**: Runs the bundled 26-feature logistic speaker ranker (`defaults/speaker-v1.json`, SHA-256 verified) when earlier checks abstain near quoted dialogue. If **Retry Uncertain Speaker Names** is also enabled, close top-2 character margins trigger a VOCR6 retry.
-- **Try Visual Layout Detector (YOLOX-Nano)**: Downloads and SHA-256-verifies an Apache-2.0 `YOLOX-Nano` (`960×256` FP32, `3.48 MB`) detector (`get_yolox_status` / `install_yolox`) with edge/disagreement-triggered adaptive `VOCR6` crop expansion and validated `speaker_region` worker fallback when earlier speaker checks abstain. Missing or unverified weights fall back safely without affecting dialogue capture.
+- **Try Visual Layout Detector (Speaker Lite)**: Downloads and SHA-256-verifies Decky Yomi Speaker Detector Lite (`yolox_nano_960x256_lite.onnx`, `v3-lite`, derived from `Megvii-BaseDetection/YOLOX` `YOLOX-Nano` Apache-2.0, `3.48 MB`) (`get_yolox_status` / `install_yolox`) with edge/disagreement-triggered adaptive `VOCR6` crop expansion and validated `speaker_region` worker fallback when earlier speaker checks abstain. Missing or unverified weights fall back safely without affecting dialogue capture.
 
 The overlay groups expressions such as 気をつけて and inflections such as 行った. The reading above each group follows the text on screen. Its dictionary entry shows the base form, such as 行く【いく】, with one sense displayed at a time. To fix a recognition error, open the **Read** tab, edit the captured text, and choose **Look up text**.
 

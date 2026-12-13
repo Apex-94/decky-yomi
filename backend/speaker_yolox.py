@@ -12,8 +12,8 @@ from backend.speaker_candidates import _is_dialogue_text, _label, _looks_like_me
 from backend.speaker_classifier import norm
 from backend.speaker_ocr import MODEL, read_name
 
-YOLOX_MODEL = "yolox_nano_960x256_fp32.onnx"
-YOLOX_VERSION = "v3-real"
+YOLOX_MODEL = "yolox_nano_960x256_lite.onnx"
+YOLOX_VERSION = "v3-lite"
 YOLOX_INPUT_WH = (960, 256)
 ASSETS = {
     YOLOX_MODEL: (3653876, "1ead48c76027ccde82749a0e25a61e127b73d26935606711475135f5b20f5c24"),
