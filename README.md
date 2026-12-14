@@ -77,15 +77,26 @@ If you want to pre-install Python dependencies manually before deploying, run `.
 - **Y**: Re-capture and re-read
 - **B** (or hold `L4`): Close overlay
 
-Auto, Fullscreen and the two bottom presets can separate a possible speaker from the dialogue. Try Bottom 40% if a smaller crop cuts off the name. When **Remember Dialogue Area** (`DialogueROICache`) is enabled, learned profiles also preserve a separate `speaker_region` and expand wide dialogue bands to avoid horizontal or nameplate clipping. Manual selections keep their original boundaries.
+## Speaker names
 
-**OCR Accuracy → Retry Uncertain Speaker Names** is off by default. Enabling it downloads [VOCR6 Large](https://github.com/bee-san/vita-vn-ocr/releases/tag/v0.5.1-onnx.2) (`VOCR6.2_L_fast.onnx`, 2.5 MB, non-commercial use, SHA-256 verified) and reads uncertain name crops locally. MeikiOCR still reads the screen; a different reading appears beside the original as an optional suggestion.
+Auto, Fullscreen and both bottom presets can separate a speaker name from dialogue. Try **Bottom 40%** if a smaller crop cuts off the name. Manual selections keep their original boundaries.
 
-**OCR Accuracy → Suggest Missed Speakers** is off by default. Enabling it downloads `textspot8_int8.onnx` and `VOCR6.2_L_fast.onnx` (2.6 MB total, non-commercial use) and runs locally when layout rules find no speaker. Suggested names leave dialogue text, word lookup, and restoration controls unchanged.
+### Recovering faint names
 
-For **Bottom 40%**, enabling **Suggest Missed Speakers** reveals two additional experimental toggles (both off by default):
-- **Try Extra Speaker Suggestions**: Runs the bundled 26-feature logistic speaker ranker (`defaults/speaker-v1.json`, SHA-256 verified) when earlier checks abstain near quoted dialogue. If **Retry Uncertain Speaker Names** is also enabled, close top-2 character margins trigger a VOCR6 retry.
-- **Try Visual Layout Detector (Speaker Lite)**: Downloads and SHA-256-verifies Decky Yomi Speaker Detector Lite (`yolox_nano_960x256_lite.onnx`, `v3-lite`, derived from `Megvii-BaseDetection/YOLOX` `YOLOX-Nano` Apache-2.0, `3.48 MB`) (`get_yolox_status` / `install_yolox`) with edge/disagreement-triggered adaptive `VOCR6` crop expansion and validated `speaker_region` worker fallback when earlier speaker checks abstain. Missing or unverified weights fall back safely without affecting dialogue capture.
+1. Choose **Bottom 40%** and open **OCR Accuracy**.
+2. Enable **Suggest Missed Speakers**, then **Try Visual Layout Detector (Speaker Lite)**. The first setup downloads TextSpot8 and VOCR6 Large (2.6 MB combined, [non-commercial use](https://github.com/bee-san/vita-vn-ocr/releases/tag/v0.5.1-onnx.2)) and [Speaker Detector Lite](https://github.com/Apex-94/decky-yomi/releases/tag/yolox-models) (3.48 MB). The plugin verifies the files with SHA-256 and runs them locally.
+3. If the name stays in one place, enable **Remember Dialogue Area**. Capture at least three changing lines in the same game, including two with a name in the same spot. VOCR6 can then reread that position on the current frame. Bottom 40% keeps its full capture area. Auto can also learn a narrower dialogue area.
+
+**Seeing `v3-lite` in Settings is expected.** That is the downloaded detector version. The plugin bundles a separate v4 scorer that can recover faint names above quoted dialogue before the game has a saved position. Existing installations can reuse the verified detector.
+
+Suggestions leave dialogue text, word lookup and restoration controls unchanged. If the image is too ambiguous, the plugin leaves the speaker blank. Turn off **Remember Dialogue Area** if the game's layout moves often.
+
+### Other optional checks
+
+- **Retry Uncertain Speaker Names** asks VOCR6 Large to check a name that MeikiOCR already separated. If the readings differ, both remain visible.
+- **Try Extra Speaker Suggestions** uses a bundled 26-feature classifier to rank unresolved names in Bottom 40%. Enabling name retries also triggers a second read when the top two character scores are close.
+
+## Reading and dictionary lookup
 
 The overlay groups expressions such as 気をつけて and inflections such as 行った. The reading above each group follows the text on screen. Its dictionary entry shows the base form, such as 行く【いく】, with one sense displayed at a time. To fix a recognition error, open the **Read** tab, edit the captured text, and choose **Look up text**.
 
