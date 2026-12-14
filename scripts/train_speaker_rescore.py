@@ -1,4 +1,4 @@
-"""Fit the v4 proposal scorer on verified v3 outputs, keeping games disjoint."""
+"""Fit the proposal scorer on a pinned detector, keeping games disjoint."""
 import argparse
 from collections import Counter
 import hashlib
@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.speaker_candidates import _label, _overlap
 from backend.speaker_classifier import norm, sigmoid
 from backend.speaker_rescore import FEATURES, rank
-from backend.speaker_yolox import detect_regions, _confirm_fallback, YOLOX_MODEL
+from backend.speaker_yolox import detect_regions, _confirm_fallback, YOLOX_V3_MODEL
 from backend.speaker_ocr import read_name, MODEL
 from scripts.pseudo_label_5k import select_train
 from scripts.synth_vn import translucent_examples
@@ -118,26 +118,53 @@ def evaluate(records, model, reader=None):
     return dict(stats)
 
 
+def training_rows(labels, manifest, reviewed):
+    allowed = {(it["series_group"], it["path"]): it["sha256"]
+               for it in select_train(manifest["items"])}
+    if not reviewed:
+        rows = labels["items"]
+        if any((r["group"], r["path"]) not in allowed for r in rows):
+            raise ValueError("Pseudo-labels include a non-training game or image")
+        return rows
+
+    # Reviewed files span multiple manifests. Only take the intersection
+    # with the training split and verify that the files still match.
+    rows, seen = [], set()
+    for row in labels:
+        digest = allowed.get((row["group"], row["path"]))
+        if not digest or not row.get("train_eligible"):
+            continue
+        if (row["source"] != "manual_reviewed" or digest in seen or row["sha256"] != digest
+                or hashlib.sha256(Path(row["path"]).read_bytes()).hexdigest() != digest):
+            raise ValueError(f"Duplicate or invalid review for {row['path']}")
+        rows.append(row)
+        seen.add(digest)
+    if not rows:
+        raise ValueError("No matching training reviews")
+    print(f"Using {len(rows)} of {len(labels)} reviewed images")
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
-    parser.add_argument("pseudo", type=Path)
+    parser.add_argument("labels", type=Path)
     parser.add_argument("work", type=Path)
-    parser.add_argument("--detector", type=Path, default=Path.home() / ".cache/decky-yomi-bench/yolox" / YOLOX_MODEL)
+    parser.add_argument("--reviewed", action="store_true", help="Use converted manual reviews in the training split")
+    parser.add_argument("--detector", type=Path, default=Path.home() / ".cache/decky-yomi-bench/yolox" / YOLOX_V3_MODEL)
     parser.add_argument("--reader", type=Path, default=Path.home() / ".cache/decky-yomi-bench/vocr6" / MODEL)
     args = parser.parse_args()
     args.work.mkdir(exist_ok=True, parents=True)
     manifest = json.loads(args.manifest.read_text())
-    pseudo = json.loads(args.pseudo.read_text())["items"]
-    allowed = {(x["series_group"], x["path"]) for x in select_train(manifest["items"])}
-    if any((r["group"], r["path"]) not in allowed for r in pseudo):
-        raise ValueError("Pseudo-labels include a non-training game or image")
+    labels = training_rows(json.loads(args.labels.read_text()), manifest, args.reviewed)
     by_split = {}
     for split, n, seed in (("train", 720, 404), ("val", 240, 405), ("test", 240, 406)):
         frames = translucent_examples(manifest, args.work / "synthetic", split, n, seed)
         by_split[split] = list(extract(frames, args.detector))
-    real = list(filter_unverified_negatives(extract(pseudo, args.detector), args.reader))
-    model = fit(real + by_split["train"])
+    real = extract(labels, args.detector)
+    if not args.reviewed:
+        real = filter_unverified_negatives(real, args.reader)
+    model = fit(list(real) + by_split["train"])
     for split in ("val", "test"):
         print(split, evaluate(by_split[split], model, args.reader))
     data = (json.dumps(model, indent=2) + "\n").encode()

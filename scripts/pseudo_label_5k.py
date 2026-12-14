@@ -11,7 +11,7 @@ OCR_REPO = Path(__file__).resolve().parents[1]
 ROOT = Path.home() / "Decky_yomi"
 sys.path.insert(0, str(OCR_REPO))
 
-from backend.speaker_yolox import detect_regions, YOLOX_MODEL
+from backend.speaker_yolox import detect_regions, YOLOX_V3_MODEL
 from backend.speaker_classifier import norm
 import main
 from backend.ocr_layout import split_nameplate
@@ -20,7 +20,7 @@ import backend.speaker_candidates as sc
 from backend.speaker_ocr import MODEL, read_name
 
 MANI_5K = ROOT / "test_runs/task5_4/split_manifest.json"
-YOLO_FP32 = Path.home() / ".cache/decky-yomi-bench/yolox" / YOLOX_MODEL
+YOLO_FP32 = Path.home() / ".cache/decky-yomi-bench/yolox" / YOLOX_V3_MODEL
 VOCR_MODEL = Path.home() / ".cache/decky-yomi-bench/vocr6" / MODEL
 
 

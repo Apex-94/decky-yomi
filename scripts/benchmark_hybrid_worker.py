@@ -33,14 +33,14 @@ async def run(tmp, dataset, limit):
         if path.exists():
             (models / asset).symlink_to(path)
     (models / "vocr6").symlink_to(Path.home() / ".cache/decky-yomi-bench/vocr6")
-    from backend.speaker_yolox import YOLOX_MODEL
+    from backend.speaker_yolox import YOLOX_MODEL, detector_path
     yolox_cache = Path.home() / ".cache/decky-yomi-bench/yolox"
     yolox_src = yolox_cache / YOLOX_MODEL
     if not yolox_src.is_file():
-        yolox_src = yolox_cache / "yolox_nano_960x256_fp32.onnx"
+        yolox_src = detector_path(installed)
     if yolox_src.is_file():
         (models / "yolox").mkdir(exist_ok=True)
-        (models / "yolox" / YOLOX_MODEL).symlink_to(yolox_src)
+        (models / "yolox" / yolox_src.name).symlink_to(yolox_src)
     os.environ["HF_HUB_OFFLINE"] = "1"
     p = Plugin()
     p.data_dir = str(tmp)
@@ -91,7 +91,7 @@ async def run(tmp, dataset, limit):
                 baseline = {}
                 # Alternate ordering to distribute first-use costs between arms.
                 arms = ["pilot", "hybrid"] if i % 2 == 0 else ["hybrid", "pilot"]
-                if (models / "yolox" / YOLOX_MODEL).is_file():
+                if yolox_src.is_file():
                     arms.append("yolox_roi")
                 for arm in arms + ["auto_full", "auto_cache"]:
                     auto = arm.startswith("auto")

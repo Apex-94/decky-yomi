@@ -98,6 +98,84 @@ class SpeakerRecoveryTests(unittest.TestCase):
                 speaker_rescore.load_model()
         self.assertEqual(speaker_rescore.load_model()["version"], 4)
 
+    def test_extended_weak_name_keeps_padding_but_stops_before_dialogue(self):
+        box = (290, 101, 360, 121)
+        dialogue = [([275, 122, 620, 144], "「こんにちは」")]
+        def read(rect):
+            self.assertLessEqual(rect[3], 122)
+            return "レオン" if rect == (270, 100, 380, 122) else "オン"
+
+        for agree, expected in [(5, "レオン"), (3, "")]:
+            info = dict(extended=True, agree=agree, views_used=7)
+            with patch.object(speaker_yolox, "adaptive_read", return_value=("レオン", info)):
+                self.assertEqual(speaker_yolox._confirm_fallback(
+                    self.rgb, box, read, [], dialogue, [], [], True), expected)
+
+    def test_quoted_dialogue_cannot_suppress_a_weak_name_above_it(self):
+        grid, strides = speaker_yolox._grid_and_strides(960, 256)
+        pred = np.zeros((len(grid), 8), np.float32)
+        pred[0, :2] = [240, 90] / strides[0] - grid[0]
+        pred[0, 2:4] = np.log([160, 24] / strides[0])
+        pred[0, 4:6] = .95
+        session = Mock()
+        session.get_inputs.return_value = [Mock(name="images")]
+        session.run.return_value = [pred[None]]
+        quoted = (160, 78, 320, 102)
+        name = (160, 36, 250, 60)
+        weak = []
+        with patch.object(speaker_yolox, "load_yolox_session", return_value=session), patch.object(
+                speaker_rescore, "proposals", return_value=[(quoted, 1), (name, 2)]):
+            result = speaker_yolox.detect_regions(self.rgb[:256, :960], Path("unused"),
+                                                   proposals_out=weak, quoted_boxes=[quoted])
+        self.assertEqual(result, [])
+        self.assertEqual(weak, [(name, 2)])
+        session.run.assert_called_once()
+
+    def test_drop_cap_requires_two_isolated_reads_and_respects_confident_initials(self):
+        rgb = self.rgb
+        rgb[40:100, 60:120] = (230, 70, 80)
+        rgb[50:90, 70:110] = 0
+        row = dict(text="渡ココ", bbox=[120, 60, 240, 100],
+                   chars=[dict(bbox=[120, 60, 160, 100], conf=.95)])
+        def recover(reader):
+            return speaker_yolox._recover_drop_cap(rgb, row["bbox"], row["text"], [row], itemgetter("bbox"), reader)
+        self.assertEqual(recover(Mock(return_value="沢")), "沢渡ココ")
+        self.assertEqual(recover(Mock(side_effect=["沢", "川"])), "渡ココ")
+        row["chars"][0]["bbox"] = [75, 60, 120, 100]
+        self.assertEqual(recover(Mock(return_value="沢")), "渡ココ")
+
+    def test_retry_requires_two_more_matching_views_and_weak_character_evidence(self):
+        from backend.speaker_ocr import verify_split_correction
+        chars = [dict(char=c, conf=v, bbox=[x, 40, x+25, 64])
+                 for c, v, x in zip("アメトリ", [.95, .91, .24, .88], [30, 60, 80, 100])]
+        def verify():
+            return verify_split_correction(self.rgb, [30, 40, 125, 64], chars, "アメトリ", "アメリ", ".")
+        with patch("backend.speaker_ocr.read_name", side_effect=["アメリ", "アメ"]):
+            self.assertEqual(verify(), "")
+        with patch("backend.speaker_ocr.read_name", return_value="アメリ") as reader:
+            self.assertEqual(verify(), "アメリ")
+            chars[2]["conf"] = .85
+            self.assertEqual(verify(), "")
+            self.assertEqual(reader.call_count, 2)
+
+    def test_legacy_detector_is_available_offline_and_new_download_has_priority(self):
+        import hashlib
+        sy = speaker_yolox
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sy.ASSETS, {
+                sy.YOLOX_V3_MODEL: (3, hashlib.sha256(b"old").hexdigest()),
+                sy.YOLOX_MODEL: (3, hashlib.sha256(b"new").hexdigest())}):
+            folder = Path(tmp, "models/yolox")
+            folder.mkdir(parents=True)
+            (folder / sy.YOLOX_V3_MODEL).write_bytes(b"old")
+            self.assertEqual(sy.yolox_model_status(tmp)["version"], "v3-lite")
+            self.assertTrue(sy.yolox_model_status(tmp)["verified"])
+            self.assertFalse(sy.yolox_model_status(tmp, sy.YOLOX_MODEL)["installed"])
+            (folder / sy.YOLOX_MODEL).write_bytes(b"bad")
+            self.assertEqual(sy.yolox_model_status(tmp)["error"], "invalid_digest")
+            (folder / sy.YOLOX_MODEL).write_bytes(b"new")
+            self.assertEqual(sy.yolox_model_status(tmp)["version"], "v5-lite")
+            self.assertTrue(sy.yolox_model_status(tmp)["verified"])
+
     def test_train_selection_keeps_later_frames_and_excludes_reserved_games(self):
         from scripts.pseudo_label_5k import select_train
         train = [dict(split="train", series_group="one", vn_id="1", sha256=str(i), filename=str(i))

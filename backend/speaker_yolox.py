@@ -12,13 +12,15 @@ from backend.speaker_candidates import _is_dialogue_text, _label, _looks_like_me
 from backend.speaker_classifier import norm
 from backend.speaker_ocr import MODEL, read_name
 
-YOLOX_MODEL = "yolox_nano_960x256_lite.onnx"
-YOLOX_VERSION = "v3-lite"
+YOLOX_V3_MODEL = "yolox_nano_960x256_lite.onnx"
+YOLOX_MODEL = "yolox_nano_960x256_v5_lite.onnx"
+YOLOX_VERSION = "v5-lite"
 YOLOX_INPUT_WH = (960, 256)
 ASSETS = {
-    YOLOX_MODEL: (3653876, "1ead48c76027ccde82749a0e25a61e127b73d26935606711475135f5b20f5c24"),
+    YOLOX_V3_MODEL: (3653876, "1ead48c76027ccde82749a0e25a61e127b73d26935606711475135f5b20f5c24"),
+    YOLOX_MODEL: (3653877, "3e156927986c6738f8fb136dcfcd9db7b6f3ae7ec1b7b2ddd10edd76edb6be95"),
 }
-DEFAULT_YOLOX_URL = "https://github.com/Apex-94/decky-yomi/releases/download/yolox-models/" + YOLOX_MODEL
+MODEL_RELEASE = "https://github.com/Apex-94/decky-yomi/releases/download/yolox-models/"
 
 _GRID_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
 
@@ -59,13 +61,23 @@ def load_yolox_session(path: Path):
     return _load_yolox(path, stat.st_mtime_ns, stat.st_size)
 
 
-def yolox_model_status(data_dir: str | Path, asset: str = YOLOX_MODEL) -> dict:
+def detector_path(data_dir: str | Path) -> Path:
+    """Keep existing offline installations working until an explicit upgrade."""
+    folder = Path(data_dir, "models", "yolox")
+    current = folder / YOLOX_MODEL
+    legacy = folder / YOLOX_V3_MODEL
+    return current if current.is_file() or not legacy.is_file() else legacy
+
+
+def yolox_model_status(data_dir: str | Path, asset: str | None = None) -> dict:
     """Return installation and SHA-256 verification status for YOLOX-Nano."""
+    if asset is None:
+        asset = detector_path(data_dir).name
     expected_size, expected_sha = ASSETS[asset]
     path = Path(data_dir, "models", "yolox", asset)
     status = {
         "model": asset,
-        "version": YOLOX_VERSION,
+        "version": "v3-lite" if asset == YOLOX_V3_MODEL else YOLOX_VERSION,
         "installed": False,
         "verified": False,
         "size": expected_size,
@@ -102,7 +114,7 @@ def install_detector(data_dir: str | Path, url: str | None = None, progress_cb=N
             progress_cb(100, status["size"], status["size"])
         return {**status, "already_installed": True}
 
-    source_url = (url or DEFAULT_YOLOX_URL).strip()
+    source_url = (url or MODEL_RELEASE + asset).strip()
     if not source_url.startswith("https://"):
         raise ValueError("YOLOX download URL must use https://")
 
@@ -143,7 +155,7 @@ def install_detector(data_dir: str | Path, url: str | None = None, progress_cb=N
 
 def detect_regions(
     bgr: np.ndarray, model_path: Path, conf: float = 0.20, nms: float = 0.45, *,
-    proposals_out: list | None = None,
+    proposals_out: list | None = None, quoted_boxes=(),
 ) -> list[tuple[int, float, tuple[int, int, int, int]]]:
     """Return class, score and crop-pixel boxes. Optionally collect weak speaker proposals separately."""
     import cv2
@@ -203,9 +215,17 @@ def detect_regions(
                 oy2 = max(0, min(H, round(y2 / sy)))
                 if ox2 > ox1 and oy2 > oy1:
                     out.append((int(c), float(sc_arr[i]), (ox1, oy1, ox2, oy2)))
+    # A quoted line can look like a name above the next line. Reject it
+    # before it suppresses genuine weak proposals in this same forward pass.
+    def quoted(box):
+        return any(_overlap(box, rect) >= .30 for rect in quoted_boxes)
+
+    if quoted_boxes:
+        out = [d for d in out if d[0] != 0 or not quoted(d[2])]
     if proposals_out is not None and not any(c == 0 and s >= .35 for c, s, _ in out):
         from backend.speaker_rescore import proposals
-        proposals_out.extend(proposals(pred, centers, sizes, (sx, sy), (H, W), out))
+        weak = proposals(pred, centers, sizes, (sx, sy), (H, W), out)
+        proposals_out.extend((box, vec) for box, vec in weak if not quoted(box))
     return out
 
 
@@ -390,12 +410,66 @@ def _confirm_fallback(rgb, box, read, rows, m_dlg, dlgs, uis, has_quoted, confir
     if len(norm(name).strip("ー・")) < 2 or info["agree"] < min(3, info["views_used"]):
         return ""
     # The original and symmetric views can agree on the same truncated name.
-    # Expand horizontally only so that dialogue below cannot enter the line.
-    pad = h  # Allow one full-width glyph on either side.
-    wide = (max(0, x - pad), y, min(rgb.shape[1], r + pad), b)
+    # When multiple padded views recovered a clipped glyph, keep their
+    # vertical margin for the final wide check, stopping before dialogue.
+    pad = 0
+    if info["extended"] and info["agree"] * 2 > info["views_used"]:
+        gap = min((rect[1] - b for rect, _ in m_dlg if rect[1] >= b), default=h)
+        pad = min(round(.12 * h), gap)
+    wide = (max(0, x - h), max(0, y - pad), min(rgb.shape[1], r + h), min(rgb.shape[0], b + pad))
     expanded = _label(read(wide), allow_particle=has_quoted)
     matched_exp = _match_confirmed_name(expanded, confirmed_names, meiki_agrees=False, m_conf=m_conf)
     return name if norm(matched_exp) == norm(name) or norm(expanded) == norm(name) else ""
+
+
+def _recover_drop_cap(rgb, box, name, original_rows, bounds, read):
+    """Read a tall, colored initial separately when the two line readers clipped it."""
+    import cv2
+
+    x, y, r, b = box
+    h = b - y
+    if h < 16 or len(name) < 2 or not 2 * h <= r - x <= 10 * h:
+        return name
+    row = next((row for row in original_rows if row.get("text") == name and row.get("chars")
+                and (rect := bounds(row)) and _overlap(box, rect) >= .5), None)
+    if row is None:
+        return name
+    first = row["chars"][0]
+    if not first.get("bbox"):
+        return name
+    left, _, right, _ = first["bbox"]
+    # Search only the first two character widths and the space just to their left.
+    x0, y0 = max(0, left - 2*h), max(0, y - h)
+    patch = rgb[y0:b+h//3, x0:right+h//2]
+    if not patch.size:
+        return name
+    hsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
+    mask = cv2.inRange(hsv, (0, 90, 150), (179, 255, 255))
+    kernel = np.ones((2 * (h // 24) + 1,) * 2, np.uint8)
+    joined = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    stats = cv2.connectedComponentsWithStats(joined)[2]
+    for lx, ty, w, height, area in stats[1:].tolist():
+        if not (1.25*h <= height <= 2*h and .7*height <= w <= 1.35*height
+                and .12 <= area / (w * height) <= .65):
+            continue
+        l, t = x0 + lx, y0 + ty
+        if abs(t + height - b) > .2*h or l >= left:
+            continue
+        if abs(l + w - left) <= .25*h:
+            suffix = name
+        elif abs(l + w - right) <= .25*h and float(first.get("conf", 1)) < .60:
+            suffix = name[1:]
+        else:
+            continue
+        # A connected shape can be an icon. Require two matching, isolated
+        # single-character reads and never replace a confident first letter.
+        glyphs = [read((max(0, l-p), max(0, t-p), min(rgb.shape[1], l+w+p),
+                        min(rgb.shape[0], t+height+p))).strip() for p in (0, round(.08*height))]
+        glyph = glyphs[0]
+        if len(glyph) == 1 and glyph == glyphs[1] and "一" <= glyph <= "龯" and _label(glyph + suffix):
+            return glyph + suffix
+        break
+    return name
 
 
 def detect_speaker(
@@ -453,14 +527,15 @@ def detect_speaker(
         if cx2 > cx1 and cy2 > cy1:
             cached_px = (cx1, cy1, cx2, cy2)
 
-    yolox_path = Path(data_dir, "models", "yolox", YOLOX_MODEL)
+    yolox_path = detector_path(data_dir)
     bgr = rgb[:, :, ::-1]
     dets = []
     yolox_status = "ok"
     safe_dialogue = bool(m_dlg) and not _looks_like_menu_or_status(rows)
     proposals = [] if safe_dialogue else None
     try:
-        dets = detect_regions(bgr, yolox_path, conf=0.20, proposals_out=proposals)
+        quoted_boxes = [box for box, text in m_dlg if text.startswith(("「", "『"))]
+        dets = detect_regions(bgr, yolox_path, conf=0.20, proposals_out=proposals, quoted_boxes=quoted_boxes)
     except FileNotFoundError:
         yolox_status = "missing"
     except Exception:
@@ -541,6 +616,11 @@ def detect_speaker(
         if not name:
             continue
 
+        if info.get("meiki_agrees") and s_conf >= .55:
+            try:
+                name = _recover_drop_cap(rgb, s_box, name, original_rows, bounds, read)
+            except (OSError, ValueError, RuntimeError):
+                pass
         m_conf = float(m_match[2]) if m_match[0] >= 0.22 else 0.0
         name = _match_confirmed_name(name, confirmed_names, meiki_agrees=bool(info.get("meiki_agrees")), m_conf=m_conf)
 

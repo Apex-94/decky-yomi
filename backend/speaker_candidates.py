@@ -64,7 +64,11 @@ def name_regions(rgb, model):
 _PARTICLES = ("は", "が", "の", "に", "と", "を", "で", "も", "や", "へ")
 _STATUS_RE = re.compile(r"^\d+/\d+$|^Lv\.?\d+$|^\d+$", re.IGNORECASE)
 _BACKLOG_HEADERS = {"BACKLOG", "HISTORY", "LOG"}
-_VN_CONTROLS = {"load", "save", "q.load", "q.save", "skip", "auto", "menu", "config", "voice", "back", "log", "backlog", "history", "repeat", "title", "exit", "hide"}
+_VN_CONTROLS = {
+    "load", "save", "q.load", "q.save", "skip", "auto", "menu", "config", "voice",
+    "back", "log", "backlog", "history", "repeat", "title", "exit", "hide",
+    "自動", "履歴", "速読", "早送り", "自動再生", "バックログ", "スキップ", "オートモード",
+}
 
 
 def _label(text, *, allow_particle=True):
@@ -314,6 +318,10 @@ def suggest_name(rgb, original, bounds, data_dir, *, hybrid=False, yolox=False,
                 and (rect := bounds(row))]
         if not rows:
             return "", "empty"
+        # Party and inventory screens often have a quoted message over several
+        # health/resource counters. The quotation alone cannot establish a name.
+        if len(rows) >= 8 and sum(bool(re.search(r"\d+/\d+", text)) for _, text, _ in rows) >= 2:
+            return "", "abstained"
         readings = {}
 
         def read(box):

@@ -87,13 +87,13 @@ Auto, Fullscreen and both bottom presets can separate a speaker name from dialog
 2. Enable **Suggest Missed Speakers**, then **Try Visual Layout Detector (Speaker Lite)**. The first setup downloads TextSpot8 and VOCR6 Large (2.6 MB combined, [non-commercial use](https://github.com/bee-san/vita-vn-ocr/releases/tag/v0.5.1-onnx.2)) and [Speaker Detector Lite](https://github.com/Apex-94/decky-yomi/releases/tag/yolox-models) (3.48 MB). The plugin verifies the files with SHA-256 and runs them locally.
 3. If the name stays in one place, enable **Remember Dialogue Area**. Capture at least three changing lines in the same game, including two with a name in the same spot. VOCR6 can then reread that position on the current frame. Bottom 40% keeps its full capture area. Auto can also learn a narrower dialogue area.
 
-**Seeing `v3-lite` in Settings is expected.** That is the downloaded detector version. The plugin bundles a separate v4 scorer that can recover faint names above quoted dialogue before the game has a saved position. Existing installations can reuse the verified detector.
+**Upgrading Speaker Lite** — New installs get `v5-lite`. If Settings shows `v3-lite`, you can keep using it offline or turn **Try Visual Layout Detector** off and back on to download v5. Both versions use the bundled v4 scorer to recover faint names above quoted dialogue, even before the game has a saved position.
 
 Suggestions leave dialogue text, word lookup and restoration controls unchanged. If the image is too ambiguous, the plugin leaves the speaker blank. Turn off **Remember Dialogue Area** if the game's layout moves often.
 
 ### Other optional checks
 
-- **Retry Uncertain Speaker Names** asks VOCR6 Large to check a name that MeikiOCR already separated. If the readings differ, both remain visible.
+- **Retry Uncertain Speaker Names** asks VOCR6 Large to check a name that MeikiOCR already separated. With Speaker Lite on, two additional matching crops can correct a weak character or remove a misread decoration. Both readings stay visible. **Include … in editable text** always restores the original line.
 - **Try Extra Speaker Suggestions** uses a bundled 26-feature classifier to rank unresolved names in Bottom 40%, Auto, and Full Screen. Enabling name retries also triggers a second read when the top two character scores are close.
 
 ## Reading and dictionary lookup

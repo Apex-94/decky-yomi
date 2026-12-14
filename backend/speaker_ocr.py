@@ -101,6 +101,67 @@ def retry_name(rgb, bounds, chars, original, data_dir, *, use_margin=False):
     return name, "suggested"
 
 
+def verify_split_correction(rgb, bounds, chars, original, suggestion, data_dir):
+    """Require a specific segmentation error or close runner-up and fresh crop agreement."""
+    if not suggestion or len(original) < 2:
+        return ""
+    # split_nameplate removes edge markers before exposing the name.
+    raw = "".join(c.get("char", "") for c in chars)
+    if raw.strip("・◆◇ ") != original or len(raw) != len(chars):
+        return ""
+    start = raw.index(original)
+    chars = chars[start:start + len(original)]
+    conf = [float(c.get("conf", 1)) for c in chars]
+    x, y, r, b = bounds
+    target = ""
+    if (len(original) >= 5 and max(conf[0], conf[-1]) < .50 and min(conf[1:-1]) >= .60
+            and original[1:-1] in suggestion and len(suggestion) < len(original)):
+        # Matching ornaments at the ends of a nameplate can decode as letters.
+        # Confirm the interior independently before dropping both ends.
+        target = original[1:-1]
+        x, r = chars[1]["bbox"][0], chars[-2]["bbox"][2]
+        pads = (0., .08)
+    else:
+        i = conf.index(min(conf))
+        if conf[i] >= .50 or min(conf[:i] + conf[i+1:]) < .60:
+            return ""
+        if original[:i] + original[i+1:] == suggestion:
+            # A duplicate overlaps both neighbors. A stray ornament tends
+            # to be narrow or paired with an explicit marker on the other side.
+            left, _, right, _ = chars[i]["bbox"]
+            duplicate = (0 < i < len(chars)-1 and left < chars[i-1]["bbox"][2]
+                         and right > chars[i+1]["bbox"][0])
+            ornament = (i == len(chars)-1 and conf[i] < .35 and
+                        (start > 0 or right-left < .8 * (b-y)))
+            if duplicate or ornament:
+                target = suggestion
+        elif (len(suggestion) == len(original) and original[:i] == suggestion[:i]
+              and original[i+1:] == suggestion[i+1:]):
+            choices = chars[i].get("top_k") or []
+            if (len(choices) >= 2 and choices[1][0] == suggestion[i]
+                    and float(choices[0][1]) - float(choices[1][1]) < .20):
+                target = suggestion
+        pads = (.20, .30)
+    if not target or not re.fullmatch(r"[ぁ-ゖァ-ヺ一-龯々ー・]{2,10}", target):
+        return ""
+    path = Path(data_dir, "models", "vocr6", MODEL)
+    # Count distinct crops only. The first retry already used a 12% border.
+    def rect(ratio):
+        p = round((b-y) * ratio)
+        return max(0, x-p), max(0, y-p), min(rgb.shape[1], r+p), min(rgb.shape[0], b+p)
+
+    boxes = [rect(k) for k in pads]
+    if boxes[0] == boxes[1] or (x == bounds[0] and rect(.12) in boxes):
+        return ""
+    try:
+        for left, top, right, bottom in boxes:
+            if read_name(rgb[top:bottom, left:right], path).strip(" 【】〔〕◆◇・") != target:
+                return ""
+    except Exception:
+        return ""
+    return target
+
+
 def install_reader(data_dir, asset=MODEL):
     """Only called by the explicit settings action. Verify before atomic replacement."""
     import tempfile

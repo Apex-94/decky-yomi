@@ -44,7 +44,7 @@ from backend.local_ai import (
 )
 from backend.ocr_layout import (filter_menu_groups, filter_dialogue_extras, split_nameplate,
                                 recover_next_reply, vertical_split)
-from backend.speaker_ocr import retry_name
+from backend.speaker_ocr import retry_name, verify_split_correction
 from backend.speaker_candidates import suggest_name
 from backend.post_ocr import (
     DakutenMicroCNN,
@@ -2172,6 +2172,10 @@ class Plugin:
                                                        use_margin=True)
                     else:
                         suggestion, retry = retry_name(rgb, speaker_box, chars, speaker, self.data_dir)
+                    if yolox and suggestion and len(body) < len(results):
+                        corrected = verify_split_correction(rgb, speaker_box, chars, speaker, suggestion, self.data_dir)
+                        if corrected:
+                            speaker, suggestion, retry = corrected, speaker, "refined"
                 results = body
             elif (results and self.config.get("enable_textspot_names")
                   and not is_vertical_layout(results)):
@@ -2685,6 +2689,8 @@ class Plugin:
             result["ocr_speaker"] = details["speaker"]
         if details.get("speaker_suggestion"):
             result["ocr_speaker_suggestion"] = details["speaker_suggestion"]
+            if details.get("speaker_retry") == "refined":
+                result["ocr_speaker_original"] = details["speaker_suggestion"]
         if details.get("speaker_candidate"):
             result["ocr_speaker_candidate"] = details["speaker_candidate"]
         result["_speaker_retry"] = details.get("speaker_retry", "off")

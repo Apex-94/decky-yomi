@@ -261,7 +261,7 @@ export const MainPanel: FC = () => {
         <>
           <OCRPanel
             text={text}
-            speakerToRestore={text === analysisResult?.raw_text ? analysisResult.ocr_speaker : undefined}
+            speakerToRestore={text === analysisResult?.raw_text ? analysisResult.ocr_speaker_original ?? analysisResult.ocr_speaker : undefined}
             setText={setText}
             onCapture={handleCapture}
             loading={loading}

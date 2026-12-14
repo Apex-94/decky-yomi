@@ -594,7 +594,9 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
             <PanelSectionRow>
               <ToggleField
                 label="Try Visual Layout Detector (Speaker Lite)"
-                description={`Experimental (${yoloxStatus?.verified ? `Verified ${yoloxStatus.version}, 3.5 MB` : "downloads & SHA-256 verifies Decky Yomi Speaker Detector Lite — YOLOX-Nano derivative, Apache-2.0, 3.5 MB"}). Runs when earlier speaker checks abstain.`}
+                description={yoloxStatus?.verified && yoloxStatus.version === "v3-lite"
+                  ? "Verified v3-lite. Turn this option off and back on to download v5-lite (3.5 MB)."
+                  : `${yoloxStatus?.verified ? `Verified ${yoloxStatus.version}.` : "Downloads and verifies v5-lite (3.5 MB)."} Finds missed names. With name retries on, repeated readings can also correct uncertain characters. The original stays available.`}
                 checked={!!settings.enable_yolox_speakers}
                 disabled={installingReader || saving}
                 onChange={async (enabled) => {

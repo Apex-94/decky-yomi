@@ -77,6 +77,7 @@ export interface OcrHint {
 /** Full pipeline result from capture_and_analyze */
 export interface AnalysisResult {
   ocr_speaker?: string;
+  ocr_speaker_original?: string;
   ocr_speaker_suggestion?: string;
   ocr_speaker_candidate?: string;
   raw_text: string;
