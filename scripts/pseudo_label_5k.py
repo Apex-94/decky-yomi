@@ -1,40 +1,27 @@
-"""Teacher-consensus pseudo-labeling on leakage-free 5k train split (max 2/series)."""
+"""Teacher-consensus pseudo-labeling on leakage-free 5k train split."""
+import argparse
 import json
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
 import cv2
-import onnxruntime as ort
 
-SCRATCH = Path(__file__).resolve().parent
-OCR_REPO = Path("/home/deck/Decky_yomi-ocr")
-ROOT = Path("/home/deck/Decky_yomi")
-sys.path.insert(0, str(SCRATCH))
+OCR_REPO = Path(__file__).resolve().parents[1]
+ROOT = Path.home() / "Decky_yomi"
 sys.path.insert(0, str(OCR_REPO))
-sys.path.insert(0, str(OCR_REPO / "scripts"))
 
-from eval_yolox_vn import detect_crop
+from backend.speaker_yolox import detect_regions, YOLOX_MODEL
+from backend.speaker_classifier import norm
 import main
-from meikiocr import MeikiOCR
 from backend.ocr_layout import split_nameplate
 from backend.post_ocr import is_ui_hud_label
 import backend.speaker_candidates as sc
 from backend.speaker_ocr import MODEL, read_name
 
 MANI_5K = ROOT / "test_runs/task5_4/split_manifest.json"
-YOLO_FP32 = Path.home() / ".cache/decky-yomi-bench/yolox/yolox_nano_960x256_fp32.onnx"
+YOLO_FP32 = Path.home() / ".cache/decky-yomi-bench/yolox" / YOLOX_MODEL
 VOCR_MODEL = Path.home() / ".cache/decky-yomi-bench/vocr6" / MODEL
-
-
-def iou(a, b):
-    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
-    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
-    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-    if inter <= 0:
-        return 0.0
-    ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
-    return inter / max(1, ua)
 
 
 def is_ui_row(txt):
@@ -48,29 +35,38 @@ def is_ui_row(txt):
     return False
 
 
-def main_run():
-    data = json.loads(MANI_5K.read_text())
+def select_train(items, per_series=None):
+    if per_series is not None and per_series <= 0:
+        raise ValueError("Expected a positive per-series cap")
+    held_out = [it for it in items if it["split"] != "train"]
+    reserved_groups = {it["series_group"] for it in held_out}
+    reserved_games = {it["vn_id"] for it in held_out}
+    seen = {it["sha256"] for it in held_out}
     by_ser = defaultdict(list)
-    for it in data["items"]:
-        if it["split"] == "train":
-            by_ser[it["series_group"]].append(it)
+    for it in items:
+        if it["split"] != "train":
+            continue
+        group = it["series_group"]
+        if group in reserved_groups or it["vn_id"] in reserved_games or it["sha256"] in seen:
+            raise ValueError(f"Duplicate or held-out training sample: {it['filename']}")
+        by_ser[group].append(it)
+        seen.add(it["sha256"])
+    return [item for group in sorted(by_ser) for item in by_ser[group][:per_series]]
 
-    # Take up to 2 frames per series group (~1150 diverse frames across 594 games)
-    selected = []
-    for ser in sorted(by_ser):
-        selected.extend(by_ser[ser][:2])
 
+def main_run(manifest, out_path, per_series=None):
+    from meikiocr import MeikiOCR
+
+    selected = select_train(json.loads(manifest.read_text())["items"], per_series)
+    print(f"Selected {len(selected)} training frames", flush=True)
     engine = MeikiOCR(provider="CPUExecutionProvider")
     bounds = main.Plugin()._result_box_bounds
-    so = ort.SessionOptions()
-    so.intra_op_num_threads = 4
-    sess = ort.InferenceSession(str(YOLO_FP32), so, providers=["CPUExecutionProvider"])
-    inp_name = sess.get_inputs()[0].name
-
     out_items = []
     stats = Counter()
 
     for idx, it in enumerate(selected):
+        if idx and idx % 200 == 0:
+            print(f"[{idx}/{len(selected)}] {dict(stats)}", flush=True)
         bgr_full = cv2.imread(it["path"])
         if bgr_full is None:
             continue
@@ -85,7 +81,7 @@ def main_run():
             stats["skip_vertical"] += 1
             continue
 
-        dets = detect_crop(sess, inp_name, bgr, 960, 256, conf=0.20)
+        dets = detect_regions(bgr, YOLO_FP32, conf=0.20)
         y_spks = [(s, b) for c, s, b in dets if c == 0]
         y_dlgs = [(s, b) for c, s, b in dets if c == 1 and s >= 0.35]
         y_uis = [(s, b) for c, s, b in dets if c == 2 and s >= 0.40]
@@ -96,10 +92,22 @@ def main_run():
         spk_box = bounds(m_rows[0]) if spk_txt and m_rows and len(body) < len(m_rows) else None
 
         accepted_spk = None
-        if spk_box and any(iou(spk_box, yb) >= 0.35 and ys >= 0.40 for ys, yb in y_spks):
+        if spk_box and any(sc._overlap(spk_box, yb) >= 0.35 and ys >= 0.40 for ys, yb in y_spks):
             accepted_spk = spk_box
             stats["agree_split_yolo"] += 1
-        elif not spk_box and y_spks:
+        elif spk_box:
+            # A faint split missed by the teacher is not a negative example.
+            x1, y1, x2, y2 = spk_box
+            name = sc._label(read_name(rgb[y1:y2, x1:x2], VOCR_MODEL))
+            if not name or norm(name) != norm(spk_txt):
+                stats["skip_unconfirmed_split"] += 1
+                continue
+            accepted_spk = spk_box
+            stats["agree_split_vocr"] += 1
+        elif spk_txt:
+            stats["skip_inline"] += 1
+            continue
+        elif y_spks:
             best_ys, best_yb = max(y_spks, key=lambda x: x[0])
             if best_ys >= 0.65 and (y_dlgs or any(sc._is_dialogue_text(r.get("text", "")) for r in m_rows)):
                 x1, y1, x2, y2 = best_yb
@@ -113,9 +121,6 @@ def main_run():
             else:
                 stats["skip_ambig_spk"] += 1
                 continue
-        elif y_spks:
-            stats["skip_ambig_spk"] += 1
-            continue
 
         crop_boxes = []
         if accepted_spk is not None:
@@ -127,7 +132,7 @@ def main_run():
         for r in m_rows:
             b = bounds(r)
             txt = (r.get("text") or "").strip()
-            if accepted_spk and iou(b, accepted_spk) >= 0.2:
+            if accepted_spk and sc._overlap(b, accepted_spk) >= 0.2:
                 continue
             if is_ui_row(txt):
                 crop_boxes.append([2, b[0], b[1], b[2], b[3]])
@@ -135,10 +140,10 @@ def main_run():
                 crop_boxes.append([1, b[0], b[1], b[2], b[3]])
 
         for _, db in y_dlgs:
-            if not any(iou(db, ex[1:]) >= 0.25 for ex in crop_boxes):
+            if not any(sc._overlap(db, ex[1:]) >= 0.25 for ex in crop_boxes):
                 crop_boxes.append([1, db[0], db[1], db[2], db[3]])
         for _, ub in y_uis:
-            if not any(iou(ub, ex[1:]) >= 0.25 for ex in crop_boxes):
+            if not any(sc._overlap(ub, ex[1:]) >= 0.25 for ex in crop_boxes):
                 crop_boxes.append([2, ub[0], ub[1], ub[2], ub[3]])
 
         if not crop_boxes:
@@ -158,13 +163,16 @@ def main_run():
             "train_eligible": True,
         })
         stats["kept"] += 1
-        if (idx + 1) % 200 == 0:
-            print(f"[{idx+1}/{len(selected)}] kept={stats['kept']} stats={dict(stats)}", flush=True)
 
-    out_path = Path("/tmp/yolox_dev/pseudo_clean.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps({"stats": dict(stats), "items": out_items}, indent=2, ensure_ascii=False))
     print("FINAL:", dict(stats), "wrote", out_path)
 
 
 if __name__ == "__main__":
-    main_run()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", type=Path, default=MANI_5K)
+    parser.add_argument("--out", type=Path, default=Path("/tmp/yolox_dev/pseudo_clean.json"))
+    parser.add_argument("--per-series", type=int, help="Optional cap (2 for the earlier pilot)")
+    args = parser.parse_args()
+    main_run(args.manifest, args.out, args.per_series)

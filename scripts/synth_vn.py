@@ -198,5 +198,55 @@ def generate(n=300, seed=54):
     print(f"Generated {len(items)} synthetic VN crops in {OUT_DIR}")
 
 
+def translucent_examples(manifest, out_dir, split, count, seed):
+    """Render outlined names and speaker-free controls on disjoint, detailed backgrounds."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(seed)
+    backgrounds = [it for it in manifest["items"] if it["split"] == split]
+    for i in range(count):
+        it = rng.choice(backgrounds)
+        w, h = rng.choice([(1280, 320), (1280, 288), (960, 256), (1024, 307)])
+        with Image.open(it["path"]) as source:
+            # Preserve sharp scenery. Keep the original dialogue out of the crop.
+            top = source.crop((0, 0, source.width, int(source.height * .50)))
+            image = top.convert("RGB").resize((w, h))
+        tint = rng.choice([(255, 250, 234), (223, 236, 255), (65, 52, 42)])
+        image = Image.blend(image, Image.new("RGB", image.size, tint), rng.uniform(.08, .54))
+        draw = ImageDraw.Draw(image, "RGBA")
+        size = round(h * rng.uniform(.059, .085))
+        x, y = round(w * rng.uniform(.065, .27)), round(h * rng.uniform(.32, .62))
+        font = ImageFont.truetype(rng.choice(FONTS), size)
+        line = rng.choice([t for t in LINES if t.startswith(("「", "『"))])
+        draw.text((x, y), line, font=font, fill="white", stroke_width=2, stroke_fill="black")
+        boxes = [[1, *text_box(draw, (x, y), line, font, 2)]]
+        name = ""
+        background = image.copy()
+        if i % 4:
+            name = rng.choice(NAMES)
+            font = ImageFont.truetype(rng.choice(FONTS), round(size * rng.uniform(.9, 1.27)))
+            pos = x + round(size * rng.uniform(-.5, 1.6)), y - round(size * rng.uniform(1.6, 2.7))
+            color = rng.choice([(255, 215, 115), (255, 236, 170), (255, 192, 90), (255, 243, 231)])
+            ink = (*color, rng.randint(210, 255))
+            edge = (55, 30, 14, rng.randint(130, 255))
+            stroke = rng.choice([1, 1, 2])
+            draw.text(pos, name, font=font, fill=ink, stroke_width=stroke, stroke_fill=edge)
+            left, top, right, bottom = text_box(draw, pos, name, font, stroke)
+            if rng.random() < .72:
+                cy, d = (top + bottom) // 2, max(3, size // 4)
+                for cx in (left - 2*d, right + 2*d):
+                    draw.polygon([(cx-d, cy), (cx, cy-d), (cx+d, cy), (cx, cy+d)], ink, edge)
+            boxes.append([0, left, top, right, bottom])
+        path = out_dir / f"{split}-{i:04d}.png"
+        image.save(path, compress_level=1)
+        item = dict(path=str(path), crop_y0=0, crop_boxes=boxes, group=it["series_group"],
+                    source="translucent", ref_name=name, line=line, split=split)
+        yield item
+        if name:
+            # A second view varies only the label opacity. The dialogue stays legible.
+            faint_path = path.with_name("faint-" + path.name)
+            Image.blend(background, image, .55).save(faint_path, compress_level=1)
+            yield dict(item, path=str(faint_path))
+
+
 if __name__ == "__main__":
     generate()
