@@ -2133,6 +2133,7 @@ class Plugin:
         results = self._order_vertical_boxes(results)
         speaker = ""
         speaker_box = None
+        speaker_original, pure_ui, yolox_dets = "", False, None
         suggestion, retry = "", "off"
         candidate, candidate_box, detector, detector_ms = "", None, "off", 0
         if with_layout is True and self.config.get("ocr_mode") == "auto":
@@ -2187,14 +2188,56 @@ class Plugin:
                     self._detector_subband(rgb, original_rows, results, cached_spk, img_w, img_h)
                     if with_layout != "crop" else (rgb, original_rows, cached_spk, 0)
                 )
-                candidate, detector = suggest_name(sub_rgb, sub_rows, self._result_box_bounds,
-                                                   self.data_dir, hybrid=hybrid, yolox=yolox,
-                                                   cached_speaker_roi=sub_spk,
-                                                   confirmed_names=clean_names or None,
-                                                   box_out=cboxes)
+                if yolox:
+                    sub_dets = []
+                    candidate, detector = suggest_name(
+                        sub_rgb, sub_rows, self._result_box_bounds,
+                        self.data_dir, hybrid=hybrid, yolox=True,
+                        cached_speaker_roi=sub_spk,
+                        confirmed_names=clean_names or None,
+                        box_out=cboxes, dets_out=sub_dets,
+                    )
+                else:
+                    candidate, detector = suggest_name(
+                        sub_rgb, sub_rows, self._result_box_bounds,
+                        self.data_dir, hybrid=hybrid, yolox=False,
+                        cached_speaker_roi=sub_spk,
+                        confirmed_names=clean_names or None,
+                        box_out=cboxes,
+                    )
                 if candidate and cboxes:
                     bx0, by0, bx1, by1 = cboxes[0]
                     candidate_box = [bx0, by0 + sub_y0, bx1, by1 + sub_y0]
+                if yolox:
+                    from backend.speaker_workflow import apply_yolox_post_ocr, shift_dets
+                    row0_text = (results[0].get("text") or "").lstrip() if results else ""
+                    if not sub_dets and (
+                        (candidate and len(results) >= 2 and not row0_text.startswith(("「", "『")))
+                        or (self.config.get("enable_hud_filter", True) and detector in ("abstained", "missing", "unavailable"))
+                    ):
+                        try:
+                            from backend.speaker_yolox import detect_regions, detector_path
+                            sub_dets = detect_regions(sub_rgb[:, :, ::-1], detector_path(self.data_dir), conf=0.20)
+                        except (FileNotFoundError, OSError, RuntimeError, ValueError):
+                            sub_dets = []
+                    yolox_dets = shift_dets(sub_dets, sub_y0) if sub_dets else []
+                    wf = apply_yolox_post_ocr(
+                        results,
+                        self._result_box_bounds,
+                        speaker=speaker,
+                        candidate=candidate,
+                        candidate_box=candidate_box,
+                        dets=yolox_dets,
+                        enable_hud_filter=self.config.get("enable_hud_filter", True),
+                        clean_unsplit_speaker=True,
+                    )
+                    results = wf["results"]
+                    pure_ui = wf["pure_ui"]
+                    if wf["speaker"]:
+                        speaker = wf["speaker"]
+                        speaker_box = wf["speaker_box"]
+                        speaker_original = wf["speaker_original"]
+                        candidate = wf["speaker_candidate"]
                 detector_ms = round(1000 * (time.perf_counter() - started), 2)
         results = strip_trailing_cursor_artifact(results)
         joined_text, all_chars = join_ocr_lines_with_chars(results)
@@ -2205,12 +2248,15 @@ class Plugin:
             "text": joined_text,
             "speaker": speaker,
             "speaker_box": speaker_box,
+            "speaker_original": speaker_original,
             "speaker_candidate_box": candidate_box,
             "speaker_suggestion": suggestion,
             "speaker_retry": retry,
             "speaker_candidate": candidate,
             "detector_status": detector,
             "detector_ms": detector_ms,
+            "pure_ui": pure_ui,
+            "yolox_dets": yolox_dets,
             "mean_conf": round(mean_conf, 3),
             "min_conf": round(min_conf, 3),
             "box_count": len(results),
@@ -2444,6 +2490,24 @@ class Plugin:
                 )
                 has_replacement = "\ufffd" in text
                 low_conf = details["box_count"] > 0 and (not text or details["mean_conf"] < 0.55)
+                if (
+                    (low_conf or has_replacement)
+                    and not vertical_escalate
+                    and with_layout
+                    and self.config.get("auto_ocr_fallback", True)
+                    and self.config.get("enable_textspot_names", False)
+                    and self.config.get("enable_yolox_speakers", False)
+                ):
+                    from backend.speaker_workflow import should_skip_manga_fallback
+                    if should_skip_manga_fallback(
+                        image_path,
+                        self.data_dir,
+                        dets=details.get("yolox_dets"),
+                        crop_subband=(with_layout != "crop"),
+                        is_vertical=details.get("is_vertical", False),
+                    ):
+                        low_conf = False
+                        has_replacement = False
                 if (low_conf or vertical_escalate or has_replacement) and self.config.get("auto_ocr_fallback", True):
                     fallback_engine = await loop.run_in_executor(None, self._load_manga_ocr_sync)
                     if fallback_engine is not None:
@@ -2637,6 +2701,7 @@ class Plugin:
                     result, boxes, width, height = await self._analyze_frame(image_path, policy, rel_spk)
                 else:
                     result, boxes, width, height = await self._analyze_frame(image_path, policy)
+                pure_ui = bool(result.pop("_pure_ui", False))
                 self._diagnostic("ocr.capture", "capture_and_analyze", mode=mode, cached=using_cache,
                                  roi_enabled=use_cache, speaker_roi=rel_spk is not None,
                                  width=width, height=height, boxes=len(boxes),
@@ -2653,7 +2718,7 @@ class Plugin:
                     self._record_session_confirmed_name(app_id, result["ocr_speaker"])
                     if cache:
                         cache.record_confirmed_name(app_id, result["ocr_speaker"])
-                if cache and not using_cache and boxes and (not auto or not cache.capture_roi(app_id)):
+                if cache and not using_cache and boxes and not pure_ui and (not auto or not cache.capture_roi(app_id)):
                     # Map bottom_40 crop boxes back into full-screen coordinates when learning cache regions.
                     full_boxes = boxes
                     full_w, full_h = width, height
@@ -2697,8 +2762,12 @@ class Plugin:
             result["ocr_speaker_suggestion"] = details["speaker_suggestion"]
             if details.get("speaker_retry") == "refined":
                 result["ocr_speaker_original"] = details["speaker_suggestion"]
+        if details.get("speaker_original"):
+            result["ocr_speaker_original"] = details["speaker_original"]
         if details.get("speaker_candidate"):
             result["ocr_speaker_candidate"] = details["speaker_candidate"]
+        if details.get("pure_ui"):
+            result["_pure_ui"] = True
         result["_speaker_retry"] = details.get("speaker_retry", "off")
         result["_detector_status"] = details.get("detector_status", "off")
         result["_detector_ms"] = details.get("detector_ms", 0)

@@ -309,7 +309,7 @@ def rank_names(proposals, rows, read, box_out=None):
 
 
 def suggest_name(rgb, original, bounds, data_dir, *, hybrid=False, yolox=False,
-                 cached_speaker_roi=None, confirmed_names=None, box_out=None):
+                 cached_speaker_roi=None, confirmed_names=None, box_out=None, dets_out=None):
     """Use original pre-filter text for comparison, including Latin-script names."""
     folder = Path(data_dir, "models", "vocr6")
     try:
@@ -338,7 +338,8 @@ def suggest_name(rgb, original, bounds, data_dir, *, hybrid=False, yolox=False,
                 from backend.speaker_yolox import detect_speaker
                 return detect_speaker(rgb, original, bounds, data_dir, read_fn=read,
                                       cached_speaker_roi=cached_speaker_roi,
-                                      confirmed_names=confirmed_names, box_out=box_out)
+                                      confirmed_names=confirmed_names, box_out=box_out,
+                                      dets_out=dets_out)
             return "", "abstained"
         regions = name_regions(rgb, folder / SPOTTER)
 
@@ -362,7 +363,8 @@ def suggest_name(rgb, original, bounds, data_dir, *, hybrid=False, yolox=False,
             from backend.speaker_yolox import detect_speaker
             return detect_speaker(rgb, original, bounds, data_dir, read_fn=read,
                                   cached_speaker_roi=cached_speaker_roi,
-                                  confirmed_names=confirmed_names, box_out=box_out)
+                                  confirmed_names=confirmed_names, box_out=box_out,
+                                  dets_out=dets_out)
         if name and confirmed_names:
             from backend.speaker_yolox import _match_confirmed_name
             m_conf = max((c for rect, t, c in rows if t.strip() == name or (box_out and _overlap(box_out[0], rect) >= 0.3)), default=0.0)
@@ -377,7 +379,8 @@ def suggest_name(rgb, original, bounds, data_dir, *, hybrid=False, yolox=False,
             from backend.speaker_yolox import detect_speaker
             return detect_speaker(rgb, original, bounds, data_dir,
                                   cached_speaker_roi=cached_speaker_roi,
-                                  confirmed_names=confirmed_names, box_out=box_out)
+                                  confirmed_names=confirmed_names, box_out=box_out,
+                                  dets_out=dets_out)
         return name, "suggested" if name else "missing"
     except Exception:
         return "", "unavailable"

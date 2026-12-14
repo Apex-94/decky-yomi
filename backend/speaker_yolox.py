@@ -486,6 +486,7 @@ def detect_speaker(
     confirmed_names: list[str] | tuple[str, ...] | None = None,
     quality_model: dict | None = None,
     box_out: list | None = None,
+    dets_out: list | None = None,
     spk_th: float = 0.35,
     dlg_th: float = 0.25,
 ) -> tuple[str, str]:
@@ -539,6 +540,8 @@ def detect_speaker(
     try:
         quoted_boxes = [box for box, text in m_dlg if text.startswith(("「", "『"))]
         dets = detect_regions(bgr, yolox_path, conf=0.20, proposals_out=proposals, quoted_boxes=quoted_boxes)
+        if dets_out is not None:
+            dets_out.extend(dets)
     except FileNotFoundError:
         yolox_status = "missing"
     except Exception:
