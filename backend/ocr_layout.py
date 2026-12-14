@@ -122,21 +122,30 @@ def split_nameplate(results, bounds, image_height, *, cropped=False):
 
     # Diamonds framing a tab often read as middle dots. Keep internal dots.
     label = label.strip("・◆◇ ")
-    marked = label.startswith("【")
-    name = label[1:].rstrip("】〕") if marked else label
-    if not re.fullmatch(r"[ぁ-ゖァ-ヺ一-龯々ー・]{1,8}", name):
-        return "", results
-    if not marked and (not re.search(r"[ァ-ヺ一-龯]", name)
-                       or name.endswith(("は", "が", "の", "に", "と", "を", "で", "も"))):
-        return "", results
-    if right-x < .7*(bottom-y) or end-bx < 3*h:
+    marked = label.startswith(("【", "[", "("))
+    if label.startswith("[") and label.endswith("]"):
+        name = label[1:-1].strip()
+    elif label.startswith("(") and label.endswith(")"):
+        name = label[1:-1].strip()
+    else:
+        name = label[1:].rstrip("】〕]") if marked else label
+    if not re.fullmatch(r"[ぁ-ゖァ-ヺ一-龯々ー・][ぁ-ゖァ-ヺ一-龯々ー・0-9A-Za-z&＆?？]{0,11}|[A-Z][A-Za-z0-9]{1,15}[?？]?", name):
         return "", results
     opens = body.startswith(("「", "『"))
     closes = body.endswith(("」", "』"))
-    aligned = -3.2*h <= x-bx <= h
+    quoted_ellipsis = opens and bool(re.search(r"[.…・0oO|ー―]{3,}", body))
+    if not marked and (
+            (not re.search(r"[ァ-ヺ一-龯A-Z]", name)
+             and not (quoted_ellipsis and 2 <= len(name) <= 6))
+            or name.endswith(("は", "が", "の", "に", "と", "を", "で", "も"))):
+        return "", results
+    min_body_w = 2.5 * h if quoted_ellipsis else 3 * h
+    if right-x < .7*(bottom-y) or end-bx < min_body_w:
+        return "", results
+    aligned = -4.0*h <= x-bx <= h
     # Centered name tabs and short quoted replies often violate width ratios.
-    if (opens or closes) and (aligned or bx <= (x+right)/2 <= end):
-        if len(body) >= 4 and (opens or gap >= .5*h) and right-x < end-bx:
+    if (opens or closes) and (aligned or bx <= (x+right)/2 <= end or (opens and bx <= x <= end + 2*h and gap >= .4*h)):
+        if len(body) >= 4 and (opens or gap >= .5*h) and (right-x < end-bx or quoted_ellipsis):
             return label, results[1:]
     # A tab offset to the left of a wrapped paragraph, or above an
     # ellipsis-led line. Require matching indentation in the next two rows.

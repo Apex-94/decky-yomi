@@ -105,3 +105,22 @@ class DialogueLayoutTest(unittest.TestCase):
         self.assertEqual(split_nameplate([label, body], itemgetter("bounds"), 600), ("鈴木", [body]))
         for other in (dict(label, bounds=[50, 410, 90, 430]), dict(label, text="鈴木の")):
             self.assertFalse(split_nameplate([other, body], itemgetter("bounds"), 600)[0])
+
+    def test_quoted_ellipsis_and_ascii_bracketed_nameplates(self):
+        name = dict(text="さくら", bounds=[317, 163, 373, 184])
+        ellipsis = dict(text="「0..000|", bounds=[284, 196, 338, 215])
+        self.assertEqual(split_nameplate([name, ellipsis], itemgetter("bounds"), 300, cropped=True),
+                         ("さくら", [ellipsis]))
+        ascii_tab = dict(text="[Jack?]", bounds=[180, 140, 250, 162])
+        quote = dict(text="「本当なのか？」", bounds=[240, 174, 420, 196])
+        self.assertEqual(split_nameplate([ascii_tab, quote], itemgetter("bounds"), 300, cropped=True),
+                         ("[Jack?]", [quote]))
+
+    def test_hud_filter_keeps_quoted_ellipsis_dialogue(self):
+        from backend.post_ocr import filter_hud_and_ui_boxes
+        boxes = [
+            {"text": "さくら", "chars": [{"char": c, "bbox": [317 + i * 18, 163, 335 + i * 18, 184]} for i, c in enumerate("さくら")]},
+            {"text": "「0..000|", "chars": [{"char": c, "bbox": [284 + i * 7, 196, 291 + i * 7, 215]} for i, c in enumerate("「0..000|")]},
+        ]
+        kept = filter_hud_and_ui_boxes(boxes, img_w=1280, img_h=300)
+        self.assertEqual([b["text"] for b in kept], ["さくら", "「0..000|"])

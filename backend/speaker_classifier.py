@@ -68,7 +68,7 @@ def rank(candidates, model):
 
 def norm(s):
     s = unicodedata.normalize("NFKC", s or "")
-    return re.sub(r"\s+", "", s).strip("【】〔〕・◆◇()（）「」『』")
+    return re.sub(r"\s+", "", s).strip("【】〔〕・◆◇()（）「」『』[]").lower()
 
 
 def extract_frame_candidates(rgb: np.ndarray, raw_rows: list, ts_regions: list, bounds_fn, read):

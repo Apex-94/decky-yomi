@@ -69,9 +69,17 @@ _VN_CONTROLS = {"load", "save", "q.load", "q.save", "skip", "auto", "menu", "con
 
 def _label(text, *, allow_particle=True):
     text = text.strip()
-    marked = re.fullmatch(r"【([^】〕]+)[】〕][^\w]*[0-9*]*", text)
-    name = (marked[1] if marked else text).strip("・◆◇ 】〕")
+    marked = re.fullmatch(r"[【\[〔〈<]([^】〕\]〉>]+)[】〕\]〉>][^\w]*[0-9*]*", text)
     if not marked:
+        paren = re.fullmatch(r"[(\（]([^()\（\）]{1,12})[)\）]", text)
+        if paren:
+            marked = paren
+    name = (marked[1] if marked else text).strip("・◆◇ 】〕]")
+    if not marked:
+        if name.startswith("[") and "]" not in name:
+            name = name[1:].strip()
+        if name.endswith("]") and "[" not in name:
+            name = name[:-1].strip()
         if name.endswith(")") and "(" not in name:
             name = name[:-1].strip()
         if name.endswith("》") and "《" not in name:
@@ -83,7 +91,7 @@ def _label(text, *, allow_particle=True):
     if not marked and re.fullmatch(r"[ぁ-ゖー・]+", name) and (len(name) > 4 or "を" in name):
         return ""
     return name if re.fullmatch(
-        r"[ぁ-ゖァ-ヺ一-龯々ー・][ぁ-ゖァ-ヺ一-龯々ー・0-9A-Za-z&＆]{0,11}|[A-Z][a-z]{1,15}",
+        r"[ぁ-ゖァ-ヺ一-龯々ー・][ぁ-ゖァ-ヺ一-龯々ー・0-9A-Za-z&＆?？]{0,11}|[A-Z][a-z]{1,15}",
         name,
     ) else ""
 
@@ -103,17 +111,25 @@ def _related_reading(first, retry):
 
 def _is_dialogue_text(text):
     text = text.strip()
-    if len(text) < 4 or not re.search(r"[ぁ-ゖァ-ヺ一-龯]", text):
+    if len(text) < 4:
+        return False
+    if text.startswith(("「", "『")) and len(text) >= 5 and re.search(r"[.…・0oO|ー―]{3,}", text):
+        return True
+    if not re.search(r"[ぁ-ゖァ-ヺ一-龯]", text):
         return False
     if _STATUS_RE.search(text):
         return False
     kana = len(re.findall(r"[ぁ-ゖァ-ヺ]", text))
     core = text.rstrip(")） ")
-    return kana >= 4 or (len(text) >= 6 and (
-        text.startswith(("「", "『"))
-        or text.endswith(("。", "！", "？", "!", "?", "…", "」", "』"))
-        or (core != text and core.endswith(("。", "！", "？", "!", "?", "…", "」", "』")))
-    ))
+    return (
+        kana >= 4
+        or (len(text) >= 4 and kana >= 2 and text.endswith(("。", "！", "？", "」", "』")))
+        or (len(text) >= 6 and (
+            text.startswith(("「", "『"))
+            or text.endswith(("。", "！", "？", "!", "?", "…", "」", "』"))
+            or (core != text and core.endswith(("。", "！", "？", "!", "?", "…", "」", "』")))
+        ))
+    )
 
 
 def _is_backlog_screen(rows):
@@ -157,7 +173,11 @@ def _looks_like_menu_or_status(rows):
         return True
     if any(_is_dialogue_text(t) and (len(t) >= 12 or t.startswith(("「", "『")) or t.endswith(("」", "』"))) for t in texts):
         return False
-    short_menu = sum(1 for t in texts if len(t) <= 12 and not t.endswith(("。", "！", "？", "…", "」", "』")))
+    short_menu = sum(
+        1 for t in texts
+        if len(t) <= 12 and t.lower().lstrip("*>・") not in _VN_CONTROLS
+        and not t.endswith(("。", "！", "？", "…", "」", "』"))
+    )
     return short_menu >= 3
 
 
@@ -195,13 +215,14 @@ def _inline_or_beside_candidate(rows, box_out=None):
     # 2. Single-line bracketed or pre-quote prefixes.
     for (x, y, right, bottom), text, _ in rows:
         s = text.strip()
-        m_br = re.fullmatch(r"【([^】〕]{1,8})[】〕]\s*(.+)", s)
+        m_br = re.fullmatch(r"(?:【([^】〕]{1,12})[】〕]|[\[\「]([^\]」]{1,12})\][:：]?|[〈<]([^〉>]{1,12})[〉>][:：]?)\s*(.+)", s)
         if m_br:
-            name = _label(m_br[1])
-            body = m_br[2].strip()
+            inner = m_br[1] or m_br[2] or m_br[3]
+            name = _label(inner)
+            body = m_br[4].strip()
             if name and len(body) >= 4 and re.search(r"[ぁ-ゖァ-ヺ一-龯]", body):
                 found.append(name)
-                px2 = min(right, x + int((right - x) * (len(m_br[1]) + 2) / max(1, len(s))))
+                px2 = min(right, x + int((right - x) * (len(inner) + 2) / max(1, len(s))))
                 boxes.setdefault(name, [int(x), int(y), int(px2), int(bottom)])
                 continue
         m_q = re.fullmatch(r"([ぁ-ゖァ-ヺ一-龯々ー・]{1,8})([「『].+)", s)
@@ -237,7 +258,7 @@ def rank_names(proposals, rows, read, box_out=None):
         # Require independent evidence of a wider dialogue row below or beside.
         below = [text for (l, t, r, b), text, _ in rows
                  if -.2*height <= t-bottom <= 4*height and .32*height <= b-t <= 2*height
-                 and r-l >= max(3*(b-t), right-x) and l-3*height <= x <= r
+                 and r-l >= max(3*(b-t), right-x) and l-4*height <= x <= r
                  and _is_dialogue_text(text)]
         beside = [text for (l, t, r, b), text, _ in rows
                   if 0 <= l-right <= 4.5*height and min(b, bottom)-max(t, y) >= .35*height
@@ -283,7 +304,8 @@ def rank_names(proposals, rows, read, box_out=None):
     return best[0]
 
 
-def suggest_name(rgb, original, bounds, data_dir, *, hybrid=False, yolox=False, cached_speaker_roi=None, box_out=None):
+def suggest_name(rgb, original, bounds, data_dir, *, hybrid=False, yolox=False,
+                 cached_speaker_roi=None, confirmed_names=None, box_out=None):
     """Use original pre-filter text for comparison, including Latin-script names."""
     folder = Path(data_dir, "models", "vocr6")
     try:
@@ -307,7 +329,8 @@ def suggest_name(rgb, original, bounds, data_dir, *, hybrid=False, yolox=False, 
             if yolox and not _is_backlog_screen(rows) and _has_dialogue_sentence(rows):
                 from backend.speaker_yolox import detect_speaker
                 return detect_speaker(rgb, original, bounds, data_dir, read_fn=read,
-                                      cached_speaker_roi=cached_speaker_roi, box_out=box_out)
+                                      cached_speaker_roi=cached_speaker_roi,
+                                      confirmed_names=confirmed_names, box_out=box_out)
             return "", "abstained"
         regions = name_regions(rgb, folder / SPOTTER)
 
@@ -323,11 +346,19 @@ def suggest_name(rgb, original, bounds, data_dir, *, hybrid=False, yolox=False, 
             except (OSError, ValueError, KeyError, TypeError):
                 return "", "classifier_unavailable"
             if name:
+                if confirmed_names:
+                    from backend.speaker_yolox import _match_confirmed_name
+                    name = _match_confirmed_name(name, confirmed_names, meiki_agrees=False, m_conf=0.0)
                 return name, "hybrid_suggested"
         if not name and yolox:
             from backend.speaker_yolox import detect_speaker
             return detect_speaker(rgb, original, bounds, data_dir, read_fn=read,
-                                  cached_speaker_roi=cached_speaker_roi, box_out=box_out)
+                                  cached_speaker_roi=cached_speaker_roi,
+                                  confirmed_names=confirmed_names, box_out=box_out)
+        if name and confirmed_names:
+            from backend.speaker_yolox import _match_confirmed_name
+            m_conf = max((c for rect, t, c in rows if t.strip() == name or (box_out and _overlap(box_out[0], rect) >= 0.3)), default=0.0)
+            name = _match_confirmed_name(name, confirmed_names, meiki_agrees=False, m_conf=m_conf)
         return name, "suggested" if name else "abstained"
     except FileNotFoundError:
         rows = [(rect, row.get("text") or "", min(float(c.get("conf", 1)) for c in row["chars"]))
@@ -337,7 +368,8 @@ def suggest_name(rgb, original, bounds, data_dir, *, hybrid=False, yolox=False, 
         if not name and yolox and rows:
             from backend.speaker_yolox import detect_speaker
             return detect_speaker(rgb, original, bounds, data_dir,
-                                  cached_speaker_roi=cached_speaker_roi, box_out=box_out)
+                                  cached_speaker_roi=cached_speaker_roi,
+                                  confirmed_names=confirmed_names, box_out=box_out)
         return name, "suggested" if name else "missing"
     except Exception:
         return "", "unavailable"
