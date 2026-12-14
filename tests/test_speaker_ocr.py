@@ -458,7 +458,8 @@ class SpeakerTests(unittest.TestCase):
             for mode, layout, opted, expected in [
                     ("bottom_40", "crop", False, False), ("bottom_40", "crop", True, True),
                     ("bottom_40", True, True, False), ("bottom_30", "crop", True, False),
-                    ("auto", "crop", True, False), ("fullscreen", True, True, False)]:
+                    ("auto", "crop", True, True), ("auto", True, True, True),
+                    ("fullscreen", True, True, True)]:
                 p.config = dict(ocr_mode=mode, enable_textspot_names=True, enable_hybrid_speakers=opted)
                 suggest.reset_mock()
                 result = p._run_meiki_detailed(path, layout)

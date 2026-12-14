@@ -162,9 +162,10 @@ def filter_hud_and_ui_boxes(
         if is_ui_hud_label(text):
             continue
         ratio = japanese_char_ratio(text)
-        # Preserve very short Japanese interjections/punctuation if surrounded by dialogue,
+        # Preserve very short Japanese interjections or quoted ellipsis lines,
         # but drop ASCII/digit-heavy HUD labels.
-        if ratio < min_jp_ratio:
+        is_quoted_ellipsis = text.startswith(("「", "『")) and len(text) >= 5 and bool(re.search(r"[.…・0oO|ー―]{3,}", text))
+        if ratio < min_jp_ratio and not is_quoted_ellipsis:
             continue
         # Drop narrow top-corner/edge HUD strips when a clear bottom ADV dialogue cluster exists
         kept.append(item)
@@ -292,6 +293,36 @@ class DialogueROICache:
         except (KeyError, IndexError, TypeError, ValueError, OverflowError):
             return None
 
+    def get_confirmed_names(self, app_id: str) -> list[str]:
+        entry = self._data.get(str(app_id))
+        if not entry:
+            return []
+        return [str(n) for n in (entry.get("confirmed_names") or []) if isinstance(n, str) and n]
+
+    @staticmethod
+    def _clean_confirmed_name(name: str) -> str:
+        cleaned = (name or "").strip(" \t\r\n・◆◇【】[]()（）「」『』")
+        if not cleaned or len(cleaned) > 20 or is_ui_hud_label(cleaned):
+            return ""
+        return cleaned
+
+    def record_confirmed_name(self, app_id: str, name: str, limit: int = 32) -> list[str]:
+        if not app_id:
+            return []
+        cleaned = self._clean_confirmed_name(name)
+        if not cleaned:
+            return self.get_confirmed_names(app_id)
+        key = str(app_id)
+        entry = self._data.setdefault(key, {"observations": 0, "prev_signatures": [], "dynamic_boxes": [], "locked": False})
+        names = [str(n) for n in (entry.get("confirmed_names") or []) if isinstance(n, str) and n]
+        if names and names[-1] == cleaned:
+            return names
+        names = [n for n in names if n != cleaned]
+        names.append(cleaned)
+        entry["confirmed_names"] = names[-max(1, int(limit)):]
+        self._save()
+        return list(entry["confirmed_names"])
+
     def capture_roi(self, app_id: str) -> Optional[dict]:
         """Relearn legacy auto crops once. Never widen a player's explicit crop."""
         entry = self._data.get(str(app_id), {})
@@ -353,7 +384,10 @@ class DialogueROICache:
             return entry.get("roi")
 
         if entry.get("screen") != [img_w, img_h] or entry.get("layout_version") != 2:
+            confirmed = [str(n) for n in (entry.get("confirmed_names") or []) if isinstance(n, str) and n]
             entry = {"screen": [img_w, img_h], "layout_version": 2}
+            if confirmed:
+                entry["confirmed_names"] = confirmed
         prev_sigs = set(entry.get("prev_signatures") or [])
         curr_sigs = []
         changing_boxes = []

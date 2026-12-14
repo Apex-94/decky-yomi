@@ -1992,7 +1992,103 @@ class Plugin:
             return None
         return {"x": nx, "y": ny, "w": nw, "h": nh, "unit": "percent"}
 
-    def _run_meiki_detailed(self, image_path: str, with_layout=False, speaker_roi: Optional[dict] = None) -> dict:
+    @staticmethod
+    def _normalize_confirmed_names(names) -> list[str]:
+        """Validate per-game speaker names crossing worker IPC."""
+        if not isinstance(names, (list, tuple)):
+            return []
+        cleaned, seen = [], set()
+        for raw in names:
+            if not isinstance(raw, str):
+                continue
+            name = raw.strip(" \t\r\n・◆◇【】[]()（）「」『』")
+            if name and len(name) <= 20 and name not in seen:
+                seen.add(name)
+                cleaned.append(name)
+                if len(cleaned) >= 32:
+                    break
+        return cleaned
+
+    def _get_session_confirmed_names(self, app_id: str) -> list[str]:
+        if not app_id:
+            return []
+        roster = getattr(self, "_session_confirmed_names", None) or {}
+        return list(roster.get(str(app_id)) or [])
+
+    def _record_session_confirmed_name(self, app_id: str, name: str) -> list[str]:
+        if not app_id or not isinstance(name, str):
+            return []
+        cleaned = DialogueROICache._clean_confirmed_name(name)
+        if not cleaned:
+            return self._get_session_confirmed_names(app_id)
+        roster = getattr(self, "_session_confirmed_names", None)
+        if roster is None:
+            roster = {}
+            self._session_confirmed_names = roster
+        key = str(app_id)
+        names = [n for n in roster.get(key, []) if n != cleaned]
+        names.append(cleaned)
+        roster[key] = names[-32:]
+        return list(roster[key])
+
+    @classmethod
+    def _detector_subband(cls, rgb, original_rows: list, results: list, cached_spk: Optional[dict], img_w: int, img_h: int):
+        """Slice a compact vertical dialogue strip for full-frame Auto/Fullscreen detector passes."""
+        if img_h < 480 or img_w <= 0 or img_h <= 0.52 * img_w:
+            return rgb, original_rows, cached_spk, 0
+        boxes = [b for item in results if (b := cls._result_box_bounds(item))]
+        if not boxes:
+            boxes = [b for item in original_rows if (b := cls._result_box_bounds(item))]
+        if boxes:
+            ys0 = min(b[1] for b in boxes)
+            ys1 = max(b[3] for b in boxes)
+            if ys1 - ys0 > 0.50 * img_h:
+                reg = select_dialogue_region([{"bbox": b} for b in boxes], img_w, img_h)
+                if reg:
+                    ry1, ry2 = img_h * (reg["y"] / 100.0), img_h * ((reg["y"] + reg["h"]) / 100.0)
+                    clustered = [b for b in boxes if ry1 <= (b[1] + b[3]) * 0.5 <= ry2]
+                    if clustered:
+                        ys0 = min(b[1] for b in clustered)
+                        ys1 = max(b[3] for b in clustered)
+            band_h = min(int(round(0.55 * img_h)), max(int(round(0.40 * img_h)), (ys1 - ys0) + int(round(0.16 * img_h))))
+            by0 = max(0, ys0 - int(round(0.22 * img_h)))
+            by1 = min(img_h, max(by0 + band_h, ys1 + int(round(0.06 * img_h))))
+            if by1 == img_h:
+                by0 = max(0, img_h - band_h)
+        else:
+            by0 = max(0, int(round(0.60 * img_h)))
+            by1 = img_h
+        if by0 == 0 and by1 >= img_h - 4:
+            return rgb, original_rows, cached_spk, 0
+        sub_h = by1 - by0
+        if sub_h <= 64:
+            return rgb, original_rows, cached_spk, 0
+        sub_rows = []
+        for row in original_rows:
+            rb = cls._result_box_bounds(row)
+            if not rb or rb[3] <= by0 or rb[1] >= by1:
+                continue
+            chars = [
+                dict(c, bbox=[c["bbox"][0], max(0, c["bbox"][1] - by0), c["bbox"][2], min(sub_h, c["bbox"][3] - by0)])
+                for c in (row.get("chars") or [])
+            ]
+            sub_rows.append(dict(row, chars=chars))
+        if not sub_rows:
+            return rgb, original_rows, cached_spk, 0
+        sub_spk = None
+        if isinstance(cached_spk, dict):
+            cy1 = cached_spk["y"] * img_h / 100.0 - by0
+            cy2 = (cached_spk["y"] + cached_spk["h"]) * img_h / 100.0 - by0
+            sub_spk = cls._normalize_speaker_roi({
+                "x": cached_spk["x"],
+                "y": cy1 * 100.0 / sub_h,
+                "w": cached_spk["w"],
+                "h": (cy2 - cy1) * 100.0 / sub_h,
+            })
+        return rgb[by0:by1, :], sub_rows, sub_spk, by0
+
+    def _run_meiki_detailed(self, image_path: str, with_layout=False, speaker_roi: Optional[dict] = None,
+                            confirmed_names: Optional[list[str]] = None) -> dict:
         """Run MeikiOCR synchronously and return text + confidence/box metrics."""
         import numpy as np
         from PIL import Image
@@ -2051,10 +2147,15 @@ class Plugin:
                 meiki_ocr_engine, bgr, results, self.config.get("enable_mecab_dakuten_fix", True)
             )
         if with_layout:
-            hybrid = (with_layout == "crop" and self.config.get("ocr_mode") == "bottom_40"
+            mode = self.config.get("ocr_mode")
+            allow_advanced = (
+                (with_layout == "crop" and mode in ("bottom_40", "auto"))
+                or (with_layout is True and mode in ("auto", "fullscreen", "full"))
+            )
+            hybrid = (allow_advanced
                       and self.config.get("enable_textspot_names", False)
                       and self.config.get("enable_hybrid_speakers", False))
-            yolox = (with_layout == "crop" and self.config.get("ocr_mode") == "bottom_40"
+            yolox = (allow_advanced
                      and self.config.get("enable_textspot_names", False)
                      and self.config.get("enable_yolox_speakers", False))
             speaker, body = split_nameplate(results, self._result_box_bounds, img_h,
@@ -2077,11 +2178,19 @@ class Plugin:
                 started = time.perf_counter()
                 cboxes = []
                 cached_spk = self._normalize_speaker_roi(speaker_roi)
-                candidate, detector = suggest_name(rgb, original_rows, self._result_box_bounds,
+                clean_names = self._normalize_confirmed_names(confirmed_names)
+                sub_rgb, sub_rows, sub_spk, sub_y0 = (
+                    self._detector_subband(rgb, original_rows, results, cached_spk, img_w, img_h)
+                    if with_layout != "crop" else (rgb, original_rows, cached_spk, 0)
+                )
+                candidate, detector = suggest_name(sub_rgb, sub_rows, self._result_box_bounds,
                                                    self.data_dir, hybrid=hybrid, yolox=yolox,
-                                                   cached_speaker_roi=cached_spk, box_out=cboxes)
+                                                   cached_speaker_roi=sub_spk,
+                                                   confirmed_names=clean_names or None,
+                                                   box_out=cboxes)
                 if candidate and cboxes:
-                    candidate_box = cboxes[0]
+                    bx0, by0, bx1, by1 = cboxes[0]
+                    candidate_box = [bx0, by0 + sub_y0, bx1, by1 + sub_y0]
                 detector_ms = round(1000 * (time.perf_counter() - started), 2)
         results = strip_trailing_cursor_artifact(results)
         joined_text, all_chars = join_ocr_lines_with_chars(results)
@@ -2112,7 +2221,8 @@ class Plugin:
         """Run MeikiOCR synchronously on an image file and return joined text."""
         return self._run_meiki_detailed(image_path)["text"]
 
-    def _run_meiki_clahe_retry(self, image_path: str, with_layout=False, speaker_roi: Optional[dict] = None) -> Optional[dict]:
+    def _run_meiki_clahe_retry(self, image_path: str, with_layout=False, speaker_roi: Optional[dict] = None,
+                               confirmed_names: Optional[list[str]] = None) -> Optional[dict]:
         """Retry MeikiOCR on a CLAHE luminance-enhanced copy for faint/low-contrast lines."""
         import tempfile
         import numpy as np
@@ -2127,6 +2237,9 @@ class Plugin:
             os.close(fd)
             try:
                 Image.fromarray(enhanced_rgb).save(tmp_path)
+                if confirmed_names:
+                    return self._run_meiki_detailed(tmp_path, with_layout, speaker_roi=speaker_roi,
+                                                    confirmed_names=confirmed_names)
                 return self._run_meiki_detailed(tmp_path, with_layout, speaker_roi=speaker_roi)
             finally:
                 self._cleanup_file(tmp_path)
@@ -2279,7 +2392,8 @@ class Plugin:
         text, _ = await self._read_frame(image_path)
         return text
 
-    async def _read_frame(self, image_path: str, with_layout=False, speaker_roi: Optional[dict] = None):
+    async def _read_frame(self, image_path: str, with_layout=False, speaker_roi: Optional[dict] = None,
+                          confirmed_names: Optional[list[str]] = None):
         """Keep character scores and boxes paired with the selected OCR result."""
         if meiki_ocr_engine is None and manga_ocr_engine is None and not manga_ocr_deferred:
             return "ERROR: OCR engine not loaded", {}
@@ -2289,7 +2403,9 @@ class Plugin:
 
         if preferred == "meikiocr" and meiki_ocr_engine is not None:
             try:
-                if speaker_roi is not None:
+                if confirmed_names:
+                    details = await loop.run_in_executor(None, self._run_meiki_detailed, image_path, with_layout, speaker_roi, confirmed_names)
+                elif speaker_roi is not None:
                     details = await loop.run_in_executor(None, self._run_meiki_detailed, image_path, with_layout, speaker_roi)
                 else:
                     details = await loop.run_in_executor(None, self._run_meiki_detailed, image_path, with_layout)
@@ -2301,7 +2417,9 @@ class Plugin:
                     and details["box_count"] > 0
                     and details["mean_conf"] < 0.75
                 ):
-                    if speaker_roi is not None:
+                    if confirmed_names:
+                        clahe_details = await loop.run_in_executor(None, self._run_meiki_clahe_retry, image_path, with_layout, speaker_roi, confirmed_names)
+                    elif speaker_roi is not None:
                         clahe_details = await loop.run_in_executor(None, self._run_meiki_clahe_retry, image_path, with_layout, speaker_roi)
                     else:
                         clahe_details = await loop.run_in_executor(None, self._run_meiki_clahe_retry, image_path, with_layout)
@@ -2476,6 +2594,13 @@ class Plugin:
         cached = cache.capture_roi(app_id) if (cache and auto) else None
         manual = bool(cached and cache.is_manual(app_id))
         spk_reg = self._normalize_speaker_roi(cache.get_speaker_region(app_id)) if cache else None
+        confirmed_names = (
+            self._normalize_confirmed_names(
+                (cache.get_confirmed_names(app_id) if cache else []) + self._get_session_confirmed_names(app_id)
+            )
+            if self.config.get("enable_textspot_names", False)
+            else []
+        )
         if region is None:
             region = self.get_configured_region()
         # Retry an empty cached crop once on the full screen. Manual crops are independent.
@@ -2496,7 +2621,9 @@ class Plugin:
                         "w": spk_reg["w"] * 100 / crop["w"],
                         "h": spk_reg["h"] * 100 / crop["h"],
                     }) if crop.get("w", 0) > 0 and crop.get("h", 0) > 0 else None
-                if rel_spk is not None:
+                if confirmed_names:
+                    result, boxes, width, height = await self._analyze_frame(image_path, policy, rel_spk, confirmed_names)
+                elif rel_spk is not None:
                     result, boxes, width, height = await self._analyze_frame(image_path, policy, rel_spk)
                 else:
                     result, boxes, width, height = await self._analyze_frame(image_path, policy)
@@ -2512,6 +2639,10 @@ class Plugin:
                     cache.cached_result(app_id, readable=readable, width=width, height=height)
                     if not readable:
                         continue
+                if app_id and result.get("ocr_speaker"):
+                    self._record_session_confirmed_name(app_id, result["ocr_speaker"])
+                    if cache:
+                        cache.record_confirmed_name(app_id, result["ocr_speaker"])
                 if cache and not using_cache and boxes and (not auto or not cache.capture_roi(app_id)):
                     # Map bottom_40 crop boxes back into full-screen coordinates when learning cache regions.
                     full_boxes = boxes
@@ -2530,14 +2661,20 @@ class Plugin:
             finally:
                 self._cleanup_file(image_path)
 
-    async def _analyze_frame(self, image_path: str, with_layout: bool | str, speaker_roi: Optional[dict] = None):
+    async def _analyze_frame(self, image_path: str, with_layout: bool | str, speaker_roi: Optional[dict] = None,
+                             confirmed_names: Optional[list[str]] = None):
         """Keep full OCR evidence in the worker. Only compact geometry crosses the pipe."""
         clean_roi = self._normalize_speaker_roi(speaker_roi)
+        clean_names = self._normalize_confirmed_names(confirmed_names)
         if getattr(sys, "frozen", False):
+            if clean_names:
+                return await self._worker_call("_analyze_frame", image_path, with_layout, clean_roi, clean_names)
             if clean_roi is not None:
                 return await self._worker_call("_analyze_frame", image_path, with_layout, clean_roi)
             return await self._worker_call("_analyze_frame", image_path, with_layout)
-        if clean_roi is not None:
+        if clean_names:
+            text, details = await self._read_frame(image_path, with_layout, speaker_roi=clean_roi, confirmed_names=clean_names)
+        elif clean_roi is not None:
             text, details = await self._read_frame(image_path, with_layout, speaker_roi=clean_roi)
         else:
             text, details = await self._read_frame(image_path, with_layout)

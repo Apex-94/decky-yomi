@@ -545,7 +545,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         <PanelSectionRow>
           <ToggleField
             label="Remember Dialogue Area"
-            description="Auto remembers the dialogue area per game. In Bottom 40%, Speaker Lite can reread names where they appeared before."
+            description="Auto remembers the dialogue area per game. In Bottom 40% and Auto, Speaker Lite can reread names where they appeared before."
             checked={!!settings.enable_roi_cache}
             onChange={(v) => updateSetting("enable_roi_cache", v)}
           />
@@ -580,12 +580,12 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
           );
         })}
 
-        {settings.enable_textspot_names && settings.ocr_mode === "bottom_40" && (
+        {settings.enable_textspot_names && ["bottom_40", "auto", "fullscreen"].includes(settings.ocr_mode || "") && (
           <>
             <PanelSectionRow>
               <ToggleField
                 label="Try Extra Speaker Suggestions"
-                description="Experimental. Checks unresolved names beside quoted dialogue in Bottom 40%. Leaves dialogue intact. If name retries are on, close character scores trigger a second reading."
+                description="Experimental. Checks unresolved names beside quoted dialogue in Bottom 40%, Auto, and Full Screen. Leaves dialogue intact. If name retries are on, close character scores trigger a second reading."
                 checked={!!settings.enable_hybrid_speakers}
                 disabled={installingReader || saving}
                 onChange={(v) => updateSetting("enable_hybrid_speakers", v)}

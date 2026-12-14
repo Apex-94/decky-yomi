@@ -123,3 +123,82 @@ class SpeakerRecoveryTests(unittest.TestCase):
             return "新田美波" if rect[2] - rect[0] > 165 and rect[1] == 96 else "新田美"
         with patch.object(speaker_yolox, "detect_regions", return_value=[]):
             self.assertEqual(self.detect(read, cached_speaker_roi=self.roi), ("", "abstained"))
+
+    def test_confirmed_names_resolve_near_miss_and_preserve_distinct_high_conf_names(self):
+        confirmed = ["沢渡ココ", "桜羽エマ", "美田みゆ", "真由美"]
+        with patch.object(speaker_yolox, "detect_regions", return_value=[
+            (0, .78, (290, 100, 355, 122)), (1, .86, (275, 144, 628, 166)),
+        ]):
+            # Prefix clip and 1-char OCR confusions snap uniquely to confirmed game names.
+            self.assertEqual(self.detect(lambda _: "渡ココ", confirmed_names=confirmed), ("沢渡ココ", "yolox_suggested"))
+            self.assertEqual(self.detect(lambda _: "女羽エマ", confirmed_names=confirmed), ("桜羽エマ", "yolox_suggested"))
+            self.assertEqual(self.detect(lambda _: "美中みゆ", confirmed_names=confirmed), ("美田みゆ", "yolox_suggested"))
+            # Distinct high-confidence reading matching MeikiOCR must NOT be overwritten.
+            import main
+            mayuko = [dict(text="真由子", chars=[dict(char=c, conf=0.98, bbox=[290 + i * 20, 100, 310 + i * 20, 122]) for i, c in enumerate("真由子")]),
+                      dict(text="「こんにちは」", chars=[dict(char="「", conf=0.99, bbox=[275, 144, 628, 166])])]
+            res = speaker_yolox.detect_speaker(self.rgb, mayuko, main.Plugin._result_box_bounds, "/unused", read_fn=lambda _: "真由子", confirmed_names=confirmed)
+            self.assertEqual(res, ("真由子", "yolox_suggested"))
+
+    def test_confirmed_names_cache_persistence_and_ipc_routing(self):
+        import asyncio
+        from unittest.mock import AsyncMock, Mock
+        import main
+        from backend.post_ocr import DialogueROICache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp, "cache.json")
+            cache = DialogueROICache(cache_path)
+            cache.record_confirmed_name("42", "【沢渡ココ】")
+            cache.record_confirmed_name("42", "桜羽エマ")
+            cache2 = DialogueROICache(cache_path)
+            self.assertEqual(cache2.get_confirmed_names("42"), ["沢渡ココ", "桜羽エマ"])
+
+            plugin = main.Plugin()
+            plugin.data_dir = tmp
+            plugin.config = dict(ocr_mode="auto", enable_roi_cache=True, enable_textspot_names=True, enable_yolox_speakers=True)
+            plugin._capture_stable_frame = AsyncMock(return_value="tmp.png")
+            plugin._cleanup_file = Mock()
+            plugin._publish_latest_capture = Mock()
+            plugin._analyze_frame = AsyncMock(side_effect=[
+                ({"raw_text": "「こんにちは」", "ocr_speaker": "沢渡ココ"}, [], 1280, 720),
+                ({"raw_text": "「またね」"}, [], 1280, 720),
+            ])
+            asyncio.run(plugin.capture_and_analyze(app_id="99"))
+            asyncio.run(plugin.capture_and_analyze(app_id="99"))
+            second_args = plugin._analyze_frame.await_args_list[1].args
+            self.assertEqual(second_args[0], "tmp.png")
+            self.assertEqual(second_args[1], True)
+            self.assertEqual(second_args[3], ["沢渡ココ"])
+
+    def test_detector_subband_slices_upper_screen_dialogue_for_auto_and_fullscreen(self):
+        import main
+        rgb = np.zeros((800, 1280, 3), dtype=np.uint8)
+        rows = [
+            dict(text="「上の台詞です。」", chars=[dict(char="「", bbox=[180, 180, 520, 210])]),
+        ]
+        sub_rgb, sub_rows, _, y0 = main.Plugin._detector_subband(rgb, rows, rows, None, 1280, 800)
+        self.assertLess(sub_rgb.shape[0], 500)
+        self.assertGreaterEqual(sub_rgb.shape[0], 300)
+        self.assertLess(y0, 180)
+        shifted_y = sub_rows[0]["chars"][0]["bbox"][1]
+        self.assertEqual(shifted_y + y0, 180)
+
+    def test_angle_bracket_inline_and_short_dialogue_with_quickbar(self):
+        from backend import speaker_candidates as sc
+
+        rows_inline = [
+            ([36, 150, 305, 168], "〈松太郎〉:この私が心配?", 0.8),
+        ]
+        self.assertEqual(sc._inline_or_beside_candidate(rows_inline), "松太郎")
+
+        rows_short = [
+            ([228, 97, 315, 120], "女の子", 0.93),
+            ([260, 140, 358, 165], "よっと。", 0.80),
+            ([869, 259, 907, 277], "SAVE", 0.91),
+            ([929, 259, 964, 276], "LOAD", 0.90),
+            ([985, 260, 1029, 277], "Q.SAVE", 0.85),
+            ([1050, 260, 1092, 277], "Q.LOAD", 0.83),
+        ]
+        self.assertFalse(sc._looks_like_menu_or_status(rows_short))
+        self.assertTrue(sc._has_dialogue_sentence(rows_short))

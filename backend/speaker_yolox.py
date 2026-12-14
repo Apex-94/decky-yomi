@@ -203,13 +203,14 @@ def detect_regions(
                 oy2 = max(0, min(H, round(y2 / sy)))
                 if ox2 > ox1 and oy2 > oy1:
                     out.append((int(c), float(sc_arr[i]), (ox1, oy1, ox2, oy2)))
-    if proposals_out is not None and not any(c == 0 and s >= .45 for c, s, _ in out):
+    if proposals_out is not None and not any(c == 0 and s >= .35 for c, s, _ in out):
         from backend.speaker_rescore import proposals
         proposals_out.extend(proposals(pred, centers, sizes, (sx, sy), (H, W), out))
     return out
 
 
-def adaptive_read(rgb: np.ndarray, box: tuple[int, int, int, int], read_fn, *, m_lbl: str = "", allow_particle: bool = False) -> tuple[str, dict]:
+def adaptive_read(rgb: np.ndarray, box: tuple[int, int, int, int], read_fn, *, m_lbl: str = "", allow_particle: bool = False,
+                  confirmed_norms: set[str] | tuple[str, ...] | list[str] | None = None) -> tuple[str, dict]:
     """Run orig+sym VOCR6 first; expand left/right/wide only on disagreement or clipping risk."""
     H, W = rgb.shape[:2]
     x, y, r, b = map(int, box)
@@ -257,6 +258,7 @@ def adaptive_read(rgb: np.ndarray, box: tuple[int, int, int, int], read_fn, *, m
     if need_full:
         exp_rects = (
             ("right_exp", clip_rect(x - p12, y - round(0.10 * h), r + round(0.85 * h), b + p12)),
+            ("both_exp", clip_rect(x - round(0.95 * h), y - round(0.18 * h), r + round(0.75 * h), b + round(0.18 * h))),
             ("wide_exp", clip_rect(x - round(0.50 * h), y - round(0.20 * h), r + round(0.50 * h), b + round(0.20 * h))),
         )
         for tag, rect in exp_rects:
@@ -272,9 +274,16 @@ def adaptive_read(rgb: np.ndarray, box: tuple[int, int, int, int], read_fn, *, m
     if not valid:
         return "", {"views_used": views_used, "agree": 0}
 
+    confirmed_set = {norm(n) for n in (confirmed_norms or ()) if norm(n)}
     for tag, val in valid:
         nv = norm(val)
-        if tag in ("left_exp", "left_wide", "right_exp", "wide_exp") and len(nv) > len(n_orig) and n_orig and (nv.endswith(n_orig) or nv.startswith(n_orig)):
+        if nv in confirmed_set and (nv == n_orig or (len(n_orig) >= 2 and n_orig in nv)):
+            other_ext = sum(1 for _, ov in valid if norm(ov) == nv)
+            return val, {"views_used": views_used, "agree": other_ext, "meiki_agrees": bool(m_lbl and norm(m_lbl) == nv), "extended": len(nv) > len(n_orig), "confirmed_hit": True}
+
+    for tag, val in valid:
+        nv = norm(val)
+        if tag in ("left_exp", "left_wide", "right_exp", "both_exp", "wide_exp") and len(nv) > len(n_orig) and n_orig and (nv.endswith(n_orig) or nv.startswith(n_orig) or (len(n_orig) >= 2 and n_orig in nv)):
             other_ext = sum(1 for _, ov in valid if norm(ov) == nv)
             if other_ext >= 2 or (m_lbl and norm(m_lbl) == nv):
                 return val, {"views_used": views_used, "agree": other_ext, "meiki_agrees": bool(m_lbl and norm(m_lbl) == nv), "extended": True}
@@ -292,6 +301,57 @@ def adaptive_read(rgb: np.ndarray, box: tuple[int, int, int, int], read_fn, *, m
     return "", info
 
 
+def _edit_distance(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if abs(len(a) - len(b)) > 2:
+        return 3
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i]
+        for j, cb in enumerate(b, 1):
+            curr.append(min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = curr
+    return prev[-1]
+
+
+def _match_confirmed_name(
+    name: str,
+    confirmed_names: list[str] | tuple[str, ...] | None,
+    *,
+    meiki_agrees: bool = False,
+    m_conf: float = 1.0,
+) -> str:
+    """Resolve an uncertain 3+ char near-miss against a unique confirmed speaker name."""
+    nc = norm(name)
+    if not nc or not confirmed_names:
+        return name
+    seen: dict[str, str] = {}
+    for raw in confirmed_names:
+        t = (raw or "").strip()
+        nt = norm(t)
+        if nt and nt not in seen:
+            seen[nt] = t
+    if nc in seen:
+        return seen[nc]
+    if len(nc) < 3:
+        return name
+    allow_sub = (not meiki_agrees) or m_conf < 0.85
+    clip_matches, sub_matches = [], []
+    for nt, orig in seen.items():
+        if len(nt) < 3:
+            continue
+        if len(nt) == len(nc) + 1 and (nt.endswith(nc) or nt.startswith(nc)):
+            clip_matches.append(orig)
+        elif allow_sub and _edit_distance(nc, nt) == 1 and (nc[0] == nt[0] or nc[-1] == nt[-1]):
+            sub_matches.append(orig)
+    if len(clip_matches) == 1:
+        return clip_matches[0]
+    if not clip_matches and len(sub_matches) == 1:
+        return sub_matches[0]
+    return name
+
+
 def _score_quality(feat: dict, quality_model: dict | None) -> float | None:
     if not quality_model:
         return None
@@ -303,7 +363,7 @@ def _score_quality(feat: dict, quality_model: dict | None) -> float | None:
     return float(1.0 / (1.0 + np.exp(-np.clip(z, -30.0, 30.0))))
 
 
-def _confirm_fallback(rgb, box, read, rows, m_dlg, dlgs, uis, has_quoted):
+def _confirm_fallback(rgb, box, read, rows, m_dlg, dlgs, uis, has_quoted, confirmed_names=None):
     """Validate uncertain geometry against this frame before suggesting a name."""
     x, y, r, b = box
     h = b - y
@@ -314,14 +374,16 @@ def _confirm_fallback(rgb, box, read, rows, m_dlg, dlgs, uis, has_quoted):
         return ""
     if any(_overlap(box, db) >= .25 for _, db in dlgs):
         return ""
-    overlap, text = max((_overlap(box, rect), text) for rect, text, _ in rows)
+    overlap, text, m_conf = max(((_overlap(box, rect), text, conf) for rect, text, conf in rows), default=(0.0, "", 0.0))
     label = _label(text, allow_particle=has_quoted) if overlap >= .22 else ""
     if overlap >= .22 and not label:
         return ""
     if not label and not any(t.startswith(("「", "『")) or t.endswith(("」", "』")) for t in linked):
         return ""
-    name, info = adaptive_read(rgb, box, read, m_lbl=label, allow_particle=has_quoted)
-    if not name or info.get("meiki_agrees"):
+    name, info = adaptive_read(rgb, box, read, m_lbl=label, allow_particle=has_quoted, confirmed_norms=confirmed_names)
+    if name:
+        name = _match_confirmed_name(name, confirmed_names, meiki_agrees=bool(info.get("meiki_agrees")), m_conf=m_conf)
+    if not name or info.get("meiki_agrees") or info.get("confirmed_hit"):
         return name
     # Scene texture can decode as one glyph across several overlapping crops.
     # Short unsupported names need agreement from the expanded view as well.
@@ -332,7 +394,8 @@ def _confirm_fallback(rgb, box, read, rows, m_dlg, dlgs, uis, has_quoted):
     pad = h  # Allow one full-width glyph on either side.
     wide = (max(0, x - pad), y, min(rgb.shape[1], r + pad), b)
     expanded = _label(read(wide), allow_particle=has_quoted)
-    return name if norm(expanded) == norm(name) else ""
+    matched_exp = _match_confirmed_name(expanded, confirmed_names, meiki_agrees=False, m_conf=m_conf)
+    return name if norm(matched_exp) == norm(name) or norm(expanded) == norm(name) else ""
 
 
 def detect_speaker(
@@ -343,9 +406,10 @@ def detect_speaker(
     read_fn=None,
     *,
     cached_speaker_roi: dict | None = None,
+    confirmed_names: list[str] | tuple[str, ...] | None = None,
     quality_model: dict | None = None,
     box_out: list | None = None,
-    spk_th: float = 0.45,
+    spk_th: float = 0.35,
     dlg_th: float = 0.25,
 ) -> tuple[str, str]:
     """Run conditional YOLOX-Nano 960x256 FP32 + adaptive VOCR6 and optional speaker-region memory."""
@@ -394,7 +458,7 @@ def detect_speaker(
     dets = []
     yolox_status = "ok"
     safe_dialogue = bool(m_dlg) and not _looks_like_menu_or_status(rows)
-    proposals = [] if safe_dialogue and has_quoted else None
+    proposals = [] if safe_dialogue else None
     try:
         dets = detect_regions(bgr, yolox_path, conf=0.20, proposals_out=proposals)
     except FileNotFoundError:
@@ -410,7 +474,7 @@ def detect_speaker(
         # Memory and rescored boxes are only hypotheses. Require nearby dialogue
         # and fresh crop agreement, and never feed expanded crops back to the cache.
         def confirm(box):
-            return _confirm_fallback(rgb, box, read, rows, m_dlg, dlgs, uis, has_quoted)
+            return _confirm_fallback(rgb, box, read, rows, m_dlg, dlgs, uis, has_quoted, confirmed_names=confirmed_names)
 
         try:
             if cached_px and (name := confirm(cached_px)):
@@ -437,10 +501,20 @@ def detect_speaker(
     for s_conf, s_box in sorted(spks, key=lambda x: -x[0]):
         if any(_overlap(s_box, ub) >= 0.5 and u_conf > s_conf for u_conf, ub in uis):
             continue
-        if any(_overlap(s_box, db) >= 0.5 and d_conf > s_conf for d_conf, db in dlgs):
+        s_w = max(1, s_box[2] - s_box[0])
+        if any(_overlap(s_box, db) >= 0.5 and d_conf > s_conf and ((db[2] - db[0]) >= 2.2 * s_w or (d_conf >= 0.65 and d_conf > s_conf + 0.15)) for d_conf, db in dlgs):
             continue
 
+        # Expand partial drop-cap speaker detections to include an overlapping MeikiOCR row of matching height.
         sx1, sy1, sx2, sy2 = s_box
+        sh = max(1, sy2 - sy1)
+        for mb, mt, _ in rows:
+            mh = max(1, mb[3] - mb[1])
+            mw = max(1, mb[2] - mb[0])
+            if _overlap(s_box, mb) >= 0.25 and mh <= 1.8 * sh and mw <= 2.4 * s_w and not mt.lstrip().startswith(("「", "『")):
+                sx1, sy1 = min(sx1, mb[0]), min(sy1, mb[1])
+                sx2, sy2 = max(sx2, mb[2]), max(sy2, mb[3])
+        s_box = (sx1, sy1, sx2, sy2)
         sh = max(1, sy2 - sy1)
         all_dlg_boxes = [b for _, b in dlgs] + [b for b, _ in m_dlg]
         linked = [
@@ -458,13 +532,17 @@ def detect_speaker(
         m_lbl = _label(m_match[1], allow_particle=has_quoted or s_conf >= 0.55) if m_match[0] >= 0.22 else ""
 
         try:
-            name, info = adaptive_read(rgb, s_box, read, m_lbl=m_lbl, allow_particle=has_quoted or s_conf >= 0.55)
+            name, info = adaptive_read(rgb, s_box, read, m_lbl=m_lbl, allow_particle=has_quoted or s_conf >= 0.55,
+                                       confirmed_norms=confirmed_names)
         except FileNotFoundError:
             return "", "missing"
         except Exception:
             return "", "unavailable"
         if not name:
             continue
+
+        m_conf = float(m_match[2]) if m_match[0] >= 0.22 else 0.0
+        name = _match_confirmed_name(name, confirmed_names, meiki_agrees=bool(info.get("meiki_agrees")), m_conf=m_conf)
 
         nv = norm(name)
         feat = {
