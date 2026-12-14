@@ -31,6 +31,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
 }) => {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [installingReader, setInstallingReader] = useState(false);
+  const [installingYolox, setInstallingYolox] = useState(false);
   const [yoloxStatus, setYoloxStatus] = useState<YoloxStatus | null>(null);
   const [saving, setSaving] = useState(false);
   const [importingDict, setImportingDict] = useState(false);
@@ -89,6 +90,60 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
       clearTimeout(stallTimer);
     };
   }, []);
+
+  const latestYolox = yoloxStatus?.latest_version || "v5-lite";
+  const yoloxUpdateAvailable = Boolean(
+    yoloxStatus && (yoloxStatus.update_available ?? (yoloxStatus.verified && yoloxStatus.version !== latestYolox))
+  );
+  const yoloxBusy = installingYolox || Boolean(yoloxStatus?.installing);
+
+  useEffect(() => {
+    if (!yoloxBusy) return;
+    let cancelled = false;
+    const timer = setInterval(() => {
+      call<[], YoloxStatus>("get_yolox_status")
+        .then((status) => {
+          if (!cancelled) setYoloxStatus(status);
+        })
+        .catch(() => {});
+    }, 400);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [yoloxBusy]);
+
+  const handleInstallYolox = async (enableAfter: boolean) => {
+    setInstallingYolox(true);
+    try {
+      const result = await call<[], YoloxStatus & { ok?: boolean }>("install_yolox");
+      setYoloxStatus(result);
+      if (!result.ok) {
+        if (enableAfter && result.verified) {
+          await updateSetting("enable_yolox_speakers", true);
+          toaster.toast({
+            title: "Decky Yomi",
+            body: result.error || `Using verified ${result.version} offline.`,
+          });
+          return;
+        }
+        throw new Error(result.error || "YOLOX model unavailable");
+      }
+      onInstalled?.();
+      if (enableAfter) {
+        await updateSetting("enable_yolox_speakers", true);
+      } else {
+        toaster.toast({
+          title: "Decky Yomi",
+          body: `Speaker Lite upgraded to ${result.version}.`,
+        });
+      }
+    } catch (error) {
+      toaster.toast({ title: "Decky Yomi", body: String(error) });
+    } finally {
+      setInstallingYolox(false);
+    }
+  };
 
   const updateSettingsBatch = async (patch: Partial<Settings>) => {
     if (!settings) return;
@@ -561,7 +616,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
                   ? "Experimental. Downloads TextSpot8 and VOCR6 Large (2.6 MB) from GitHub for non-commercial use. Suggestions leave the dialogue intact."
                   : "Experimental. Downloads VOCR6 Large (2.5 MB) from GitHub for non-commercial use. Suggestions run offline."}
                 checked={!!settings[key]}
-                disabled={installingReader || saving}
+                disabled={installingReader || yoloxBusy || saving}
                 onChange={async (enabled) => {
                   if (!enabled) return updateSetting(key, false);
                   setInstallingReader(true);
@@ -587,34 +642,39 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
                 label="Try Extra Speaker Suggestions"
                 description="Experimental. Checks unresolved names beside quoted dialogue in Bottom 40%, Auto, and Full Screen. Leaves dialogue intact. If name retries are on, close character scores trigger a second reading."
                 checked={!!settings.enable_hybrid_speakers}
-                disabled={installingReader || saving}
+                disabled={installingReader || yoloxBusy || saving}
                 onChange={(v) => updateSetting("enable_hybrid_speakers", v)}
               />
             </PanelSectionRow>
             <PanelSectionRow>
               <ToggleField
                 label="Try Visual Layout Detector (Speaker Lite)"
-                description={yoloxStatus?.verified && yoloxStatus.version === "v3-lite"
-                  ? "Verified v3-lite. Turn this option off and back on to download v5-lite (3.5 MB)."
-                  : `${yoloxStatus?.verified ? `Verified ${yoloxStatus.version}.` : "Downloads and verifies v5-lite (3.5 MB)."} Finds missed names. With name retries on, repeated readings can also correct uncertain characters. The original stays available.`}
+                description={yoloxBusy
+                  ? `Downloading and verifying ${latestYolox} (${yoloxStatus?.percent ?? 0}%)...`
+                  : yoloxUpdateAvailable
+                    ? `Verified ${yoloxStatus?.version}. ${latestYolox} (3.5 MB) is available below; ${yoloxStatus?.version} keeps working offline.`
+                    : `${yoloxStatus?.verified ? `Verified ${yoloxStatus.version}.` : `Downloads and verifies ${latestYolox} (3.5 MB).`} Finds missed names. With name retries on, repeated readings can also correct uncertain characters. The original stays available.`}
                 checked={!!settings.enable_yolox_speakers}
-                disabled={installingReader || saving}
-                onChange={async (enabled) => {
+                disabled={installingReader || yoloxBusy || saving}
+                onChange={(enabled) => {
                   if (!enabled) return updateSetting("enable_yolox_speakers", false);
-                  setInstallingReader(true);
-                  try {
-                    const result = await call<[], YoloxStatus & { ok?: boolean }>("install_yolox");
-                    setYoloxStatus(result);
-                    if (!result.ok) throw new Error(result.error || "YOLOX model unavailable");
-                    await updateSetting("enable_yolox_speakers", true);
-                  } catch (error) {
-                    toaster.toast({ title: "Decky Yomi", body: String(error) });
-                  } finally {
-                    setInstallingReader(false);
-                  }
+                  void handleInstallYolox(true);
                 }}
               />
             </PanelSectionRow>
+            {yoloxUpdateAvailable && (
+              <PanelSectionRow>
+                <ButtonItem
+                  layout="below"
+                  disabled={installingReader || yoloxBusy || saving}
+                  onClick={() => { void handleInstallYolox(false); }}
+                >
+                  {yoloxBusy
+                    ? `⏳ Downloading Speaker Lite ${latestYolox} (${yoloxStatus?.percent ?? 0}%)...`
+                    : `⬆️ Upgrade Speaker Lite to ${latestYolox} (3.5 MB)`}
+                </ButtonItem>
+              </PanelSectionRow>
+            )}
           </>
         )}
 

@@ -647,6 +647,7 @@ class SpeakerTests(unittest.TestCase):
 
     def test_yolox_installer_manifest_verification_and_fallback(self):
         import hashlib
+        import io
         from backend import speaker_yolox as sy
 
         payload = b"yolox-test-binary"
@@ -659,26 +660,60 @@ class SpeakerTests(unittest.TestCase):
                 self.assertFalse(st["installed"])
                 self.assertEqual(st["error"], "missing")
 
-                class FakeResp:
-                    def __init__(self, data):
-                        self._data = data
-                        self._pos = 0
-                    def read(self, n=-1):
-                        chunk = self._data[self._pos:self._pos + n]
-                        self._pos += len(chunk)
-                        return chunk
-                    def __enter__(self):
-                        return self
-                    def __exit__(self, *a):
-                        return False
-
-                with patch("urllib.request.urlopen", return_value=FakeResp(b"tampered")):
+                with patch("urllib.request.urlopen", return_value=io.BytesIO(b"tampered")):
                     bad = asyncio.run(p.install_yolox())
                     self.assertIn("error", bad)
                     self.assertFalse(Path(tmp, "models/yolox", sy.YOLOX_MODEL).exists())
 
-                with patch("urllib.request.urlopen", return_value=FakeResp(payload)):
+                with patch("urllib.request.urlopen", return_value=io.BytesIO(payload)):
                     ok = asyncio.run(p.install_yolox())
                     self.assertTrue(ok.get("ok"))
                     self.assertTrue(ok.get("verified"))
                     self.assertEqual(ok.get("percent"), 100)
+
+    def test_yolox_upgrade_from_v3_lite_preserves_offline_fallback(self):
+        import hashlib
+        import io
+        from backend import speaker_yolox as sy
+
+        old_payload = b"yolox-v3-binary"
+        new_payload = b"yolox-v5-binary"
+        assets = {
+            sy.YOLOX_V3_MODEL: (len(old_payload), hashlib.sha256(old_payload).hexdigest()),
+            sy.YOLOX_MODEL: (len(new_payload), hashlib.sha256(new_payload).hexdigest()),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp, "models/yolox")
+            folder.mkdir(parents=True)
+            (folder / sy.YOLOX_V3_MODEL).write_bytes(old_payload)
+            p = main.Plugin()
+            p.data_dir = tmp
+            with patch.dict(sy.ASSETS, assets):
+                st = asyncio.run(p.get_yolox_status())
+                self.assertEqual(st["version"], "v3-lite")
+                self.assertEqual(st["latest_version"], "v5-lite")
+                self.assertTrue(st["verified"])
+                self.assertTrue(st["update_available"])
+
+                with patch("urllib.request.urlopen", side_effect=OSError("offline")):
+                    failed = asyncio.run(p.install_yolox())
+                    self.assertIn("error", failed)
+                    self.assertFalse(failed.get("ok"))
+                    self.assertTrue(failed["verified"])
+                    self.assertEqual(failed["version"], "v3-lite")
+                    self.assertTrue(failed["update_available"])
+                    self.assertEqual(failed["percent"], 100)
+                    self.assertEqual(sy.detector_path(tmp).name, sy.YOLOX_V3_MODEL)
+
+                with patch("urllib.request.urlopen", return_value=io.BytesIO(new_payload)):
+                    upgraded = asyncio.run(p.install_yolox())
+                    self.assertTrue(upgraded.get("ok"))
+                    self.assertTrue(upgraded["verified"])
+                    self.assertEqual(upgraded["version"], "v5-lite")
+                    self.assertFalse(upgraded["update_available"])
+                    self.assertEqual(upgraded["percent"], 100)
+                    self.assertEqual(sy.detector_path(tmp).name, sy.YOLOX_MODEL)
+                    st_after = asyncio.run(p.get_yolox_status())
+                    self.assertEqual(st_after["version"], "v5-lite")
+                    self.assertFalse(st_after["update_available"])

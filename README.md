@@ -87,7 +87,7 @@ Auto, Fullscreen and both bottom presets can separate a speaker name from dialog
 2. Enable **Suggest Missed Speakers**, then **Try Visual Layout Detector (Speaker Lite)**. The first setup downloads TextSpot8 and VOCR6 Large (2.6 MB combined, [non-commercial use](https://github.com/bee-san/vita-vn-ocr/releases/tag/v0.5.1-onnx.2)) and [Speaker Detector Lite](https://github.com/Apex-94/decky-yomi/releases/tag/yolox-models) (3.48 MB). The plugin verifies the files with SHA-256 and runs them locally.
 3. If the name stays in one place, enable **Remember Dialogue Area**. Capture at least three changing lines in the same game, including two with a name in the same spot. VOCR6 can then reread that position on the current frame. Bottom 40% keeps its full capture area. Auto can also learn a narrower dialogue area.
 
-**Upgrading Speaker Lite** — New installs get `v5-lite`. If Settings shows `v3-lite`, you can keep using it offline or turn **Try Visual Layout Detector** off and back on to download v5. Both versions use the bundled v4 scorer to recover faint names above quoted dialogue, even before the game has a saved position.
+**Upgrading Speaker Lite** — New installs get `v5-lite`. If Settings shows `v3-lite`, you can keep using it offline or select **Upgrade Speaker Lite to v5-lite** in **OCR Accuracy** (offline fallback stays active if the download fails). Both versions use the bundled v4 scorer to recover faint names above quoted dialogue, even before the game has a saved position.
 
 Suggestions leave dialogue text, word lookup and restoration controls unchanged. If the image is too ambiguous, the plugin leaves the speaker blank. Turn off **Remember Dialogue Area** if the game's layout moves often.
 

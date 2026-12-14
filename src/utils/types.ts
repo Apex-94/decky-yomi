@@ -189,8 +189,10 @@ export interface EngineStatus {
 export interface YoloxStatus {
   model: string;
   version: string;
+  latest_version?: string;
   installed: boolean;
   verified: boolean;
+  update_available?: boolean;
   size: number;
   sha256: string;
   installing?: boolean;

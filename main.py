@@ -2280,12 +2280,18 @@ class Plugin:
             url = (os.environ.get("DECKY_YOMI_YOLOX_URL") or "").strip() or None
             result = await asyncio.to_thread(install_detector, self.data_dir, url, on_progress)
             self._yolox_install_state = {"installing": False, "percent": 100, "error": ""}
-            return {"ok": True, **result, "percent": 100}
+            return {"ok": True, **result, "installing": False, "percent": 100, "install_error": ""}
         except (OSError, ValueError) as exc:
-            msg = f"YOLOX download or verification failed ({exc}). Earlier speaker fallbacks remain available."
             status = yolox_model_status(self.data_dir)
-            self._yolox_install_state = {"installing": False, "percent": 0, "error": msg}
-            return {"error": msg, **status}
+            fallback = (
+                f"Verified {status['version']} remains active offline."
+                if status["verified"]
+                else "Earlier speaker fallbacks remain available."
+            )
+            msg = f"YOLOX download or verification failed ({exc}). {fallback}"
+            pct = 100 if status["verified"] else 0
+            self._yolox_install_state = {"installing": False, "percent": pct, "error": msg}
+            return {"error": msg, **status, "installing": False, "percent": pct, "install_error": msg}
 
     def _get_roi_cache(self) -> DialogueROICache:
         cache = getattr(self, "_roi_cache", None)

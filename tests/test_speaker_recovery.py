@@ -168,13 +168,17 @@ class SpeakerRecoveryTests(unittest.TestCase):
             folder.mkdir(parents=True)
             (folder / sy.YOLOX_V3_MODEL).write_bytes(b"old")
             self.assertEqual(sy.yolox_model_status(tmp)["version"], "v3-lite")
+            self.assertEqual(sy.yolox_model_status(tmp)["latest_version"], "v5-lite")
             self.assertTrue(sy.yolox_model_status(tmp)["verified"])
+            self.assertTrue(sy.yolox_model_status(tmp)["update_available"])
             self.assertFalse(sy.yolox_model_status(tmp, sy.YOLOX_MODEL)["installed"])
             (folder / sy.YOLOX_MODEL).write_bytes(b"bad")
             self.assertEqual(sy.yolox_model_status(tmp)["error"], "invalid_digest")
+            self.assertFalse(sy.yolox_model_status(tmp)["update_available"])
             (folder / sy.YOLOX_MODEL).write_bytes(b"new")
             self.assertEqual(sy.yolox_model_status(tmp)["version"], "v5-lite")
             self.assertTrue(sy.yolox_model_status(tmp)["verified"])
+            self.assertFalse(sy.yolox_model_status(tmp)["update_available"])
 
     def test_train_selection_keeps_later_frames_and_excludes_reserved_games(self):
         from scripts.pseudo_label_5k import select_train

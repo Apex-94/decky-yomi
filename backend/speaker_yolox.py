@@ -78,8 +78,10 @@ def yolox_model_status(data_dir: str | Path, asset: str | None = None) -> dict:
     status = {
         "model": asset,
         "version": "v3-lite" if asset == YOLOX_V3_MODEL else YOLOX_VERSION,
+        "latest_version": YOLOX_VERSION,
         "installed": False,
         "verified": False,
+        "update_available": False,
         "size": expected_size,
         "sha256": expected_sha,
         "path": str(path),
@@ -101,6 +103,7 @@ def yolox_model_status(data_dir: str | Path, asset: str | None = None) -> dict:
         status["error"] = "unreadable"
         return status
     status["verified"] = True
+    status["update_available"] = asset != YOLOX_MODEL
     return status
 
 
