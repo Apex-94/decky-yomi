@@ -260,11 +260,37 @@ class DialogueROICache:
     def is_manual(self, app_id: str) -> bool:
         return bool(self._data.get(str(app_id), {}).get("manual"))
 
-    def get_speaker_region(self, app_id: str) -> Optional[dict[str, float]]:
-        entry = self._data.get(str(app_id))
-        if not entry or not entry.get("locked"):
+    @staticmethod
+    def _speaker_region(boxes, width, height):
+        """Keep the latest consistent name row, with padding relative to its glyphs."""
+        if not boxes or width <= 0 or height <= 0:
             return None
-        return entry.get("speaker_region")
+        left, top, right, bottom = boxes[-1]
+        h = bottom - top
+        aligned = [b for b in boxes
+                   if abs(b[1] - top) <= .5 * h and abs(b[3] - bottom) <= .5 * h
+                   and min(right, b[2]) > max(left, b[0])]
+        if len(aligned) < 2:
+            return None
+        # Speakers have different name lengths. Allow horizontal room for a longer
+        # name but keep VOCR6's expanded views clear of the following dialogue.
+        pad_y = max(2, round(.16 * h))
+        x1 = max(0, min(b[0] for b in aligned) * 100 / width - 3)
+        x2 = min(100, max(b[2] for b in aligned) * 100 / width + 3)
+        y1 = max(0, (min(b[1] for b in aligned) - pad_y) * 100 / height)
+        y2 = min(100, (max(b[3] for b in aligned) + pad_y) * 100 / height)
+        return dict(x=round(x1, 2), y=round(y1, 2), w=round(x2-x1, 2),
+                    h=round(y2-y1, 2), unit="percent")
+
+    def get_speaker_region(self, app_id: str) -> Optional[dict]:
+        entry = self._data.get(str(app_id))
+        if not entry or not entry.get("locked") or entry.get("manual"):
+            return None
+        # Recompute from measured boxes so older v2 profiles lose their oversized margins.
+        try:
+            return self._speaker_region(entry.get("speaker_boxes"), *entry["screen"])
+        except (KeyError, IndexError, TypeError, ValueError, OverflowError):
+            return None
 
     def capture_roi(self, app_id: str) -> Optional[dict]:
         """Relearn legacy auto crops once. Never widen a player's explicit crop."""
@@ -336,6 +362,10 @@ class DialogueROICache:
             txt = (item.get("text") or "").strip()
             bounds = _box_bounds(item)
             if bounds and item.get("speaker"):
+                x, y, r, b = bounds
+                if not (0 <= x < r <= img_w and 0 <= y < b <= img_h
+                        and r - x <= .4 * img_w and b - y <= .12 * img_h):
+                    continue
                 # A repeated label is static even while the dialogue changes.
                 entry["speaker_box"] = list(bounds)
                 sboxes = list(entry.get("speaker_boxes") or [])
@@ -362,17 +392,7 @@ class DialogueROICache:
 
         if entry.get("speaker_boxes"):
             sboxes = entry["speaker_boxes"]
-            sx1 = max(0.0, (min(b[0] for b in sboxes) / img_w) * 100.0 - 3.0)
-            sy1 = max(0.0, (min(b[1] for b in sboxes) / img_h) * 100.0 - 3.0)
-            sx2 = min(100.0, (max(b[2] for b in sboxes) / img_w) * 100.0 + 3.0)
-            sy2 = min(100.0, (max(b[3] for b in sboxes) / img_h) * 100.0 + 3.0)
-            entry["speaker_region"] = {
-                "x": round(sx1, 2),
-                "y": round(sy1, 2),
-                "w": round(max(1.0, sx2 - sx1), 2),
-                "h": round(max(1.0, sy2 - sy1), 2),
-                "unit": "percent",
-            }
+            entry["speaker_region"] = self._speaker_region(sboxes, img_w, img_h)
 
         if entry["observations"] >= self.min_observations and entry.get("dynamic_boxes"):
             dyn_boxes = list(entry["dynamic_boxes"])

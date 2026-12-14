@@ -2475,9 +2475,7 @@ class Plugin:
         cache = self._get_roi_cache() if use_cache else None
         cached = cache.capture_roi(app_id) if (cache and auto) else None
         manual = bool(cached and cache.is_manual(app_id))
-        spk_reg = cache.get_speaker_region(app_id) if cache else None
-        if not isinstance(spk_reg, dict) or spk_reg.get("w", 0) <= 0 or spk_reg.get("h", 0) <= 0:
-            spk_reg = None
+        spk_reg = self._normalize_speaker_roi(cache.get_speaker_region(app_id)) if cache else None
         if region is None:
             region = self.get_configured_region()
         # Retry an empty cached crop once on the full screen. Manual crops are independent.
@@ -2490,23 +2488,20 @@ class Plugin:
                 policy = layout
                 if layout and crop:
                     policy = "crop"
-                rel_spk = None
-                if spk_reg is not None:
-                    if isinstance(crop, dict) and crop.get("w", 0) > 0 and crop.get("h", 0) > 0:
-                        rx = (spk_reg["x"] - crop["x"]) / crop["w"] * 100.0
-                        ry = (spk_reg["y"] - crop["y"]) / crop["h"] * 100.0
-                        rw = spk_reg["w"] / crop["w"] * 100.0
-                        rh = spk_reg["h"] / crop["h"] * 100.0
-                        if rx + rw > 0 and ry + rh > 0 and rx < 100.0 and ry < 100.0:
-                            rel_spk = {"x": max(0.0, rx), "y": max(0.0, ry), "w": min(100.0 - max(0.0, rx), rw), "h": min(100.0 - max(0.0, ry), rh), "unit": "percent"}
-                    elif crop is None:
-                        rel_spk = spk_reg
-                rel_spk = self._normalize_speaker_roi(rel_spk)
+                rel_spk = spk_reg
+                if spk_reg and crop:
+                    rel_spk = self._normalize_speaker_roi({
+                        "x": (spk_reg["x"] - crop["x"]) * 100 / crop["w"],
+                        "y": (spk_reg["y"] - crop["y"]) * 100 / crop["h"],
+                        "w": spk_reg["w"] * 100 / crop["w"],
+                        "h": spk_reg["h"] * 100 / crop["h"],
+                    }) if crop.get("w", 0) > 0 and crop.get("h", 0) > 0 else None
                 if rel_spk is not None:
                     result, boxes, width, height = await self._analyze_frame(image_path, policy, rel_spk)
                 else:
                     result, boxes, width, height = await self._analyze_frame(image_path, policy)
                 self._diagnostic("ocr.capture", "capture_and_analyze", mode=mode, cached=using_cache,
+                                 roi_enabled=use_cache, speaker_roi=rel_spk is not None,
                                  width=width, height=height, boxes=len(boxes),
                                  split=bool(result.get("ocr_speaker")),
                                  retry=result.pop("_speaker_retry", "off"),

@@ -545,7 +545,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         <PanelSectionRow>
           <ToggleField
             label="Remember Dialogue Area"
-            description="Auto mode remembers the dialogue and speaker area for each game. Turn off if text moves."
+            description="Auto remembers the dialogue area per game. In Bottom 40%, Speaker Lite can reread names where they appeared before."
             checked={!!settings.enable_roi_cache}
             onChange={(v) => updateSetting("enable_roi_cache", v)}
           />

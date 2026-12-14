@@ -141,8 +141,11 @@ def install_detector(data_dir: str | Path, url: str | None = None, progress_cb=N
     return {**yolox_model_status(data_dir, asset=asset), "already_installed": False}
 
 
-def detect_regions(bgr: np.ndarray, model_path: Path, conf: float = 0.20, nms: float = 0.45) -> list[tuple[int, float, tuple[int, int, int, int]]]:
-    """Run letterboxed 960x256 YOLOX-Nano on a BGR crop and return [(class_id, score, (x1,y1,x2,y2))]."""
+def detect_regions(
+    bgr: np.ndarray, model_path: Path, conf: float = 0.20, nms: float = 0.45, *,
+    proposals_out: list | None = None,
+) -> list[tuple[int, float, tuple[int, int, int, int]]]:
+    """Return class, score and crop-pixel boxes. Optionally collect weak speaker proposals separately."""
     import cv2
 
     H, W = bgr.shape[:2]
@@ -172,9 +175,11 @@ def detect_regions(bgr: np.ndarray, model_path: Path, conf: float = 0.20, nms: f
     if not np.any(keep):
         return []
 
-    cx, cy, bw, bh = cx[keep, 0], cy[keep, 0], bw[keep, 0], bh[keep, 0]
+    centers = np.concatenate((cx, cy), axis=1)
+    sizes = np.concatenate((bw, bh), axis=1)
+    xy, wh = centers[keep], sizes[keep]
     cls_ids, cls_scores = cls_ids[keep], cls_scores[keep]
-    boxes_xyxy = np.stack([cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh], axis=1)
+    boxes_xyxy = np.concatenate((xy - 0.5 * wh, xy + 0.5 * wh), axis=1)
     sx, sy = nw / W, nh / H
 
     out = []
@@ -198,6 +203,9 @@ def detect_regions(bgr: np.ndarray, model_path: Path, conf: float = 0.20, nms: f
                 oy2 = max(0, min(H, round(y2 / sy)))
                 if ox2 > ox1 and oy2 > oy1:
                     out.append((int(c), float(sc_arr[i]), (ox1, oy1, ox2, oy2)))
+    if proposals_out is not None and not any(c == 0 and s >= .45 for c, s, _ in out):
+        from backend.speaker_rescore import proposals
+        proposals_out.extend(proposals(pred, centers, sizes, (sx, sy), (H, W), out))
     return out
 
 
@@ -295,6 +303,38 @@ def _score_quality(feat: dict, quality_model: dict | None) -> float | None:
     return float(1.0 / (1.0 + np.exp(-np.clip(z, -30.0, 30.0))))
 
 
+def _confirm_fallback(rgb, box, read, rows, m_dlg, dlgs, uis, has_quoted):
+    """Validate uncertain geometry against this frame before suggesting a name."""
+    x, y, r, b = box
+    h = b - y
+    linked = [text for (l, t, right, bottom), text in m_dlg
+              if (0 <= t - b <= 4 * h and l - 4 * h <= x <= right)
+              or (0 <= l - r <= 4 * h and min(b, bottom) - max(y, t) >= .3 * h)]
+    if not linked or any(_overlap(box, ub) >= .3 for _, ub in uis):
+        return ""
+    if any(_overlap(box, db) >= .25 for _, db in dlgs):
+        return ""
+    overlap, text = max((_overlap(box, rect), text) for rect, text, _ in rows)
+    label = _label(text, allow_particle=has_quoted) if overlap >= .22 else ""
+    if overlap >= .22 and not label:
+        return ""
+    if not label and not any(t.startswith(("「", "『")) or t.endswith(("」", "』")) for t in linked):
+        return ""
+    name, info = adaptive_read(rgb, box, read, m_lbl=label, allow_particle=has_quoted)
+    if not name or info.get("meiki_agrees"):
+        return name
+    # Scene texture can decode as one glyph across several overlapping crops.
+    # Short unsupported names need agreement from the expanded view as well.
+    if len(norm(name).strip("ー・")) < 2 or info["agree"] < min(3, info["views_used"]):
+        return ""
+    # The original and symmetric views can agree on the same truncated name.
+    # Expand horizontally only so that dialogue below cannot enter the line.
+    pad = h  # Allow one full-width glyph on either side.
+    wide = (max(0, x - pad), y, min(rgb.shape[1], r + pad), b)
+    expanded = _label(read(wide), allow_particle=has_quoted)
+    return name if norm(expanded) == norm(name) else ""
+
+
 def detect_speaker(
     rgb: np.ndarray,
     original_rows: list,
@@ -353,8 +393,10 @@ def detect_speaker(
     bgr = rgb[:, :, ::-1]
     dets = []
     yolox_status = "ok"
+    safe_dialogue = bool(m_dlg) and not _looks_like_menu_or_status(rows)
+    proposals = [] if safe_dialogue and has_quoted else None
     try:
-        dets = detect_regions(bgr, yolox_path, conf=0.20)
+        dets = detect_regions(bgr, yolox_path, conf=0.20, proposals_out=proposals)
     except FileNotFoundError:
         yolox_status = "missing"
     except Exception:
@@ -364,23 +406,25 @@ def detect_speaker(
     dlgs = [(s, b) for c, s, b in dets if c == 1 and s >= dlg_th]
     uis = [(s, b) for c, s, b in dets if c == 2 and s >= 0.40]
 
-    # When YOLOX did not locate a speaker (or is missing), fall back once to cached speaker_region
-    # if MeikiOCR confirms a dialogue scene and not a menu.
-    if not spks and cached_px and m_dlg and not _looks_like_menu_or_status(rows):
-        m_match = max(((_overlap(cached_px, mb), mt, mc) for mb, mt, mc in rows), default=(0.0, "", 0.0))
-        if not (m_match[0] >= 0.30 and m_match[1].lstrip().startswith(("「", "『"))):
-            m_lbl = _label(m_match[1], allow_particle=has_quoted) if m_match[0] >= 0.22 else ""
-            try:
-                name, info = adaptive_read(rgb, cached_px, read, m_lbl=m_lbl, allow_particle=has_quoted)
-            except FileNotFoundError:
-                return "", "missing"
-            except Exception:
-                return "", "unavailable"
-            if name and (info.get("meiki_agrees") or info.get("agree", 0) >= 2):
-                if box_out is not None:
-                    box_out.append(list(cached_px))
+    if not spks and safe_dialogue:
+        # Memory and rescored boxes are only hypotheses. Require nearby dialogue
+        # and fresh crop agreement, and never feed expanded crops back to the cache.
+        def confirm(box):
+            return _confirm_fallback(rgb, box, read, rows, m_dlg, dlgs, uis, has_quoted)
+
+        try:
+            if cached_px and (name := confirm(cached_px)):
                 return name, "memory_suggested"
-        return "", yolox_status if yolox_status != "ok" else "abstained"
+            if proposals:
+                from backend.speaker_rescore import load_model, rank
+                model = load_model()
+                score, box = rank(proposals, model)[0]
+                if score >= model["threshold"] and (name := confirm(box)):
+                    return name, "rescored_suggested"
+        except FileNotFoundError:
+            return "", "missing"
+        except Exception:
+            return "", "unavailable"
 
     if yolox_status != "ok":
         return "", yolox_status
