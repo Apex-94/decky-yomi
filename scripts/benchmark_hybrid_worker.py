@@ -64,8 +64,13 @@ async def run(tmp, dataset, limit):
         p._crop_image(path, region)
         return path
 
-    async def analyze(path, policy, speaker_roi=None):
-        w_args = [path, policy, speaker_roi] if speaker_roi is not None else [path, policy]
+    async def analyze(path, policy, speaker_roi=None, confirmed_names=None):
+        if confirmed_names:
+            w_args = [path, policy, speaker_roi, confirmed_names]
+        elif speaker_roi is not None:
+            w_args = [path, policy, speaker_roi]
+        else:
+            w_args = [path, policy]
         result = await p._worker_call("_analyze_frame", *w_args)
         current["detector"] = result[0].get("_detector_status", "off")
         return result

@@ -44,6 +44,8 @@ LINES = [
 
 HUD_LABELS = ["SKIP", "AUTO", "ALLSKIP", "Q.SAVE", "Q.LOAD", "SAVE", "LOAD", "MENU", "HISTORY", "CONFIG"]
 CHOICES = ["そのまま進む", "様子を見る", "話しかける", "立ち去る", "もう一度確認する"]
+EN_HARD_UI = ["HlarstareaParasite", "CHAPTER 03", "SYSTEM MENU", "VOICE REPLAY", "LV 14 HP 420", "BACKLOG"]
+QUOTED_SHORT_DLGS = ["「おっきな足！」", "「えっ……」", "『ちょっと待って！』", "「……そうなのか？」"]
 
 
 def text_box(draw, xy, text, font, stroke_width=0):
@@ -73,7 +75,11 @@ def generate(n=300, seed=54):
         overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         odraw = ImageDraw.Draw(overlay)
 
-        style = rng.choice(["classic_hud", "corner_pill", "ornate_dark", "beside_or_inline", "menu_neg"])
+        style = rng.choice([
+            "classic_hud", "corner_pill", "ornate_dark", "beside_or_inline",
+            "translucent_bright", "dropcap_beveled",
+            "menu_neg", "english_ui_neg", "quoted_dlg_neg",
+        ])
         boxes = []
 
         f_spk_path = rng.choice(FONTS)
@@ -96,6 +102,29 @@ def generate(n=300, seed=54):
                 odraw.text((tx, ty), ch, font=font_dlg, fill=(255, 255, 255, 255))
                 boxes.append([2, bx, y_cur, bx + bw, y_cur + bh])
                 y_cur += bh + int(H * 0.06)
+        elif style in ("english_ui_neg", "quoted_dlg_neg"):
+            # Hard negative: English chapter/status badge or short quoted line above dialogue (zero speaker).
+            box_x1, box_x2 = int(W * 0.08), int(W * 0.92)
+            box_y1, box_y2 = int(H * 0.34), int(H * 0.92)
+            odraw.rounded_rectangle([box_x1, box_y1, box_x2, box_y2], radius=8, fill=(18, 22, 34, 190), outline=(180, 190, 220, 170), width=2)
+            dx = box_x1 + int(W * 0.05)
+            dy = box_y1 + int((box_y2 - box_y1) * 0.25)
+            line = rng.choice(LINES)
+            odraw.text((dx, dy), line, font=font_dlg, fill=(248, 248, 252, 255), stroke_width=1, stroke_fill=(0, 0, 0, 220))
+            tb = text_box(odraw, (dx, dy), line, font_dlg, stroke_width=1)
+            boxes.append([1, max(0, tb[0] - 2), max(0, tb[1] - 2), min(W, tb[2] + 2), min(H, tb[3] + 2)])
+            if style == "english_ui_neg":
+                ui_lbl = rng.choice(EN_HARD_UI)
+                ux, uy = box_x1 + int(W * 0.02), max(6, box_y1 - int(fs_spk * 1.4))
+                odraw.text((ux, uy), ui_lbl, font=font_spk, fill=(220, 235, 255, 245), stroke_width=1, stroke_fill=(10, 15, 25, 220))
+                ub = text_box(odraw, (ux, uy), ui_lbl, font_spk, stroke_width=1)
+                boxes.append([2, max(0, ub[0] - 2), max(0, ub[1] - 2), min(W, ub[2] + 2), min(H, ub[3] + 2)])
+            else:
+                ql = rng.choice(QUOTED_SHORT_DLGS)
+                qx, qy = dx, max(6, box_y1 - int(fs_dlg * 1.35))
+                odraw.text((qx, qy), ql, font=font_dlg, fill=(255, 255, 255, 250), stroke_width=1, stroke_fill=(0, 0, 0, 220))
+                qb = text_box(odraw, (qx, qy), ql, font_dlg, stroke_width=1)
+                boxes.append([1, max(0, qb[0] - 2), max(0, qb[1] - 2), min(W, qb[2] + 2), min(H, qb[3] + 2)])
         else:
             # Dialogue box geometry
             box_x1 = int(W * rng.uniform(0.04, 0.14))
@@ -149,6 +178,30 @@ def generate(n=300, seed=54):
                 odraw.text((tx, ty), name, font=font_spk, fill=(255, 225, 130, 255), stroke_width=1, stroke_fill=(0, 0, 0, 220))
                 sb = text_box(odraw, (tx, ty), name, font_spk, stroke_width=1)
                 boxes.append([0, max(0, sb[0] - 4), max(0, sb[1] - 2), min(W, sb[2] + 4), min(H, sb[3] + 2)])
+            elif style == "translucent_bright":
+                tx = box_x1 + int(W * rng.uniform(0.02, 0.08))
+                ty = max(6, box_y1 - int(fs_spk * rng.uniform(1.3, 1.8)))
+                ink = rng.choice([(255, 220, 120, 240), (255, 255, 255, 235), (255, 205, 230, 235)])
+                odraw.text((tx, ty), name, font=font_spk, fill=ink, stroke_width=2, stroke_fill=(45, 25, 10, 200))
+                sb = text_box(odraw, (tx, ty), name, font_spk, stroke_width=2)
+                cy, d = (sb[1] + sb[3]) // 2, max(3, fs_spk // 4)
+                for cx in (sb[0] - 2 * d, sb[2] + 2 * d):
+                    odraw.polygon([(cx - d, cy), (cx, cy - d), (cx + d, cy), (cx, cy + d)], fill=ink, outline=(45, 25, 10, 200))
+                boxes.append([0, max(0, sb[0] - 4), max(0, sb[1] - 2), min(W, sb[2] + 4), min(H, sb[3] + 2)])
+            elif style == "dropcap_beveled":
+                tx = box_x1 + int(W * rng.uniform(0.02, 0.06))
+                ty = max(6, box_y1 - int(fs_spk * 1.45))
+                cap_font = ImageFont.truetype(f_spk_path, int(fs_spk * 1.32), index=0)
+                cap_c = name[0]
+                rest_s = name[1:]
+                cap_w = int(odraw.textlength(cap_c, font=cap_font))
+                odraw.text((tx, ty - int(fs_spk * 0.18)), cap_c, font=cap_font, fill=(255, 210, 90, 255), stroke_width=2, stroke_fill=(15, 15, 30, 240))
+                if rest_s:
+                    odraw.text((tx + cap_w + 1, ty), rest_s, font=font_spk, fill=(245, 245, 255, 255), stroke_width=2, stroke_fill=(15, 15, 30, 240))
+                b0 = text_box(odraw, (tx, ty - int(fs_spk * 0.18)), cap_c, cap_font, stroke_width=2)
+                b1 = text_box(odraw, (tx + cap_w + 1, ty), rest_s, font_spk, stroke_width=2) if rest_s else b0
+                boxes.append([0, max(0, min(b0[0], b1[0]) - 4), max(0, min(b0[1], b1[1]) - 2),
+                              min(W, max(b0[2], b1[2]) + 4), min(H, max(b0[3], b1[3]) + 2)])
             else:  # classic_hud
                 nw = int(odraw.textlength(name, font=font_spk)) + int(fs_spk * 1.0)
                 nh = int(fs_spk * 1.45)

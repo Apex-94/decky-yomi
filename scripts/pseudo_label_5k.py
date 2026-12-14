@@ -54,11 +54,11 @@ def select_train(items, per_series=None):
     return [item for group in sorted(by_ser) for item in by_ser[group][:per_series]]
 
 
-def main_run(manifest, out_path, per_series=None):
+def main_run(manifest, out_path, per_series=None, use_vocr6=True):
     from meikiocr import MeikiOCR
 
     selected = select_train(json.loads(manifest.read_text())["items"], per_series)
-    print(f"Selected {len(selected)} training frames", flush=True)
+    print(f"Selected {len(selected)} training frames (use_vocr6={use_vocr6})", flush=True)
     engine = MeikiOCR(provider="CPUExecutionProvider")
     bounds = main.Plugin()._result_box_bounds
     out_items = []
@@ -81,15 +81,17 @@ def main_run(manifest, out_path, per_series=None):
             stats["skip_vertical"] += 1
             continue
 
-        dets = detect_regions(bgr, YOLO_FP32, conf=0.20)
-        y_spks = [(s, b) for c, s, b in dets if c == 0]
-        y_dlgs = [(s, b) for c, s, b in dets if c == 1 and s >= 0.35]
-        y_uis = [(s, b) for c, s, b in dets if c == 2 and s >= 0.40]
+        low_dets = detect_regions(bgr, YOLO_FP32, conf=0.05)
+        y_spks_low = [(s, b) for c, s, b in low_dets if c == 0]
+        y_spks = [(s, b) for s, b in y_spks_low if s >= 0.20]
+        y_dlgs = [(s, b) for c, s, b in low_dets if c == 1 and s >= 0.35]
+        y_uis = [(s, b) for c, s, b in low_dets if c == 2 and s >= 0.40]
 
         # Check split_nameplate on ordered non-empty rows
         m_rows = [r for r in raw if bounds(r) and not r.get("is_vertical")]
         spk_txt, body = split_nameplate(m_rows, bounds, ch, cropped=True)
         spk_box = bounds(m_rows[0]) if spk_txt and m_rows and len(body) < len(m_rows) else None
+        has_dialogue = bool(y_dlgs or any(sc._is_dialogue_text(r.get("text", "")) for r in m_rows))
 
         accepted_spk = None
         if spk_box and any(sc._overlap(spk_box, yb) >= 0.35 and ys >= 0.40 for ys, yb in y_spks):
@@ -97,19 +99,51 @@ def main_run(manifest, out_path, per_series=None):
             stats["agree_split_yolo"] += 1
         elif spk_box:
             # A faint split missed by the teacher is not a negative example.
-            x1, y1, x2, y2 = spk_box
-            name = sc._label(read_name(rgb[y1:y2, x1:x2], VOCR_MODEL))
-            if not name or norm(name) != norm(spk_txt):
-                stats["skip_unconfirmed_split"] += 1
-                continue
-            accepted_spk = spk_box
-            stats["agree_split_vocr"] += 1
+            if use_vocr6:
+                x1, y1, x2, y2 = spk_box
+                name = sc._label(read_name(rgb[y1:y2, x1:x2], VOCR_MODEL))
+                if not name or norm(name) != norm(spk_txt):
+                    stats["skip_unconfirmed_split"] += 1
+                    continue
+                accepted_spk = spk_box
+                stats["agree_split_vocr"] += 1
+            else:
+                confs = [float(c.get("conf", 1.0)) for c in (m_rows[0].get("chars") or [])] or [0.0]
+                if min(confs) >= 0.72 and len(norm(spk_txt)) >= 2:
+                    accepted_spk = spk_box
+                    stats["agree_split_meiki"] += 1
+                else:
+                    stats["skip_unconfirmed_split"] += 1
+                    continue
         elif spk_txt:
             stats["skip_inline"] += 1
             continue
         elif y_spks:
             best_ys, best_yb = max(y_spks, key=lambda x: x[0])
-            if best_ys >= 0.65 and (y_dlgs or any(sc._is_dialogue_text(r.get("text", "")) for r in m_rows)):
+            m_hit = max(
+                ((sc._overlap(best_yb, bounds(r)), r) for r in m_rows if bounds(r)),
+                key=lambda x: x[0],
+                default=(0.0, None),
+            )
+            m_lbl = sc._label((m_hit[1].get("text") or ""), allow_particle=True) if m_hit[0] >= 0.40 and m_hit[1] else ""
+            m_confs = [float(c.get("conf", 1.0)) for c in (m_hit[1].get("chars") or [])] if m_hit[1] else [0.0]
+            if not has_dialogue:
+                stats["skip_ambig_spk"] += 1
+                continue
+            if best_ys >= 0.45 and m_lbl and min(m_confs) >= 0.65:
+                if use_vocr6:
+                    x1, y1, x2, y2 = best_yb
+                    v_lbl = sc._label(read_name(rgb[y1:y2, x1:x2], VOCR_MODEL), allow_particle=True)
+                    if v_lbl and (norm(v_lbl) == norm(m_lbl) or best_ys >= 0.65):
+                        accepted_spk = list(best_yb)
+                        stats["agree_yolo_meiki"] += 1
+                    else:
+                        stats["skip_ambig_spk"] += 1
+                        continue
+                else:
+                    accepted_spk = list(best_yb)
+                    stats["agree_yolo_meiki"] += 1
+            elif use_vocr6 and best_ys >= 0.65:
                 x1, y1, x2, y2 = best_yb
                 vtxt = read_name(rgb[y1:y2, x1:x2], VOCR_MODEL)
                 if sc._label(vtxt, allow_particle=True):
@@ -121,6 +155,14 @@ def main_run(manifest, out_path, per_series=None):
             else:
                 stats["skip_ambig_spk"] += 1
                 continue
+        else:
+            # Never emit unverified dialogue frames as class-0 negatives when YOLOX sees any faint
+            # proposal (>=0.05) or dialogue is present (translucent names can be missed cleanly).
+            ui_cnt = len(y_uis) + sum(1 for r in m_rows if is_ui_row(r.get("text", "")))
+            if has_dialogue or y_spks_low or ui_cnt < 2:
+                stats["skip_unverified_absent"] += 1
+                continue
+            stats["verified_menu_neg"] += 1
 
         crop_boxes = []
         if accepted_spk is not None:
@@ -174,5 +216,6 @@ if __name__ == "__main__":
     parser.add_argument("--manifest", type=Path, default=MANI_5K)
     parser.add_argument("--out", type=Path, default=Path("/tmp/yolox_dev/pseudo_clean.json"))
     parser.add_argument("--per-series", type=int, help="Optional cap (2 for the earlier pilot)")
+    parser.add_argument("--no-vocr6", action="store_true", help="Keep consensus commercial-clean without VOCR6")
     args = parser.parse_args()
-    main_run(args.manifest, args.out, args.per_series)
+    main_run(args.manifest, args.out, args.per_series, use_vocr6=not args.no_vocr6)

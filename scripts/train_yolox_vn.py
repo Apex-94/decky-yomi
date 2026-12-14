@@ -193,24 +193,61 @@ def eval_ap50(infer_fn, val_items, target_w, target_h, conf_thresh=0.05):
     return aps, npos
 
 
-def train_model(dataset_path: Path, out_dir: Path, target_w: int, target_h: int, epochs: int, batch_size: int, resume: Path | None = None, real_ft_epochs: int = 0):
-    torch.set_num_threads(4)
-    items = [x for x in json.loads(dataset_path.read_text()) if x["train_eligible"]]
+def _resolve_item_paths(items: list, base_dir: Path) -> list:
+    out = []
+    for it in items:
+        p = Path(it["path"])
+        if not p.is_file():
+            rel = base_dir / it["path"]
+            if rel.is_file():
+                it = dict(it, path=str(rel))
+        out.append(it)
+    return out
+
+
+def train_model(dataset_path: Path, out_dir: Path, target_w: int, target_h: int, epochs: int, batch_size: int,
+                resume: Path | None = None, real_ft_epochs: int = 0, device_name: str = "auto",
+                weights_path: Path | None = None, cache_ram: bool = False, export_onnx: bool = False):
+    if device_name == "auto":
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        dev = torch.device(device_name)
+    if dev.type == "cpu":
+        torch.set_num_threads(min(6, torch.get_num_threads() if torch.get_num_threads() > 4 else 6))
+    items = [x for x in _resolve_item_paths(json.loads(dataset_path.read_text()), dataset_path.parent) if x["train_eligible"]]
     train_items = [x for x in items if x["fold"] != 4]
     val_items = [x for x in items if x["fold"] == 4]
-    print(f"[{target_w}x{target_h}] train={len(train_items)} val={len(val_items)} epochs={epochs} resume={resume}")
+    print(f"[{target_w}x{target_h}] device={dev} train={len(train_items)} val={len(val_items)} epochs={epochs}+{real_ft_epochs}ft resume={resume}")
+
+    crop_cache = {}
+    if cache_ram:
+        for x in items:
+            key = (x["path"], int(x.get("crop_y0", 0)))
+            if key not in crop_cache:
+                img = cv2.imread(x["path"])
+                if img is not None:
+                    crop_cache[key] = img[key[1] :]
+        print(f"Cached {len(crop_cache)} crops in RAM", flush=True)
+
+    def read_crop(it):
+        key = (it["path"], int(it.get("crop_y0", 0)))
+        if key in crop_cache:
+            return crop_cache[key]
+        return cv2.imread(it["path"])[key[1] :]
 
     model = YOLOXNano(num_classes=3)
     if resume and resume.is_file():
         model.load_state_dict(torch.load(resume, map_location="cpu", weights_only=True))
     else:
-        ckpt = torch.load(Path.home() / ".cache/decky-yomi-bench/yolox/yolox_nano.pth", map_location="cpu", weights_only=False)
+        w_file = weights_path or (Path.home() / ".cache/decky-yomi-bench/yolox/yolox_nano.pth")
+        ckpt = torch.load(w_file, map_location="cpu", weights_only=False)
         model.load_state_dict({k: v for k, v in ckpt["model"].items() if not k.startswith("head.cls_preds.")}, strict=False)
         for m in model.head.cls_preds:
             nn.init.constant_(m.bias, -4.6)
         for m in model.head.obj_preds:
             nn.init.constant_(m.bias, -4.6)
 
+    model = model.to(dev)
     ema = copy.deepcopy(model).eval()
     for p in ema.parameters():
         p.requires_grad_(False)
@@ -226,10 +263,11 @@ def train_model(dataset_path: Path, out_dir: Path, target_w: int, target_h: int,
     out_dir.mkdir(parents=True, exist_ok=True)
 
     total_epochs = epochs + max(0, real_ft_epochs)
+    eval_epochs = {1, 3, 6, 9, 12, 15, 18, epochs, total_epochs}
     for ep in range(1, total_epochs + 1):
         model.train()
         if ep > epochs:
-            order = [i for i, x in enumerate(train_items) if x.get("source") != "synth_vn"]
+            order = [i for i, x in enumerate(train_items) if x.get("source") not in ("synth_vn", "translucent")]
         else:
             order = list(range(len(train_items)))
         rng.shuffle(order)
@@ -242,12 +280,12 @@ def train_model(dataset_path: Path, out_dir: Path, target_w: int, target_h: int,
             imgs, tboxes, bweights = [], [], []
             for idx in order[start : start + batch_size]:
                 it = train_items[idx]
-                bgr = cv2.imread(it["path"])[it["crop_y0"] :]
+                bgr = read_crop(it)
                 rgb, gt, _ = letterbox_crop(bgr, it["crop_boxes"], target_w, target_h, jitter=(ep <= total_epochs - 2), rng=rng)
                 imgs.append(rgb)
-                tboxes.append(torch.from_numpy(gt))
-                bweights.append([1.0, 0.25, 0.25] if it.get("source") == "synth_vn" else [1.0, 1.0, 1.0])
-            x = torch.from_numpy(np.stack(imgs, axis=0))
+                tboxes.append(torch.from_numpy(gt).to(dev))
+                bweights.append([1.0, 0.25, 0.25] if it.get("source") in ("synth_vn", "translucent") else [1.0, 1.0, 1.0])
+            x = torch.from_numpy(np.stack(imgs, axis=0)).to(dev)
             opt.zero_grad()
             pboxes, olog, clog, ax, ay, st = raw_head_forward(model, x)
             loss, (liou, lobj, lcls) = compute_yolox_loss(pboxes, olog, clog, ax, ay, st, tboxes, fg_weights=bweights)
@@ -264,21 +302,30 @@ def train_model(dataset_path: Path, out_dir: Path, target_w: int, target_h: int,
 
         mean_loss = np.mean(losses, axis=0)
         msg = f"ep={ep:02d}/{total_epochs} dt={perf_counter()-t0:.1f}s loss={mean_loss[0]:.3f}"
-        if ep in (1, 3, 6, 9, 12, epochs, total_epochs) or ep == total_epochs:
+        if ep in eval_epochs or ep >= max(1, total_epochs - 1):
             with torch.no_grad():
-                aps, npos = eval_ap50(lambda arr: ema(torch.from_numpy(arr)).numpy(), val_items, target_w, target_h)
+                aps, npos = eval_ap50(lambda arr: ema(torch.from_numpy(arr).to(dev)).cpu().numpy(), val_items, target_w, target_h)
             msg += f" | val AP50={aps}"
-            if aps[0] >= best_ap0:
-                best_ap0 = aps[0]
-                best_state = copy.deepcopy(ema.state_dict())
+            combo = 0.55 * aps[0] + 0.25 * aps[1] + 0.20 * aps[2]
+            if combo >= best_ap0:
+                best_ap0 = combo
+                best_state = {k: v.detach().cpu().clone() for k, v in ema.state_dict().items()}
             log.append({"epoch": ep, "loss": round(float(mean_loss[0]), 4), "aps": aps, "npos": npos})
         print(msg, flush=True)
 
+    torch.save({k: v.detach().cpu() for k, v in ema.state_dict().items()}, out_dir / f"yolox_nano_{target_w}x{target_h}_last.pt")
     if best_state is not None:
-        ema.load_state_dict(best_state)
-    torch.save(ema.state_dict(), out_dir / f"yolox_nano_{target_w}x{target_h}.pt")
+        ema.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
+    cpu_ema = ema.cpu().eval()
+    pt_out = out_dir / f"yolox_nano_{target_w}x{target_h}.pt"
+    torch.save(cpu_ema.state_dict(), pt_out)
     (out_dir / f"train_log_{target_w}x{target_h}.json").write_text(json.dumps(log, indent=2))
-    print(f"Saved best ({target_w}x{target_h}) speaker AP@50={best_ap0:.2f}")
+    print(f"Saved best ({target_w}x{target_h}) weighted AP@50={best_ap0:.2f}")
+    if export_onnx:
+        onnx_path = out_dir / f"yolox_nano_{target_w}x{target_h}_fp32.onnx"
+        torch.onnx.export(cpu_ema, torch.randn(1, 3, target_h, target_w), str(onnx_path),
+                          opset_version=17, input_names=["images"], output_names=["output"], dynamo=False)
+        print(f"Exported ONNX: {onnx_path} ({onnx_path.stat().st_size} B)")
 
 
 if __name__ == "__main__":
@@ -288,7 +335,14 @@ if __name__ == "__main__":
     ap.add_argument("--w", type=int, default=960)
     ap.add_argument("--h", type=int, default=256)
     ap.add_argument("--epochs", type=int, default=15)
+    ap.add_argument("--real-ft", type=int, default=0)
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--resume", type=Path, default=None)
+    ap.add_argument("--weights", type=Path, default=None)
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("--cache-ram", action="store_true")
+    ap.add_argument("--export-onnx", action="store_true")
     args = ap.parse_args()
-    train_model(args.dataset, args.out, args.w, args.h, args.epochs, args.batch, args.resume)
+    train_model(args.dataset, args.out, args.w, args.h, args.epochs, args.batch, args.resume,
+                real_ft_epochs=args.real_ft, device_name=args.device, weights_path=args.weights,
+                cache_ram=args.cache_ram, export_onnx=args.export_onnx)

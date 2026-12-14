@@ -187,6 +187,12 @@ def letterbox_crop(bgr, boxes_xyxy, target_w, target_h, jitter=False, rng=None):
         alpha = rng.uniform(0.75, 1.25)
         beta = rng.uniform(-24, 24)
         resized = np.clip(resized.astype(np.float32) * alpha + beta, 0, 255).astype(np.uint8)
+        if rng.random() < 0.70:
+            hsv = cv2.cvtColor(resized, cv2.COLOR_BGR2HSV).astype(np.int16)
+            hsv[..., 0] = (hsv[..., 0] + rng.randint(-12, 12)) % 180
+            hsv[..., 1] = np.clip(hsv[..., 1] * rng.uniform(0.70, 1.35), 0, 255)
+            hsv[..., 2] = np.clip(hsv[..., 2] * rng.uniform(0.80, 1.20), 0, 255)
+            resized = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
         if rng.random() < 0.2:
             resized = cv2.GaussianBlur(resized, (3, 3), 0)
 
