@@ -284,3 +284,121 @@ class SpeakerRecoveryTests(unittest.TestCase):
         ]
         self.assertFalse(sc._looks_like_menu_or_status(rows_short))
         self.assertTrue(sc._has_dialogue_sentence(rows_short))
+
+    def test_yolox_workflow_filters_ui_strips_unsplit_speaker_and_guards_fallback(self):
+        import asyncio
+        from unittest.mock import AsyncMock, Mock
+        from PIL import Image
+        import main
+        from backend import speaker_yolox as sy
+        from backend.speaker_workflow import (
+            apply_yolox_post_ocr,
+            filter_yolox_ui_rows,
+            should_skip_manga_fallback,
+        )
+
+        # 1. Coexisting UI toolbar dropped while dialogue row protected.
+        dlg_row = dict(text="「星の世界へ」", bbox=[100, 120, 480, 150], chars=[dict(char="星", conf=0.95)])
+        ui_row = dict(text="しおり", bbox=[680, 200, 740, 222], chars=[dict(char="し", conf=0.95)])
+        dets_mixed = [(1, 0.85, (95, 115, 490, 155)), (2, 0.82, (675, 198, 745, 225))]
+        kept, pure_ui = filter_yolox_ui_rows([dlg_row, ui_row], itemgetter("bbox"), dets_mixed)
+        self.assertEqual([r["text"] for r in kept], ["「星の世界へ」"])
+        self.assertFalse(pure_ui)
+
+        # 2. Compact menu grid cleared, standalone long story choice stays readable while flagged pure_ui.
+        short_menu = [dict(text="評価", bbox=[40, 80, 80, 100]), dict(text="店舗", bbox=[40, 110, 80, 130])]
+        long_choice = [dict(text="駅前の喫茶店で友達と合流する", bbox=[120, 90, 520, 118])]
+        dets_ui = [(2, 0.88, (35, 78, 530, 135))]
+        self.assertEqual(filter_yolox_ui_rows(short_menu, itemgetter("bbox"), dets_ui), ([], True))
+        self.assertEqual(filter_yolox_ui_rows(long_choice, itemgetter("bbox"), dets_ui), (long_choice, True))
+
+        # 3. Unsplit speaker promotion protects dialogue_text overlap and preserves speaker_original.
+        hdr = dict(text="【古河】", bbox=[80, 70, 160, 96], chars=[dict(conf=0.92)])
+        body = dict(text="おはよう", bbox=[80, 115, 240, 145], chars=[dict(conf=0.95)])
+        dets_spk = [(0, 0.78, (80, 70, 160, 96)), (1, 0.86, (75, 110, 250, 150))]
+        wf = apply_yolox_post_ocr(
+            [hdr, body], itemgetter("bbox"),
+            speaker="", candidate="古河", candidate_box=[80, 70, 160, 96], dets=dets_spk,
+        )
+        self.assertEqual(wf["speaker"], "古河")
+        self.assertEqual(wf["speaker_original"], "【古河】")
+        self.assertEqual(wf["speaker_candidate"], "")
+        self.assertEqual([r["text"] for r in wf["results"]], ["おはよう"])
+        # Dialogue containment guard refuses to strip real dialogue matching text.
+        guarded = apply_yolox_post_ocr(
+            [hdr, body], itemgetter("bbox"),
+            speaker="", candidate="古河", candidate_box=[80, 70, 160, 96],
+            dets=[(1, 0.86, (70, 65, 250, 150))],
+        )
+        self.assertEqual(guarded["speaker"], "")
+        self.assertEqual(len(guarded["results"]), 2)
+
+        # 4. Integrated _run_meiki_detailed + _read_frame MangaOcr skip + pure_ui ROI cache guard.
+        with tempfile.TemporaryDirectory() as tmp:
+            img_path = str(Path(tmp, "frame.png"))
+            Image.new("RGB", (800, 240)).save(img_path)
+            p = main.Plugin()
+            p.data_dir = tmp
+            p.config = dict(
+                ocr_mode="bottom_40", ocr_engine="meikiocr", enable_hud_filter=True,
+                enable_textspot_names=True, enable_yolox_speakers=True,
+                enable_faint_clahe=False, auto_ocr_fallback=True, enable_roi_cache=True,
+            )
+            fake_rows = [
+                dict(text="【古河】", bbox=[80, 70, 160, 96], chars=[dict(char=c, conf=0.9, bbox=[80 + i * 18, 70, 98 + i * 18, 96]) for i, c in enumerate("【古河】")]),
+                dict(text="おはよう", bbox=[80, 115, 240, 145], chars=[dict(char=c, conf=0.95, bbox=[80 + i * 20, 115, 100 + i * 20, 145]) for i, c in enumerate("おはよう")]),
+                dict(text="しおり", bbox=[680, 200, 740, 222], chars=[dict(char=c, conf=0.92, bbox=[680 + i * 18, 200, 698 + i * 18, 222]) for i, c in enumerate("しおり")]),
+            ]
+            dets_full = dets_spk + [(2, 0.85, (675, 198, 745, 225))]
+
+            def fake_suggest(rgb, orig, bounds, data_dir, **kwargs):
+                if kwargs.get("dets_out") is not None:
+                    kwargs["dets_out"].extend(dets_full)
+                if kwargs.get("box_out") is not None:
+                    kwargs["box_out"].append([80, 70, 160, 96])
+                return "古河", "yolox_suggested"
+
+            with patch.object(main, "meiki_ocr_engine", object()), \
+                 patch.object(main, "run_meiki_with_topk", return_value=fake_rows), \
+                 patch.object(main, "suggest_name", side_effect=fake_suggest):
+                det = p._run_meiki_detailed(img_path, "crop")
+                self.assertEqual(det["speaker"], "古河")
+                self.assertEqual(det["speaker_original"], "【古河】")
+                self.assertEqual(det["text"], "おはよう")
+                self.assertEqual(det["speaker_candidate"], "")
+
+                # Legacy behavior untouched when enable_yolox_speakers=False.
+                p.config["enable_yolox_speakers"] = False
+                legacy = p._run_meiki_detailed(img_path, "crop")
+                self.assertEqual(legacy["speaker"], "")
+                self.assertEqual(legacy["speaker_candidate"], "古河")
+                self.assertIn("【古河】", legacy["text"])
+                self.assertIn("しおり", legacy["text"])
+
+            # should_skip_manga_fallback reuses dets cleanly without extra ONNX call, and protects pure UI screens.
+            self.assertTrue(should_skip_manga_fallback(img_path, tmp, dets=dets_ui))
+            self.assertFalse(should_skip_manga_fallback(img_path, tmp, dets=dets_spk))
+
+            p.config["enable_yolox_speakers"] = True
+            p._load_manga_ocr_sync = Mock(return_value=Mock())
+            with patch.object(p, "_run_meiki_detailed", return_value={
+                "text": "長い選択肢テスト用文字列", "box_count": 1, "mean_conf": 0.40,
+                "is_vertical": False, "pure_ui": True, "yolox_dets": dets_ui,
+            }):
+                asyncio.run(p._read_frame(img_path, "crop"))
+                p._load_manga_ocr_sync.assert_not_called()
+
+            # capture_and_analyze skips DialogueROICache writes on pure_ui screens.
+            p._capture_stable_frame = AsyncMock(return_value=img_path)
+            p._cleanup_file = Mock()
+            p._publish_latest_capture = Mock(return_value=img_path)
+            p._analyze_frame = AsyncMock(return_value=(
+                {"raw_text": "選択肢メニュー", "_pure_ui": True},
+                [{"text": "選択肢メニュー", "bbox": [120, 90, 520, 118]}],
+                800, 240,
+            ))
+            cache = p._get_roi_cache()
+            with patch.object(cache, "update_from_capture") as upd:
+                res = asyncio.run(p.capture_and_analyze(app_id="77"))
+                upd.assert_not_called()
+                self.assertNotIn("_pure_ui", res)
