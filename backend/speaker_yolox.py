@@ -61,6 +61,11 @@ def load_yolox_session(path: Path):
     return _load_yolox(path, stat.st_mtime_ns, stat.st_size)
 
 
+def clear_caches():
+    """Release cached YOLOX ONNX session to free RAM or reload updated weights."""
+    _load_yolox.cache_clear()
+
+
 def detector_path(data_dir: str | Path) -> Path:
     """Keep existing offline installations working until an explicit upgrade."""
     folder = Path(data_dir, "models", "yolox")
@@ -533,19 +538,21 @@ def detect_speaker(
 
     yolox_path = detector_path(data_dir)
     bgr = rgb[:, :, ::-1]
-    dets = []
+    dets = list(dets_out) if dets_out else []
     yolox_status = "ok"
     safe_dialogue = bool(m_dlg) and not _looks_like_menu_or_status(rows)
-    proposals = [] if safe_dialogue else None
-    try:
-        quoted_boxes = [box for box, text in m_dlg if text.startswith(("「", "『"))]
-        dets = detect_regions(bgr, yolox_path, conf=0.20, proposals_out=proposals, quoted_boxes=quoted_boxes)
-        if dets_out is not None:
-            dets_out.extend(dets)
-    except FileNotFoundError:
-        yolox_status = "missing"
-    except Exception:
-        yolox_status = "unavailable"
+    has_precomputed_spks = any(c == 0 and s >= spk_th for c, s, _ in dets)
+    proposals = [] if (safe_dialogue and not has_precomputed_spks) else None
+    if not dets:
+        try:
+            quoted_boxes = [box for box, text in m_dlg if text.startswith(("「", "『"))]
+            dets = detect_regions(bgr, yolox_path, conf=0.20, proposals_out=proposals, quoted_boxes=quoted_boxes)
+            if dets_out is not None:
+                dets_out.extend(dets)
+        except FileNotFoundError:
+            yolox_status = "missing"
+        except Exception:
+            yolox_status = "unavailable"
 
     spks = [(s, b) for c, s, b in dets if c == 0 and s >= spk_th]
     dlgs = [(s, b) for c, s, b in dets if c == 1 and s >= dlg_th]
@@ -580,7 +587,7 @@ def detect_speaker(
 
     best_name, best_score, best_box = "", 0.0, None
     for s_conf, s_box in sorted(spks, key=lambda x: -x[0]):
-        if any(_overlap(s_box, ub) >= 0.5 and u_conf > s_conf for u_conf, ub in uis):
+        if any(_overlap(s_box, ub) >= 0.5 and u_conf > s_conf and not (dlgs and s_conf >= 0.45 and u_conf < 0.80) for u_conf, ub in uis):
             continue
         s_w = max(1, s_box[2] - s_box[0])
         if any(_overlap(s_box, db) >= 0.5 and d_conf > s_conf and ((db[2] - db[0]) >= 2.2 * s_w or (d_conf >= 0.65 and d_conf > s_conf + 0.15)) for d_conf, db in dlgs):

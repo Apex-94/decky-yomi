@@ -161,6 +161,27 @@ def apply_yolox_post_ocr(
                 "speaker_candidate": "",
                 "pure_ui": pure_ui,
             }
+        # When MeikiOCR missed the nameplate row completely, promote a verified
+        # candidate whose box is disjoint from dialogue_text and remaining rows.
+        if not speaker and candidate and candidate_box and cur and not pure_ui:
+            dlgs = [b for c, s, b in (dets or ()) if c == 1 and s >= 0.30]
+            in_dlg = any(_box_containment(candidate_box, db) >= 0.35 for db in dlgs)
+            row_boxes = [rb for row in cur if (rb := bounds(row))]
+            overlaps_row = any(
+                _box_iou(rb, candidate_box) >= 0.25
+                or _box_containment(rb, candidate_box) >= 0.45
+                or _box_containment(candidate_box, rb) >= 0.45
+                for rb in row_boxes
+            )
+            if not in_dlg and not overlaps_row:
+                return {
+                    "results": cur,
+                    "speaker": candidate,
+                    "speaker_box": list(candidate_box),
+                    "speaker_original": "",
+                    "speaker_candidate": "",
+                    "pure_ui": pure_ui,
+                }
 
     return {
         "results": cur,

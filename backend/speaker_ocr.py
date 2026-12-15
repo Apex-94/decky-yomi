@@ -43,8 +43,10 @@ def read_name(crop, path):
     """Decode the pinned horizontal line model, using its CTC blank at index 0."""
     import cv2
     import numpy as np
-    session, vocab = load_session(path)
     h, w = crop.shape[:2]
+    if h <= 0 or w <= 0:
+        return ""
+    session, vocab = load_session(path)
     r, g, b = crop.astype(np.uint16).transpose(2, 0, 1)
     gray = ((77*r + 150*g + 29*b) >> 8).astype(np.uint8)
     border = np.concatenate([gray[0], gray[-1], gray[:, 0], gray[:, -1]])
@@ -101,9 +103,37 @@ def retry_name(rgb, bounds, chars, original, data_dir, *, use_margin=False):
     return name, "suggested"
 
 
+def retry_line(rgb, bounds, chars, original, data_dir, *, use_margin=False):
+    """Retry a low-confidence horizontal dialogue line with VOCR6 Large."""
+    if not original or not needs_retry(chars, use_margin):
+        return "", "confident"
+    x, y, r, b = map(int, bounds)
+    pad = max(2, round((b - y) * 0.12))
+    crop = rgb[max(0, y - pad):min(rgb.shape[0], b + pad), max(0, x - pad):min(rgb.shape[1], r + pad)]
+    if crop.shape[0] <= 0 or crop.shape[1] <= 0:
+        return "", "unavailable"
+    try:
+        text = read_name(crop, Path(data_dir, "models", "vocr6", MODEL))
+    except FileNotFoundError:
+        return "", "missing"
+    except Exception:
+        return "", "unavailable"
+    cleaned = text.strip()
+    if not cleaned or len(cleaned) > 200 or cleaned == original.strip():
+        return "", "agreed" if cleaned == original.strip() else "rejected"
+    if not re.search(r"[ぁ-ゖァ-ヺ一-龯々ーA-Za-z0-9]", cleaned):
+        return "", "rejected"
+    return cleaned, "retried"
+
+
+def clear_caches():
+    """Release cached ONNX sessions to free RAM or reload updated weights."""
+    _load.cache_clear()
+
+
 def verify_split_correction(rgb, bounds, chars, original, suggestion, data_dir):
     """Require a specific segmentation error or close runner-up and fresh crop agreement."""
-    if not suggestion or len(original) < 2:
+    if not suggestion or not original:
         return ""
     # split_nameplate removes edge markers before exposing the name.
     raw = "".join(c.get("char", "") for c in chars)
@@ -114,7 +144,14 @@ def verify_split_correction(rgb, bounds, chars, original, suggestion, data_dir):
     conf = [float(c.get("conf", 1)) for c in chars]
     x, y, r, b = bounds
     target = ""
-    if (len(original) >= 5 and max(conf[0], conf[-1]) < .50 and min(conf[1:-1]) >= .60
+    if len(original) == 1:
+        if len(suggestion) == 1 and conf[0] < .60:
+            choices = chars[0].get("top_k") or []
+            if (len(choices) >= 2 and choices[1][0] == suggestion[0]
+                    and float(choices[0][1]) - float(choices[1][1]) < .20):
+                target = suggestion
+        pads = (.20, .30)
+    elif (len(original) >= 5 and max(conf[0], conf[-1]) < .50 and min(conf[1:-1]) >= .60
             and original[1:-1] in suggestion and len(suggestion) < len(original)):
         # Matching ornaments at the ends of a nameplate can decode as letters.
         # Confirm the interior independently before dropping both ends.
@@ -138,11 +175,13 @@ def verify_split_correction(rgb, bounds, chars, original, suggestion, data_dir):
         elif (len(suggestion) == len(original) and original[:i] == suggestion[:i]
               and original[i+1:] == suggestion[i+1:]):
             choices = chars[i].get("top_k") or []
-            if (len(choices) >= 2 and choices[1][0] == suggestion[i]
-                    and float(choices[0][1]) - float(choices[1][1]) < .20):
+            if ((len(choices) >= 2 and choices[1][0] == suggestion[i]
+                    and float(choices[0][1]) - float(choices[1][1]) < .20)
+                    or conf[i] < .35):
                 target = suggestion
         pads = (.20, .30)
-    if not target or not re.fullmatch(r"[ぁ-ゖァ-ヺ一-龯々ー・]{2,10}", target):
+    min_len = 1 if len(original) == 1 else 2
+    if not target or not re.fullmatch(rf"[ぁ-ゖァ-ヺ一-龯々ー・]{{{min_len},10}}", target):
         return ""
     path = Path(data_dir, "models", "vocr6", MODEL)
     # Count distinct crops only. The first retry already used a 12% border.

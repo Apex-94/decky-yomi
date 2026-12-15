@@ -88,6 +88,10 @@ except ImportError:
 
     decky = MockDecky()  # type: ignore
 
+class _WorkerRemoteError(RuntimeError):
+    """Application-level exception returned by engine_worker; does not warrant killing the worker."""
+
+
 # ─── Lazy-loaded heavy modules ─────────────────────────────────
 manga_ocr_engine = None
 meiki_ocr_engine = None
@@ -358,7 +362,7 @@ class Plugin:
             raise RuntimeError("Engine worker stopped; see diagnostics for details")
         response = json.loads(line)
         if response.get("error"):
-            raise RuntimeError(response["error"])
+            raise _WorkerRemoteError(response["error"])
         return response["result"]
 
     async def _worker_call(self, method, *args):
@@ -406,6 +410,8 @@ class Plugin:
                 if method == "_init_engines":
                     self.worker_status = dict(result)
                 return result
+            except _WorkerRemoteError:
+                raise
             except BaseException:
                 if proc.returncode is None:
                     proc.kill()
@@ -544,9 +550,40 @@ class Plugin:
                 self.loading_component = None
         return manga_ocr_engine
 
+    def _unload_optional_models(self, *, force_manga: bool = False):
+        """Release optional heavy models and cached ONNX sessions to free Steam Deck unified RAM."""
+        global manga_ocr_engine, manga_ocr_deferred, kenlm_reranker, dakuten_micro_cnn
+        unloaded_manga = False
+        if manga_ocr_engine is not None and (force_manga or self.config.get("ocr_engine", "meikiocr") != "manga_ocr"):
+            manga_ocr_engine = None
+            manga_ocr_deferred = self._is_module_available("manga_ocr")
+            unloaded_manga = True
+        if kenlm_reranker is not None:
+            if getattr(kenlm_reranker, "_ngram_lm", None) is not None:
+                kenlm_reranker._ngram_lm.close()
+            kenlm_reranker = None
+        dakuten_micro_cnn = None
+        for mod_name in ("backend.speaker_yolox", "backend.speaker_ocr"):
+            try:
+                mod = __import__(mod_name, fromlist=["clear_caches"])
+                mod.clear_caches()
+            except Exception:
+                pass
+        try:
+            from backend.speaker_classifier import load_classifier
+            load_classifier.cache_clear()
+        except Exception:
+            pass
+        try:
+            from backend.speaker_rescore import load_model
+            load_model.cache_clear()
+        except Exception:
+            pass
+        gc.collect()
+        return unloaded_manga
+
     def _maybe_unload_idle_ai(self):
         """Release optional heavy models after idle timeout to save Steam Deck unified RAM."""
-        global manga_ocr_engine, manga_ocr_deferred
         idle_s = float(self.config.get("ai_idle_unload_seconds", 120) or 0)
         if idle_s <= 0:
             return
@@ -557,26 +594,15 @@ class Plugin:
             and last_manga_ocr_used > 0
             and (now - last_manga_ocr_used) >= idle_s
         ):
-            manga_ocr_engine = None
-            manga_ocr_deferred = True
-            decky.logger.info("Decky Yomi: Unloaded idle manga-ocr engine to free RAM")
-            gc.collect()
+            if self._unload_optional_models():
+                decky.logger.info("Decky Yomi: Unloaded idle manga-ocr engine to free RAM")
 
     @traced
     async def unload_ai_models(self) -> dict:
         """Explicitly free optional heavy models (lazy MangaOcr & cached post-OCR models)."""
-        global manga_ocr_engine, manga_ocr_deferred, kenlm_reranker, dakuten_micro_cnn
         if getattr(sys, "frozen", False):
             return await self._worker_call("unload_ai_models")
-        if manga_ocr_engine is not None and self.config.get("ocr_engine", "meikiocr") != "manga_ocr":
-            manga_ocr_engine = None
-            manga_ocr_deferred = self._is_module_available("manga_ocr")
-        if kenlm_reranker is not None:
-            if getattr(kenlm_reranker, "_ngram_lm", None) is not None:
-                kenlm_reranker._ngram_lm.close()
-            kenlm_reranker = None
-        dakuten_micro_cnn = None
-        gc.collect()
+        self._unload_optional_models()
         return {"unloaded": True}
 
     @traced
@@ -2105,6 +2131,40 @@ class Plugin:
         if self.config.get("enable_native_2x_dakuten", False):
             results = recover_dakuten_2x(meiki_ocr_engine, bgr, results)
 
+        mode = self.config.get("ocr_mode")
+        allow_advanced = bool(with_layout) and (
+            (with_layout == "crop" and mode in ("bottom_40", "auto"))
+            or (with_layout is True and mode in ("auto", "fullscreen", "full"))
+        )
+        hybrid = (allow_advanced
+                  and self.config.get("enable_textspot_names", False)
+                  and self.config.get("enable_hybrid_speakers", False))
+        yolox = allow_advanced and self.config.get("enable_yolox_speakers", False)
+
+        speaker = ""
+        speaker_box = None
+        speaker_original, pure_ui, yolox_dets = "", False, None
+        suggestion, retry = "", "off"
+        candidate, candidate_box, detector, detector_ms = "", None, "off", 0
+        cached_spk = self._normalize_speaker_roi(speaker_roi)
+        sub_rgb, sub_rows, sub_spk, sub_y0, sub_dets = rgb, original_rows, cached_spk, 0, []
+        if yolox and results and not is_vertical_layout(results):
+            started = time.perf_counter()
+            if with_layout != "crop":
+                sub_rgb, sub_rows, sub_spk, sub_y0 = self._detector_subband(
+                    rgb, original_rows, results, cached_spk, img_w, img_h
+                )
+            try:
+                from backend.speaker_workflow import filter_yolox_ui_rows, shift_dets
+                from backend.speaker_yolox import detect_regions, detector_path
+                sub_dets = detect_regions(sub_rgb[:, :, ::-1], detector_path(self.data_dir), conf=0.20)
+                yolox_dets = shift_dets(sub_dets, sub_y0) if sub_dets else []
+                if self.config.get("enable_hud_filter", True) and yolox_dets:
+                    results, pure_ui = filter_yolox_ui_rows(results, self._result_box_bounds, yolox_dets)
+            except (FileNotFoundError, OSError, RuntimeError, ValueError):
+                sub_dets, yolox_dets = [], []
+            detector_ms = round(1000 * (time.perf_counter() - started), 2)
+
         # In auto-detect mode on fullscreen captures, focus on the clustered dialogue region
         if with_layout != "crop" and self.config.get("ocr_mode") == "auto" and len(results) > 1:
             box_entries = []
@@ -2131,11 +2191,6 @@ class Plugin:
 
         results = self._filter_furigana_boxes(results)
         results = self._order_vertical_boxes(results)
-        speaker = ""
-        speaker_box = None
-        speaker_original, pure_ui, yolox_dets = "", False, None
-        suggestion, retry = "", "off"
-        candidate, candidate_box, detector, detector_ms = "", None, "off", 0
         if with_layout is True and self.config.get("ocr_mode") == "auto":
             results = recover_next_reply(
                 results, self._result_box_bounds, bgr,
@@ -2148,17 +2203,6 @@ class Plugin:
                 meiki_ocr_engine, bgr, results, self.config.get("enable_mecab_dakuten_fix", True)
             )
         if with_layout:
-            mode = self.config.get("ocr_mode")
-            allow_advanced = (
-                (with_layout == "crop" and mode in ("bottom_40", "auto"))
-                or (with_layout is True and mode in ("auto", "fullscreen", "full"))
-            )
-            hybrid = (allow_advanced
-                      and self.config.get("enable_textspot_names", False)
-                      and self.config.get("enable_hybrid_speakers", False))
-            yolox = (allow_advanced
-                     and self.config.get("enable_textspot_names", False)
-                     and self.config.get("enable_yolox_speakers", False))
             speaker, body = split_nameplate(results, self._result_box_bounds, img_h,
                                             cropped=with_layout == "crop")
             if speaker:
@@ -2178,25 +2222,33 @@ class Plugin:
                         if corrected:
                             speaker, suggestion, retry = corrected, speaker, "refined"
                 results = body
-            elif (results and self.config.get("enable_textspot_names")
+            elif (results and (self.config.get("enable_textspot_names") or yolox)
                   and not is_vertical_layout(results)):
                 started = time.perf_counter()
                 cboxes = []
-                cached_spk = self._normalize_speaker_roi(speaker_roi)
                 clean_names = self._normalize_confirmed_names(confirmed_names)
-                sub_rgb, sub_rows, sub_spk, sub_y0 = (
-                    self._detector_subband(rgb, original_rows, results, cached_spk, img_w, img_h)
-                    if with_layout != "crop" else (rgb, original_rows, cached_spk, 0)
-                )
-                if yolox:
-                    sub_dets = []
-                    candidate, detector = suggest_name(
-                        sub_rgb, sub_rows, self._result_box_bounds,
-                        self.data_dir, hybrid=hybrid, yolox=True,
-                        cached_speaker_roi=sub_spk,
-                        confirmed_names=clean_names or None,
-                        box_out=cboxes, dets_out=sub_dets,
+                if not yolox and with_layout != "crop":
+                    sub_rgb, sub_rows, sub_spk, sub_y0 = self._detector_subband(
+                        rgb, original_rows, results, cached_spk, img_w, img_h
                     )
+                if yolox:
+                    if self.config.get("enable_textspot_names"):
+                        candidate, detector = suggest_name(
+                            sub_rgb, sub_rows, self._result_box_bounds,
+                            self.data_dir, hybrid=hybrid, yolox=True,
+                            cached_speaker_roi=sub_spk,
+                            confirmed_names=clean_names or None,
+                            box_out=cboxes, dets_out=sub_dets,
+                        )
+                    elif sub_dets:
+                        from backend.speaker_yolox import detect_speaker
+                        candidate, detector = detect_speaker(
+                            sub_rgb, sub_rows, self._result_box_bounds,
+                            self.data_dir,
+                            cached_speaker_roi=sub_spk,
+                            confirmed_names=clean_names or None,
+                            box_out=cboxes, dets_out=sub_dets,
+                        )
                 else:
                     candidate, detector = suggest_name(
                         sub_rgb, sub_rows, self._result_box_bounds,
@@ -2210,35 +2262,42 @@ class Plugin:
                     candidate_box = [bx0, by0 + sub_y0, bx1, by1 + sub_y0]
                 if yolox:
                     from backend.speaker_workflow import apply_yolox_post_ocr, shift_dets
-                    row0_text = (results[0].get("text") or "").lstrip() if results else ""
-                    if not sub_dets and (
-                        (candidate and len(results) >= 2 and not row0_text.startswith(("「", "『")))
-                        or (self.config.get("enable_hud_filter", True) and detector in ("abstained", "missing", "unavailable"))
-                    ):
-                        try:
-                            from backend.speaker_yolox import detect_regions, detector_path
-                            sub_dets = detect_regions(sub_rgb[:, :, ::-1], detector_path(self.data_dir), conf=0.20)
-                        except (FileNotFoundError, OSError, RuntimeError, ValueError):
-                            sub_dets = []
-                    yolox_dets = shift_dets(sub_dets, sub_y0) if sub_dets else []
+                    if not yolox_dets and sub_dets:
+                        yolox_dets = shift_dets(sub_dets, sub_y0)
                     wf = apply_yolox_post_ocr(
                         results,
                         self._result_box_bounds,
                         speaker=speaker,
                         candidate=candidate,
                         candidate_box=candidate_box,
-                        dets=yolox_dets,
+                        dets=yolox_dets or [],
                         enable_hud_filter=self.config.get("enable_hud_filter", True),
                         clean_unsplit_speaker=True,
                     )
                     results = wf["results"]
-                    pure_ui = wf["pure_ui"]
+                    pure_ui = pure_ui or wf["pure_ui"]
                     if wf["speaker"]:
                         speaker = wf["speaker"]
                         speaker_box = wf["speaker_box"]
                         speaker_original = wf["speaker_original"]
                         candidate = wf["speaker_candidate"]
-                detector_ms = round(1000 * (time.perf_counter() - started), 2)
+                detector_ms = round(detector_ms + 1000 * (time.perf_counter() - started), 2)
+        if self.config.get("enable_vocr6_retry") and results and not is_vertical_layout(results):
+            from backend.speaker_ocr import retry_line
+            updated_rows = []
+            for row in results:
+                row_chars = row.get("chars") or []
+                row_bounds = self._result_box_bounds(row)
+                row_text = row.get("text") or ""
+                if row_bounds and row_chars:
+                    retried, rstatus = retry_line(
+                        rgb, row_bounds, row_chars, row_text, self.data_dir,
+                        use_margin=bool(with_layout and self.config.get("enable_hybrid_speakers", False)),
+                    )
+                    if rstatus == "retried" and retried:
+                        row = dict(row, text=retried, chars=[])
+                updated_rows.append(row)
+            results = updated_rows
         results = strip_trailing_cursor_artifact(results)
         joined_text, all_chars = join_ocr_lines_with_chars(results)
         confs = [float(ch["conf"]) for ch in all_chars if "conf" in ch and ch.get("char") != " "]
@@ -2299,13 +2358,16 @@ class Plugin:
 
     @traced
     async def install_vocr6(self, include_spotter: bool = False) -> dict:
-        from backend.speaker_ocr import SPOTTER, install_reader
+        from backend.speaker_ocr import SPOTTER, clear_caches, install_reader
         try:
             await asyncio.to_thread(install_reader, self.data_dir)
             if include_spotter:
                 await asyncio.to_thread(install_reader, self.data_dir, SPOTTER)
         except (OSError, ValueError):
             return {"error": "VOCR6 download or verification failed. MeikiOCR remains available."}
+        clear_caches()
+        if getattr(self, "engine_process", None) is not None:
+            await self.unload_ai_models()
         return {"ok": True}
 
     async def get_yolox_status(self) -> dict:
@@ -2326,6 +2388,8 @@ class Plugin:
             url = (os.environ.get("DECKY_YOMI_YOLOX_URL") or "").strip() or None
             result = await asyncio.to_thread(install_detector, self.data_dir, url, on_progress)
             self._yolox_install_state = {"installing": False, "percent": 100, "error": ""}
+            if getattr(self, "engine_process", None) is not None:
+                await self.unload_ai_models()
             return {"ok": True, **result, "installing": False, "percent": 100, "install_error": ""}
         except (OSError, ValueError) as exc:
             status = yolox_model_status(self.data_dir)
@@ -2495,7 +2559,6 @@ class Plugin:
                     and not vertical_escalate
                     and with_layout
                     and self.config.get("auto_ocr_fallback", True)
-                    and self.config.get("enable_textspot_names", False)
                     and self.config.get("enable_yolox_speakers", False)
                 ):
                     from backend.speaker_workflow import should_skip_manga_fallback
@@ -2731,6 +2794,8 @@ class Plugin:
                 published = self._publish_latest_capture(image_path)
                 if "image_path" in result:
                     result["image_path"] = published
+                if result.get("raw_text"):
+                    self._record_dialogue_history(result["raw_text"])
                 self.latest_result = result
                 return result
             finally:
@@ -2794,13 +2859,29 @@ class Plugin:
         """Return the most recent analysis result."""
         return getattr(self, "latest_result", None) or {"raw_text": "", "words": []}
 
+    def _record_dialogue_history(self, raw_text: str):
+        text = (raw_text or "").strip()
+        if not text:
+            return
+        history = getattr(self, "dialogue_history", None)
+        if history is None:
+            history = []
+            self.dialogue_history = history
+        if not history or history[-1] != text:
+            history.append(text)
+            if len(history) > 5:
+                del history[:-5]
+
     @traced
     async def analyze_text(self, raw_text: str, image_path: str = "", chars=None, correct_ocr: bool = True) -> dict:
         raw_text = raw_text.strip()
         if not raw_text:
             return {"error": "No text detected. Try a smaller region or enter text manually."}
         if getattr(sys, "frozen", False):
-            return await self._worker_call("analyze_text", raw_text, image_path, None, correct_ocr)
+            payload = await self._worker_call("analyze_text", raw_text, image_path, None, correct_ocr)
+            if isinstance(payload, dict) and payload.get("raw_text"):
+                self._record_dialogue_history(payload["raw_text"])
+            return payload
 
         ocr_fixes = []
         soft_hints = []
@@ -2860,15 +2941,7 @@ class Plugin:
             results = engine.analyze(words, self.config.get("skip_particles", True))
 
         self._maybe_unload_idle_ai()
-
-        history = getattr(self, "dialogue_history", None)
-        if history is None:
-            history = []
-            self.dialogue_history = history
-        if not history or history[-1] != raw_text:
-            history.append(raw_text)
-            if len(history) > 5:
-                del history[:-5]
+        self._record_dialogue_history(raw_text)
 
         payload = {
             "raw_text": raw_text,

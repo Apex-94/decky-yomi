@@ -402,3 +402,67 @@ class SpeakerRecoveryTests(unittest.TestCase):
                 res = asyncio.run(p.capture_and_analyze(app_id="77"))
                 upd.assert_not_called()
                 self.assertNotIn("_pure_ui", res)
+
+    def test_vocr6_line_retry_degenerate_crop_and_yolox_decoupled_from_textspot(self):
+        import asyncio
+        from unittest.mock import AsyncMock, Mock
+        from PIL import Image
+        import main
+        from backend.speaker_ocr import read_name, retry_line
+
+        self.assertEqual(read_name(np.zeros((0, 20, 3), dtype=np.uint8), Path("unused.onnx")), "")
+        self.assertEqual(read_name(np.zeros((20, 0, 3), dtype=np.uint8), Path("unused.onnx")), "")
+
+        rgb = np.zeros((240, 800, 3), dtype=np.uint8)
+        chars_low = [
+            dict(char="「", conf=0.95, bbox=[100, 120, 120, 150]),
+            dict(char="こ", conf=0.95, bbox=[120, 120, 150, 150]),
+            dict(char="れ", conf=0.95, bbox=[150, 120, 180, 150]),
+            dict(char="て", conf=0.40, bbox=[180, 120, 210, 150]),
+            dict(char="」", conf=0.95, bbox=[450, 120, 480, 150]),
+        ]
+        with patch("backend.speaker_ocr.read_name", return_value="「これで大丈夫?」"):
+            text, status = retry_line(rgb, [100, 120, 480, 150], chars_low, "「これて大丈夫?」", "/tmp")
+            self.assertEqual(status, "retried")
+            self.assertEqual(text, "「これで大丈夫?」")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img_path = str(Path(tmp, "frame.png"))
+            Image.new("RGB", (800, 240)).save(img_path)
+            p = main.Plugin()
+            p.data_dir = tmp
+            p.config = dict(
+                ocr_mode="bottom_40",
+                enable_hud_filter=True,
+                enable_textspot_names=False,
+                enable_yolox_speakers=True,
+                enable_vocr6_retry=True,
+            )
+            fake_rows = [
+                dict(text="「これて大丈夫?」", bbox=[100, 120, 480, 150], chars=chars_low),
+                dict(text="しおり", bbox=[680, 200, 740, 222], chars=[dict(char="し", conf=0.95, bbox=[680, 200, 700, 222])]),
+            ]
+            dets_mixed = [(1, 0.85, (95, 115, 490, 155)), (2, 0.82, (675, 198, 745, 225))]
+            with patch.object(main, "meiki_ocr_engine", object()), \
+                 patch.object(main, "run_meiki_with_topk", return_value=fake_rows), \
+                 patch("backend.speaker_yolox.detect_regions", return_value=dets_mixed) as det_mock, \
+                 patch("backend.speaker_ocr.read_name", return_value="「これで大丈夫?」"):
+                det = p._run_meiki_detailed(img_path, "crop")
+                det_mock.assert_called_once()
+                self.assertEqual(det["text"], "「これで大丈夫?」")
+
+            # Parent records dialogue_history in capture_and_analyze; _WorkerRemoteError keeps worker alive.
+            p._capture_stable_frame = AsyncMock(return_value=img_path)
+            p._cleanup_file = Mock()
+            p._publish_latest_capture = Mock(return_value=img_path)
+            p._analyze_frame = AsyncMock(return_value=({"raw_text": "「テスト台詞」"}, [], 800, 240))
+            asyncio.run(p.capture_and_analyze(app_id="10"))
+            self.assertEqual(p.dialogue_history, ["「テスト台詞」"])
+
+            fake_proc = Mock(returncode=None)
+            p.engine_process = fake_proc
+            p._send_worker_request = AsyncMock(side_effect=main._WorkerRemoteError("bad input"))
+            with self.assertRaises(main._WorkerRemoteError):
+                asyncio.run(p._worker_call("analyze_text", "x"))
+            fake_proc.kill.assert_not_called()
+            self.assertIs(p.engine_process, fake_proc)
