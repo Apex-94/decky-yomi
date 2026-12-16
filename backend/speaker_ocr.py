@@ -65,6 +65,36 @@ def read_name(crop, path):
     return "".join(vocab[int(v)] for i, v in enumerate(best) if v and (not i or v != best[i-1]))
 
 
+def matching_read(rgb, box, data_dir, *pads):
+    """Return a VOCR6 reading only if every requested crop is distinct and agrees.
+
+    Scalar padding expands each edge by a fraction of line height. A (vertical,
+    horizontal) pair adds extra room for a clipped first or last character.
+    """
+    x, y, r, b = map(int, box)
+    height, width = rgb.shape[:2]
+    path = Path(data_dir, "models", "vocr6", MODEL)
+    seen = set()
+    label = ""
+    for pad in pads:
+        vertical, horizontal = pad if isinstance(pad, tuple) else (pad, pad)
+        px, py = round((b - y) * horizontal), round((b - y) * vertical)
+        rect = max(0, x - px), max(0, y - py), min(width, r + px), min(height, b + py)
+        left, top, right, bottom = rect
+        if rect in seen or left >= right or top >= bottom:
+            return ""
+        seen.add(rect)
+        try:
+            current = read_name(rgb[top:bottom, left:right], path).strip()
+        except Exception:
+            # The optional reader can fail to load or run on this device.
+            return ""
+        if not current or (label and label != current):
+            return ""
+        label = current
+    return label
+
+
 def needs_retry(chars, use_margin=False):
     if use_margin:
         margins = []
@@ -132,11 +162,16 @@ def clear_caches():
     _load.cache_clear()
 
 
-def verify_split_correction(rgb, bounds, chars, original, suggestion, data_dir):
+def verify_split_correction(rgb, bounds, chars, original, suggestion, data_dir, *, dets=()):
     """Verify an isolated nameplate without changing any dialogue row."""
     raw = "".join(c.get("char", "") for c in chars)
     if not original or raw.strip("・◆◇ ") != original or len(raw) != len(chars):
         return ""
+    if raw == original:
+        if dets and (label := _check_split_box(rgb, bounds, chars, original, data_dir, dets)):
+            return label
+        if len(original) >= 3 and (label := _strip_button_pair(rgb, bounds, chars, data_dir)):
+            return label
     if suggestion:
         start = raw.index(original)
         target = _verify_suggestion(rgb, bounds, chars[start:start + len(original)],
@@ -149,6 +184,85 @@ def verify_split_correction(rgb, bounds, chars, original, suggestion, data_dir):
         return ""
     return (_refine_kana_split(rgb, bounds, chars, original, data_dir)
             or _recover_colored_label(rgb, bounds, chars, original, data_dir))
+
+
+def _check_split_box(rgb, bounds, chars, name, data_dir, dets):
+    """Check segmentation against a single overlapping Speaker Lite detection."""
+    from backend.speaker_candidates import _overlap
+
+    anchors = [b for k, score, b in dets if k == 0 and score >= .8 and _overlap(b, bounds) >= .5]
+    if len(anchors) != 1:
+        return ""
+    box = anchors[0]
+    x, y, r, b = bounds
+    low = min(float(c.get("conf", 1)) for c in chars)
+    if len(name) == 1 or (len(name) == 2 and r - x < 1.4 * (b - y)):
+        # A single complex character can be segmented into its two radicals.
+        if low < .75 and re.fullmatch("[一-龯]{1,2}", name):
+            label = matching_read(rgb, bounds, data_dir, .2, .3)
+            if (label != name and re.fullmatch("[一-龯]", label)
+                    and matching_read(rgb, box, data_dir, .12, .2) == label):
+                return label
+    elif (re.fullmatch("[ァ-ヺー]{3,}", name) and float(chars[0].get("conf", 1)) < .75
+          and all(c.get("conf", 1) >= .8 for c in chars[1:])):
+        # A microphone pictogram can look like a kana. A genuine first
+        # character should still be present in the tight detector box.
+        if matching_read(rgb, box, data_dir, 0, .04) == name[1:]:
+            tail = (chars[1]["bbox"][0], y, r, b)
+            if matching_read(rgb, tail, data_dir, .08, .2) == name[1:]:
+                return name[1:]
+    elif box[3] - box[1] > 1.4 * (b - y) and low < .4:
+        # The first OCR line may contain only the bottom half of the ink.
+        label = matching_read(rgb, box, data_dir, 0, .12, .25)
+        if label != name and re.fullmatch("[ぁ-ゖァ-ヺ一-龯々ー・]{2,10}", label):
+            return label
+    elif re.search("[A-Za-z]", name) and re.search("[ぁ-ゖァ-ヺ一-龯]", name):
+        # Latin suffixes are outside the Japanese-only retry grammar.
+        if "&&" in name:
+            label = matching_read(rgb, box, data_dir, .12, .2)
+            if (re.fullmatch(r"[ぁ-ゖァ-ヺ一-龯々ー・]+[A-Z](?:&[A-Z]){2,}", label)
+                    and re.sub("&[A-Z]&", "&&", label, count=1) == name):
+                return label
+        elif "1" in name:
+            label = matching_read(rgb, bounds, data_dir, 0, .04, .12)
+            if (label != name and label.replace("I", "1") == name and len(label) == len(chars)
+                    and all(a == v or v in dict(c.get("top_k") or ()) for a, v, c in zip(name, label, chars))):
+                return label
+    return ""
+
+
+def _strip_button_pair(rgb, bounds, chars, data_dir):
+    """Two adjacent outlined square buttons are sometimes decoded as kanji."""
+    import cv2
+    import numpy as np
+
+    x, y, r, b = bounds
+    h = b - y
+    if h < 14 or r - x < h * 3 or not 0 <= x < r <= rgb.shape[1] or not 0 <= y < b <= rgb.shape[0]:
+        return ""
+    # Locate a pair of smaller, aligned square borders before the actual text.
+    mask = (np.min(rgb[y:b, x:min(r, x + 3 * h)], axis=2) > 160).astype(np.uint8)
+    icons = []
+    for left, top, w, height, area in cv2.connectedComponentsWithStats(mask)[2][1:].tolist():
+        if not (.5 * h <= w <= .85 * h and abs(w - height) <= 2 and area < .6 * w * height):
+            continue
+        patch = mask[top:top + height, left:left + w]
+        if min(patch[0].mean(), patch[-1].mean(), patch[:, 0].mean(), patch[:, -1].mean()) >= .8:
+            icons.append((left, top, w))
+    if len(icons) != 2:
+        return ""
+    (left, top, w), (later, ty, size) = sorted(icons)
+    if left > .35 * h or abs(top - ty) > .15 * h or abs(w - size) > 2 or not w < later - left < 2 * w:
+        return ""
+    suffix = [c for c in chars if c.get("bbox") and c["bbox"][0] >= x + later + size]
+    if not 2 <= len(suffix) < len(chars):
+        return ""
+    tail = suffix[0]["bbox"][0], y, r, b
+    label = matching_read(rgb, tail, data_dir, .12, .2)
+    if (len(label) == len(suffix) and re.fullmatch("[ぁ-ゖァ-ヺ一-龯々ー・]+", label)
+            and all(c["char"] == v or v in dict(c.get("top_k") or ()) for c, v in zip(suffix, label))):
+        return label
+    return ""
 
 
 def _recover_colored_label(rgb, bounds, chars, original, data_dir):
@@ -218,6 +332,25 @@ def _verify_suggestion(rgb, bounds, chars, original, suggestion, data_dir, start
         target = original[1:-1]
         x, r = chars[1]["bbox"][0], chars[-2]["bbox"][2]
         pads = (0., .08)
+    elif len(suggestion) == len(original):
+        # A long-vowel bar at the start of an all-kanji reading can
+        # be the same stroke as the original numeral.
+        bar = original.startswith("一") and re.fullmatch("ー[一-龯]+", suggestion)
+        if bar:
+            suggestion = "一" + suggestion[1:]
+        changed = [i for i, c in enumerate(original) if c != suggestion[i]]
+        if len(changed) != 1:
+            return ""
+        i = changed[0]
+        support = dict(chars[i].get("top_k") or ()).get(suggestion[i], 0)
+        # Two readers must agree on all other positions. Allow an uncertain
+        # kanji or a close alternate, even if it was the third choice.
+        close = support and conf[i] < .8 and conf[i] - float(support) < .2
+        kana = re.fullmatch("[ァ-ヺ]{2}", original[i] + suggestion[i])
+        if not (conf[i] < .50 or close or (conf[i] < .6 and kana)):
+            return ""
+        target = suggestion
+        pads = (.25 if bar else .08 if conf[i] >= .50 else .20, .30)
     else:
         i = conf.index(min(conf))
         if conf[i] >= .50 or min(conf[:i] + conf[i+1:]) < .60:
@@ -230,14 +363,8 @@ def _verify_suggestion(rgb, bounds, chars, original, suggestion, data_dir, start
                          and right > chars[i+1]["bbox"][0])
             ornament = (i == len(chars)-1 and conf[i] < .35 and
                         (start > 0 or right-left < .8 * (b-y)))
-            if duplicate or ornament:
-                target = suggestion
-        elif (len(suggestion) == len(original) and original[:i] == suggestion[:i]
-              and original[i+1:] == suggestion[i+1:]):
-            choices = chars[i].get("top_k") or []
-            if ((len(choices) >= 2 and choices[1][0] == suggestion[i]
-                    and float(choices[0][1]) - float(choices[1][1]) < .20)
-                    or conf[i] < .35):
+            separator = 0 < i < len(chars)-1 and original[i] == "・" and conf[i] < .2
+            if duplicate or ornament or separator:
                 target = suggestion
         pads = (.20, .30)
     min_len = 1 if len(original) == 1 else 2
@@ -303,7 +430,11 @@ def _refine_kana_split(rgb, bounds, chars, original, data_dir):
             and v != original[i] and re.fullmatch("[ァ-ヺ]", v)}
         for i, c in enumerate(chars) if float(c.get("conf", 1)) < .80 and re.fullmatch("[ァ-ヺ]", original[i])
     }
-    weak = [i for i, opts in alternatives.items() if opts and float(chars[i]["conf"]) < .70]
+    weak = [
+        i for i, opts in alternatives.items()
+        if opts and (float(chars[i]["conf"]) < .70
+                     or any(v in opts and float(p) >= .4 for v, p in chars[i]["top_k"]))
+    ]
     if not weak:
         return ""
     path = Path(data_dir, "models", "vocr6", MODEL)

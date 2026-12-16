@@ -162,6 +162,10 @@ def _has_dialogue_sentence(rows):
     return False
 
 
+def _is_resource_grid(rows):
+    return len(rows) >= 8 and sum(bool(re.search(r"\d+/\d+", text)) for _, text, _ in rows) >= 2
+
+
 def _looks_like_menu_or_status(rows):
     texts = [t.strip() for _, t, _ in rows if t.strip()]
     if not texts:
@@ -356,7 +360,7 @@ def suggest_name(rgb, original, bounds, data_dir, *, hybrid=False, yolox=False,
             return "", "empty"
         # Party and inventory screens often have a quoted message over several
         # health/resource counters. The quotation alone cannot establish a name.
-        if len(rows) >= 8 and sum(bool(re.search(r"\d+/\d+", text)) for _, text, _ in rows) >= 2:
+        if _is_resource_grid(rows):
             return "", "abstained"
         readings = {}
 

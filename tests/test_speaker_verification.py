@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image
 
 import main
-from backend import speaker_yolox
+from backend import speaker_ocr, speaker_yolox
 from backend.speaker_candidates import _verify_mixed_script
 from backend.speaker_ocr import deskew, stroke_angle, verify_split_correction
 
@@ -203,3 +203,68 @@ class SpeakerPipelineTests(unittest.TestCase):
         self.assertEqual(details["speaker_candidate"], "ミサキ")
         self.assertIsNone(details["speaker_candidate_box"])
         self.assertEqual(details["detector_status"], "rescored_suggested")
+
+
+class SpeakerLabelReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.rgb = np.zeros((240, 640, 3), dtype=np.uint8)
+        self.bounds = main.Plugin._result_box_bounds
+
+    @staticmethod
+    def row(text, x, y, w=24, conf=0.95):
+        return dict(text=text, chars=[
+            dict(char=c, conf=conf, bbox=[x + i * w, y, x + (i + 1) * w, y + 24])
+            for i, c in enumerate(text)
+        ])
+
+    def test_matching_read_requires_distinct_crops_and_agreement(self):
+        with patch("backend.speaker_ocr.read_name", side_effect=["ミサキ", "ミサキ"]):
+            self.assertEqual(speaker_ocr.matching_read(self.rgb, [50, 50, 120, 80], ".", 0, 0.2), "ミサキ")
+        with patch("backend.speaker_ocr.read_name", side_effect=["ミサキ", "ミサ"]):
+            self.assertEqual(speaker_ocr.matching_read(self.rgb, [50, 50, 120, 80], ".", 0, 0.2), "")
+        # A 0px box cannot produce distinct 0 and 0.01 crops.
+        with patch("backend.speaker_ocr.read_name", return_value="ミサキ") as read:
+            self.assertEqual(speaker_ocr.matching_read(self.rgb, [50, 50, 60, 60], ".", 0, 0.01), "")
+            read.assert_called_once()
+
+    def test_split_box_recovers_single_kanji_from_two_radicals(self):
+        chars = [dict(char="木", conf=0.45, bbox=[50, 50, 64, 74]),
+                 dict(char="寸", conf=0.50, bbox=[64, 50, 78, 74])]
+        dets = [(0, 0.90, [48, 48, 80, 76])]
+        with patch("backend.speaker_ocr.read_name", return_value="村"):
+            self.assertEqual(
+                speaker_ocr.verify_split_correction(self.rgb, [50, 50, 78, 74], chars, "木寸", "", ".", dets=dets),
+                "村",
+            )
+        with patch("backend.speaker_ocr.read_name", side_effect=["村", "付"]):
+            self.assertEqual(
+                speaker_ocr.verify_split_correction(self.rgb, [50, 50, 78, 74], chars, "木寸", "", ".", dets=dets),
+                "",
+            )
+
+    def test_review_label_handles_anonymous_menus_and_inline_names(self):
+        from backend.speaker_labels import review_label
+
+        q_row = self.row("???", 50, 40)
+        d_row = self.row("「こんにちは」", 50, 90)
+        dets = [(0, 0.85, [48, 38, 124, 66]), (1, 0.90, [48, 88, 220, 116])]
+        self.assertEqual(
+            review_label(self.rgb, [q_row, d_row], self.bounds, dets, ".", "", "abstained", []),
+            ("???", "anonymous", []),
+        )
+
+        # Two aligned verb rows without quotes or speaker support should be vetoed as a menu.
+        m1 = self.row("すすむ", 50, 40)
+        m2 = self.row("もどる", 50, 90)
+        self.assertEqual(
+            review_label(self.rgb, [m1, m2], self.bounds, [(1, 0.80, [48, 88, 124, 116])], ".", "すすむ", "suggested", [[50, 40, 122, 64]]),
+            ("", "abstained", []),
+        )
+
+        # Inline bracketed speaker before dialogue is promoted as display-only inline_suggested.
+        inline_row = self.row("【ミサキ】「おはよう」", 50, 90)
+        inline_dets = [(1, 0.90, [48, 88, 320, 116])]
+        self.assertEqual(
+            review_label(self.rgb, [inline_row], self.bounds, inline_dets, ".", "", "abstained", []),
+            ("ミサキ", "inline_suggested", []),
+        )

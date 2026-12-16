@@ -653,6 +653,20 @@ def detect_speaker(
                 score, box = rank(proposals, model)[0]
                 if score >= model["threshold"] and (name := confirm(box)):
                     return name, "rescored_suggested"
+                # A lone kanji often disappears from the unpadded crop.
+                # Require a compact, high-ranked proposal above a quotation,
+                # four distinct agreeing views and no overlapping UI or text.
+                x, y, r, b = box
+                h = b - y
+                if (score >= max(.75, model["threshold"]) and h >= 16 and r - x <= 1.6 * h
+                        and any(t.startswith(("「", "『")) and 0 < d[1] - b <= 3 * h
+                                and abs(d[0] - x) <= 3 * h for d, t in m_dlg)
+                        and not any(_overlap(box, other) >= .25 for _, other in dlgs + uis)
+                        and not any(_overlap(box, rect) >= .2 for rect, _, _ in rows)):
+                    from backend.speaker_ocr import matching_read
+                    label = matching_read(rgb, box, data_dir, .06, .12, .20, .30)
+                    if re.fullmatch("[一-龯]", label):
+                        return label, "rescored_suggested"
         except FileNotFoundError:
             return "", "missing"
         except Exception:
