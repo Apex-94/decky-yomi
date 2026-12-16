@@ -2219,13 +2219,16 @@ class Plugin:
                     chars = chars[:len(speaker)]
                 speaker_box = self._result_box_bounds({"chars": chars})
                 if self.config.get("enable_vocr6_retry") and speaker_box:
-                    if hybrid:
+                    # A wide margin can still hide a low absolute confidence.
+                    if hybrid and not (yolox and any(float(c.get("conf", 1)) < .5 for c in chars)):
                         suggestion, retry = retry_name(rgb, speaker_box, chars, speaker, self.data_dir,
                                                        use_margin=True)
                     else:
                         suggestion, retry = retry_name(rgb, speaker_box, chars, speaker, self.data_dir)
                     if yolox and len(body) < len(results) and retry in ("confident", "suggested", "rejected"):
-                        corrected = verify_split_correction(rgb, speaker_box, chars, speaker, suggestion, self.data_dir)
+                        corrected = verify_split_correction(
+                            rgb, speaker_box, chars, speaker, suggestion, self.data_dir, dets=yolox_dets or (),
+                        )
                         if corrected:
                             speaker, suggestion, retry = corrected, speaker, "refined"
                 results = body
@@ -2264,6 +2267,12 @@ class Plugin:
                         confirmed_names=clean_names or None,
                         box_out=cboxes,
                     )
+                if yolox and sub_dets and detector not in ("missing", "unavailable"):
+                    from backend.speaker_labels import review_label
+                    candidate, detector, cboxes = review_label(
+                        sub_rgb, sub_rows, self._result_box_bounds, sub_dets, self.data_dir,
+                        candidate, detector, cboxes,
+                    )
                 if candidate and cboxes:
                     bx0, by0, bx1, by1 = cboxes[0]
                     candidate_box = [bx0, by0 + sub_y0, bx1, by1 + sub_y0]
@@ -2275,7 +2284,7 @@ class Plugin:
                         results,
                         self._result_box_bounds,
                         speaker=speaker,
-                        candidate=candidate,
+                        candidate=candidate if candidate_box else "",
                         candidate_box=candidate_box,
                         dets=yolox_dets or [],
                         enable_hud_filter=self.config.get("enable_hud_filter", True),
