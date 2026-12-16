@@ -2148,6 +2148,7 @@ class Plugin:
         candidate, candidate_box, detector, detector_ms = "", None, "off", 0
         cached_spk = self._normalize_speaker_roi(speaker_roi)
         sub_rgb, sub_rows, sub_spk, sub_y0, sub_dets = rgb, original_rows, cached_spk, 0, []
+        sub_proposals = None
         if yolox and results and not is_vertical_layout(results):
             started = time.perf_counter()
             if with_layout != "crop":
@@ -2157,12 +2158,18 @@ class Plugin:
             try:
                 from backend.speaker_workflow import filter_yolox_ui_rows, shift_dets
                 from backend.speaker_yolox import detect_regions, detector_path
-                sub_dets = detect_regions(sub_rgb[:, :, ::-1], detector_path(self.data_dir), conf=0.20)
+                # Keep weak anchors from the same pass for fallback scoring.
+                quoted = [box for row in sub_rows
+                          if (row.get("text") or "").lstrip().startswith(("「", "『"))
+                          and (box := self._result_box_bounds(row))]
+                sub_proposals = []
+                sub_dets = detect_regions(sub_rgb[:, :, ::-1], detector_path(self.data_dir),
+                                          proposals_out=sub_proposals, quoted_boxes=quoted)
                 yolox_dets = shift_dets(sub_dets, sub_y0) if sub_dets else []
                 if self.config.get("enable_hud_filter", True) and yolox_dets:
                     results, pure_ui = filter_yolox_ui_rows(results, self._result_box_bounds, yolox_dets)
             except (FileNotFoundError, OSError, RuntimeError, ValueError):
-                sub_dets, yolox_dets = [], []
+                sub_dets, yolox_dets, sub_proposals = [], [], None
             detector_ms = round(1000 * (time.perf_counter() - started), 2)
 
         # In auto-detect mode on fullscreen captures, focus on the clustered dialogue region
@@ -2217,7 +2224,7 @@ class Plugin:
                                                        use_margin=True)
                     else:
                         suggestion, retry = retry_name(rgb, speaker_box, chars, speaker, self.data_dir)
-                    if yolox and suggestion and len(body) < len(results):
+                    if yolox and len(body) < len(results) and retry in ("confident", "suggested", "rejected"):
                         corrected = verify_split_correction(rgb, speaker_box, chars, speaker, suggestion, self.data_dir)
                         if corrected:
                             speaker, suggestion, retry = corrected, speaker, "refined"
@@ -2238,7 +2245,7 @@ class Plugin:
                             self.data_dir, hybrid=hybrid, yolox=True,
                             cached_speaker_roi=sub_spk,
                             confirmed_names=clean_names or None,
-                            box_out=cboxes, dets_out=sub_dets,
+                            box_out=cboxes, dets_out=sub_dets, proposals=sub_proposals,
                         )
                     elif sub_dets:
                         from backend.speaker_yolox import detect_speaker
@@ -2247,7 +2254,7 @@ class Plugin:
                             self.data_dir,
                             cached_speaker_roi=sub_spk,
                             confirmed_names=clean_names or None,
-                            box_out=cboxes, dets_out=sub_dets,
+                            box_out=cboxes, dets_out=sub_dets, proposals=sub_proposals,
                         )
                 else:
                     candidate, detector = suggest_name(

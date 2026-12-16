@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import unicodedata
 from functools import lru_cache
 from pathlib import Path
 
@@ -132,15 +133,74 @@ def clear_caches():
 
 
 def verify_split_correction(rgb, bounds, chars, original, suggestion, data_dir):
-    """Require a specific segmentation error or close runner-up and fresh crop agreement."""
-    if not suggestion or not original:
-        return ""
-    # split_nameplate removes edge markers before exposing the name.
+    """Verify an isolated nameplate without changing any dialogue row."""
     raw = "".join(c.get("char", "") for c in chars)
-    if raw.strip("・◆◇ ") != original or len(raw) != len(chars):
+    if not original or raw.strip("・◆◇ ") != original or len(raw) != len(chars):
         return ""
-    start = raw.index(original)
-    chars = chars[start:start + len(original)]
+    if suggestion:
+        start = raw.index(original)
+        target = _verify_suggestion(rgb, bounds, chars[start:start + len(original)],
+                                    original, suggestion, data_dir, start)
+        if target:
+            return target
+    # A confident first pass can still misread an ornament or rotated glyph.
+    # Only use character positions when they cover the complete crop.
+    if raw != original:
+        return ""
+    return (_refine_kana_split(rgb, bounds, chars, original, data_dir)
+            or _recover_colored_label(rgb, bounds, chars, original, data_dir))
+
+
+def _recover_colored_label(rgb, bounds, chars, original, data_dir):
+    """Check whether a nameplate rule in a blank gap was read as a horizontal stroke."""
+    marks = [i for i in range(1, len(original) - 1) if original[i] in "一ー"]
+    if len(marks) != 1 or not re.fullmatch(r"[ぁ-ゖァ-ヺ一-龯々ー・]{3,12}", original):
+        return ""
+    import numpy as np
+
+    i = marks[0]
+    x, y, r, b = bounds
+    if b - y < 12 or not (0 <= x < r <= rgb.shape[1] and 0 <= y < b <= rgb.shape[0]):
+        return ""
+    crop = rgb[y:b, x:r]
+    colors = []
+    for j in (i - 1, i, i + 1):
+        if not chars[j].get("bbox"):
+            return ""
+        left, _, end, _ = chars[j]["bbox"]
+        if not x <= left < end <= r or end - left < .5 * (b - y):
+            return ""
+        patch = crop[:, left-x:end-x]
+        # Saturated ink must be common to both flanks and absent in the gap.
+        mask = np.ptp(patch, axis=2) >= 128
+        if j == i:
+            if mask.mean() > .005:
+                return ""
+        else:
+            if mask.mean() < .10:
+                return ""
+            colors.append(np.median(patch[mask], axis=0))
+    if np.max(np.abs(colors[0] - colors[1])) > 32:
+        return ""
+    # Verify both with the ink isolated and in a wider unmodified crop.
+    # A real 一 or ー in another color can survive the second read.
+    color = np.mean(colors, axis=0)
+    contrast = (255 - np.max(np.abs(crop - color), axis=2)).astype(np.uint8)
+    pad = round(.20 * (b - y))
+    padded = rgb[max(0, y-pad):b+pad, max(0, x-pad):r+pad]
+    target = original[:i] + original[i+1:]
+    model = Path(data_dir, "models", "vocr6", MODEL)
+    try:
+        if (read_name(np.repeat(contrast[:, :, None], 3, axis=2), model) == target
+                and read_name(padded, model) == target):
+            return target
+    except Exception:
+        return ""
+    return ""
+
+
+def _verify_suggestion(rgb, bounds, chars, original, suggestion, data_dir, start):
+    """Require a specific segmentation error or close runner-up and fresh crop agreement."""
     conf = [float(c.get("conf", 1)) for c in chars]
     x, y, r, b = bounds
     target = ""
@@ -199,6 +259,96 @@ def verify_split_correction(rgb, bounds, chars, original, suggestion, data_dir):
     except Exception:
         return ""
     return target
+
+
+def stroke_angle(crop):
+    """Estimate tilt by pooling horizontal and vertical stroke edges modulo 90°."""
+    import cv2
+    import numpy as np
+
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1)
+    magnitude, direction = cv2.cartToPolar(gx, gy)
+    weight = magnitude ** 2
+    # Four times the angle puts perpendicular edges in the same direction.
+    # The magnitude of the mean is small when the strokes disagree.
+    moment = np.sum(weight * np.exp(4j * direction)) / max(1., weight.sum())
+    return float(np.rad2deg(np.angle(moment)) / 4), float(abs(moment))
+
+
+def deskew(crop, angle):
+    """Rotate the label into the reader's horizontal frame."""
+    import cv2
+
+    h, w = crop.shape[:2]
+    transform = cv2.getRotationMatrix2D((w // 2, h // 2), angle, 1)
+    return cv2.warpAffine(crop, transform, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+
+
+_FULL_SIZE_KANA = str.maketrans("ァィゥェォッャュョヮヵヶ", "アイウエオツヤユヨワカケ")
+
+
+def _base_kana(kana):
+    return unicodedata.normalize("NFD", kana)[0].translate(_FULL_SIZE_KANA)
+
+
+def _refine_kana_split(rgb, bounds, chars, original, data_dir):
+    """Check ambiguous kana on an already separated label, using at most two reads."""
+    if not re.fullmatch(r"[ァ-ヺー・]{2,12}", original):
+        return ""
+    # Only allow substitutions already supported by this frame's recognition head.
+    alternatives = {
+        i: {v for v, p in c.get("top_k") or () if float(p) >= .10
+            and v != original[i] and re.fullmatch("[ァ-ヺ]", v)}
+        for i, c in enumerate(chars) if float(c.get("conf", 1)) < .80 and re.fullmatch("[ァ-ヺ]", original[i])
+    }
+    weak = [i for i, opts in alternatives.items() if opts and float(chars[i]["conf"]) < .70]
+    if not weak:
+        return ""
+    path = Path(data_dir, "models", "vocr6", MODEL)
+
+    def crop(box, ratio):
+        x, y, r, b = box
+        p = round((b-y) * ratio)
+        return rgb[max(0, y-p):b+p, max(0, x-p):r+p]
+
+    try:
+        # Decorative fonts can rotate one glyph independently from the line.
+        for i in weak:
+            box = chars[i].get("bbox")
+            if not box or box[3] - box[1] < 16:
+                continue
+            tight = crop(box, .10)
+            angle, strength = stroke_angle(tight)
+            if not (12 <= abs(angle) <= 32 and strength >= .30):
+                continue
+            wide = crop(box, .20)
+            if tight.shape == wide.shape:
+                return ""
+            glyph = read_name(deskew(tight, angle), path)
+            if glyph in alternatives[i] and read_name(deskew(wide, angle), path) == glyph:
+                return original[:i] + glyph + original[i+1:]
+            return ""
+
+        # A tight line crop preserves small kana and voicing marks that disappear
+        # on downsampling. Allow no other changes, even when both reads agree.
+        if not any(_base_kana(v) == _base_kana(original[i]) for i in weak for v in alternatives[i]):
+            return ""
+        tight, wide = crop(bounds, .04), crop(bounds, .08)
+        if tight.shape == wide.shape:
+            return ""
+        label = read_name(tight, path)
+        if len(label) != len(original) or label == original:
+            return ""
+        changed = [i for i, v in enumerate(label) if v != original[i]]
+        if (len(changed) > 2 or not any(i in weak for i in changed)
+                or any(label[i] not in alternatives.get(i, ()) or _base_kana(label[i]) != _base_kana(original[i])
+                       for i in changed)):
+            return ""
+        return label if read_name(wide, path) == label else ""
+    except Exception:
+        return ""
 
 
 def install_reader(data_dir, asset=MODEL):

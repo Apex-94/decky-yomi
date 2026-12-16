@@ -308,8 +308,44 @@ def rank_names(proposals, rows, read, box_out=None):
     return best[0]
 
 
+def _verify_mixed_script(name, box, original, bounds, rgb, path):
+    """Resolve a doubtful Latin glyph between Japanese characters in a proposed label."""
+    if not re.fullmatch(r"[ぁ-ゖァ-ヺ一-龯々ー・]{3,12}", name):
+        return name
+    for row in original:
+        chars = row.get("chars") or ()
+        if (len(chars) != len(name) or row.get("is_vertical")
+                or not (rect := bounds(row)) or _overlap(rect, box) < .5):
+            continue
+        for i, ch in enumerate(chars[1:-1], 1):
+            choices = ch.get("top_k") or ()
+            if (float(ch.get("conf", 1)) >= .40 or not re.fullmatch("[A-Za-z]", ch.get("char", ""))
+                    or chars[i-1].get("char") != name[i-1] or chars[i+1].get("char") != name[i+1]):
+                continue
+            kanji = [v for v, _ in choices if re.fullmatch("[一-龯]", v)]
+            if name[i] not in kanji[1:]:
+                continue
+            # The line reader selected a lower-ranked kanji. Prefer Meiki's first
+            # kanji only when natural and binarized versions of the padded line agree.
+            target = name[:i] + kanji[0] + name[i+1:]
+            x, y, r, b = box
+            pad = max(1, round(.04 * (b - y)))
+            crop = rgb[max(0, y-pad):b+pad, max(0, x-pad):r+pad]
+            try:
+                import cv2
+                if read_name(crop, path) != target:
+                    return name
+                gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+                _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+                return target if read_name(cv2.cvtColor(mask, cv2.COLOR_GRAY2RGB), path) == target else name
+            except Exception:
+                return name
+    return name
+
+
 def suggest_name(rgb, original, bounds, data_dir, *, hybrid=False, yolox=False,
-                 cached_speaker_roi=None, confirmed_names=None, box_out=None, dets_out=None):
+                 cached_speaker_roi=None, confirmed_names=None, box_out=None, dets_out=None,
+                 proposals=None):
     """Use original pre-filter text for comparison, including Latin-script names."""
     folder = Path(data_dir, "models", "vocr6")
     try:
@@ -339,11 +375,14 @@ def suggest_name(rgb, original, bounds, data_dir, *, hybrid=False, yolox=False,
                 return detect_speaker(rgb, original, bounds, data_dir, read_fn=read,
                                       cached_speaker_roi=cached_speaker_roi,
                                       confirmed_names=confirmed_names, box_out=box_out,
-                                      dets_out=dets_out)
+                                      dets_out=dets_out, proposals=proposals)
             return "", "abstained"
         regions = name_regions(rgb, folder / SPOTTER)
 
-        name = rank_names(regions, rows, read, box_out=box_out)
+        boxes = box_out if box_out is not None else []
+        name = rank_names(regions, rows, read, box_out=boxes)
+        if name and yolox and boxes:
+            name = _verify_mixed_script(name, boxes[-1], original, bounds, rgb, folder / MODEL)
         if not name:
             name = _inline_or_beside_candidate(rows, box_out=box_out)
         if not name and hybrid:
@@ -364,7 +403,7 @@ def suggest_name(rgb, original, bounds, data_dir, *, hybrid=False, yolox=False,
             return detect_speaker(rgb, original, bounds, data_dir, read_fn=read,
                                   cached_speaker_roi=cached_speaker_roi,
                                   confirmed_names=confirmed_names, box_out=box_out,
-                                  dets_out=dets_out)
+                                  dets_out=dets_out, proposals=proposals)
         if name and confirmed_names:
             from backend.speaker_yolox import _match_confirmed_name
             m_conf = max((c for rect, t, c in rows if t.strip() == name or (box_out and _overlap(box_out[0], rect) >= 0.3)), default=0.0)
@@ -380,7 +419,7 @@ def suggest_name(rgb, original, bounds, data_dir, *, hybrid=False, yolox=False,
             return detect_speaker(rgb, original, bounds, data_dir,
                                   cached_speaker_roi=cached_speaker_roi,
                                   confirmed_names=confirmed_names, box_out=box_out,
-                                  dets_out=dets_out)
+                                  dets_out=dets_out, proposals=proposals)
         return name, "suggested" if name else "missing"
     except Exception:
         return "", "unavailable"

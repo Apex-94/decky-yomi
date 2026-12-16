@@ -3,14 +3,18 @@ from collections import Counter
 import hashlib
 from functools import lru_cache
 from pathlib import Path
+import re
 import tempfile
+import unicodedata
 import urllib.request
 
 import numpy as np
 
-from backend.speaker_candidates import _is_dialogue_text, _label, _looks_like_menu_or_status, _overlap
+from backend.speaker_candidates import (
+    _is_backlog_screen, _is_dialogue_text, _label, _looks_like_menu_or_status, _overlap,
+)
 from backend.speaker_classifier import norm
-from backend.speaker_ocr import MODEL, read_name
+from backend.speaker_ocr import MODEL, deskew, read_name, stroke_angle
 
 YOLOX_V3_MODEL = "yolox_nano_960x256_lite.onnx"
 YOLOX_MODEL = "yolox_nano_960x256_v5_lite.onnx"
@@ -480,6 +484,81 @@ def _recover_drop_cap(rgb, box, name, original_rows, bounds, read):
     return name
 
 
+def _read_footer(rgb, rows, spks, dlgs, uis, data_dir, box_out):
+    """A sloped name strip may trail the dialogue instead of preceding it."""
+    import cv2
+
+    # Ignore UI detections. Require a wide dialogue line found by both engines.
+    anchors = [db for score, db in dlgs if score >= .65 and
+               any(_is_dialogue_text(t) and _overlap(db, rb) >= .5 for rb, t, _ in rows)]
+    if not anchors or _is_backlog_screen(rows):
+        return ""
+    labels = []
+    for box, text, _ in rows:
+        x, y, r, b = box
+        h = b - y
+        if not (0 <= x < r <= rgb.shape[1] and 0 <= y < b <= rgb.shape[0]):
+            continue
+        if h < 12 or not 3 * h <= r - x <= 14 * h or len(re.findall("[ァ-ヺ]", text)) < 2:
+            continue
+        if (text.startswith(("「", "『")) or any(_overlap(box, ui) >= .25 for _, ui in uis)
+                or any(_overlap(box, db) >= .25 for _, db in dlgs)):
+            continue
+        if any(0 <= y - bottom <= 3 * h and x >= end - h and end - left >= 2 * (r - x)
+               for left, _, end, bottom in anchors):
+            labels.append((box, text))
+    if len(labels) != 1:
+        return ""
+
+    box, text = labels[0]
+    x, y, r, b = box
+    h = b - y
+    angle, strength = stroke_angle(rgb[y:b, x:r])
+    if strength < .5 or not 2 <= abs(angle) <= 15:
+        return ""
+    # Fit to the ink after rotation, excluding the edges of the strip.
+    p = h // 2
+    if p > y:
+        return ""
+    patch = deskew(rgb[y-p:b+p, max(0, x-p):r+p], round(angle))
+    strip = patch[p-h//10:p+h+h//10]
+    gray = cv2.cvtColor(strip, cv2.COLOR_RGB2GRAY)
+    if gray.std() < 70:
+        return ""
+    if np.median(gray) < 128:
+        gray = 255 - gray
+        strip = 255 - strip
+    left, top, width, height = cv2.boundingRect((gray < 128).astype(np.uint8))
+    if not .5 * h <= height <= h or not .8 * (r - x) <= width <= 1.2 * (r - x):
+        return ""
+    ink = strip[top:top+height, left:left+width]
+    path = Path(data_dir, "models", "vocr6", MODEL)
+
+    def view(pixels, ratio):
+        pad = round(ratio * height)
+        crop = cv2.copyMakeBorder(pixels, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+        # A detached voicing mark can decode twice, once as a quote.
+        raw = unicodedata.normalize("NFD", read_name(crop, path))
+        cleaned = re.sub(r'(?<=\u3099)["“”]', '', raw)
+        return _label(unicodedata.normalize("NFC", cleaned))
+
+    name = view(ink, .25)
+    if not re.fullmatch(r"[ァ-ヺー・]{3,12}", name):
+        return ""
+    # Without a matching detector box, require a shared run of characters
+    # from the original row as independent support for the new reading.
+    if not (any(_overlap(box, spk) >= .5 for _, spk in spks)
+            or any(name[i:i+3] in text for i in range(len(name) - 2))):
+        return ""
+    # Require agreement after changing both the character aspect ratio and padding.
+    wide = cv2.resize(ink, (round(1.2 * width), height))
+    if view(wide, .35) != name:
+        return ""
+    if box_out is not None:
+        box_out.append(list(box))
+    return name
+
+
 def detect_speaker(
     rgb: np.ndarray,
     original_rows: list,
@@ -492,6 +571,7 @@ def detect_speaker(
     quality_model: dict | None = None,
     box_out: list | None = None,
     dets_out: list | None = None,
+    proposals: list | None = None,
     spk_th: float = 0.35,
     dlg_th: float = 0.25,
 ) -> tuple[str, str]:
@@ -541,9 +621,9 @@ def detect_speaker(
     dets = list(dets_out) if dets_out else []
     yolox_status = "ok"
     safe_dialogue = bool(m_dlg) and not _looks_like_menu_or_status(rows)
-    has_precomputed_spks = any(c == 0 and s >= spk_th for c, s, _ in dets)
-    proposals = [] if (safe_dialogue and not has_precomputed_spks) else None
-    if not dets:
+    # An empty list means inference already ran and found no weak anchors.
+    if not dets and proposals is None:
+        proposals = [] if safe_dialogue else None
         try:
             quoted_boxes = [box for box, text in m_dlg if text.startswith(("「", "『"))]
             dets = detect_regions(bgr, yolox_path, conf=0.20, proposals_out=proposals, quoted_boxes=quoted_boxes)
@@ -580,7 +660,7 @@ def detect_speaker(
 
     if yolox_status != "ok":
         return "", yolox_status
-    if not spks or (not dlgs and not m_dlg):
+    if not dlgs and not m_dlg:
         return "", "abstained"
     if uis and not dlgs and not has_quoted:
         return "", "abstained"
@@ -664,4 +744,12 @@ def detect_speaker(
         if box_out is not None and best_box is not None:
             box_out.append(best_box)
         return best_name, "yolox_suggested"
-    return "", "abstained"
+    if quality_model or not dlgs:
+        return "", "abstained"
+    try:
+        footer = _read_footer(rgb, rows, spks, dlgs, uis, data_dir, box_out)
+    except FileNotFoundError:
+        return "", "missing"
+    except Exception:
+        return "", "unavailable"
+    return (footer, "yolox_suggested") if footer else ("", "abstained")
