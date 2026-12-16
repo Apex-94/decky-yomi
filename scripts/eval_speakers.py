@@ -10,7 +10,7 @@ import time
 
 import cv2
 import numpy as np
-from benchmark_vocr6 import ROOT, MODELS, load_reader, normalize, overlap
+from benchmark_vocr6 import ROOT, MODELS, load_reader, normalize, overlap, verified
 
 sys.path.insert(0, str(ROOT))
 import main
@@ -83,20 +83,33 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("images", type=Path)
     parser.add_argument("--models", action="store_true", help="Enable VOCR6 and TextSpot8 shadow scoring")
+    parser.add_argument("--speaker-lite", action="store_true",
+                        help="Enable --models, the hybrid ranker and Speaker Lite v5 with an empty cache")
     parser.add_argument("--modes", nargs="+", default=["bottom_40", "auto", "bottom_30"])
     args = parser.parse_args()
     os.environ["HF_HUB_OFFLINE"] = "1"
     main.meiki_ocr_engine = MeikiOCR(provider="CPUExecutionProvider")
     frames = json.loads(Path(__file__).with_name("vocr6_crops.json").read_text())
-    spot = load_reader("spot") if args.models else None
+    use_models = args.models or args.speaker_lite
+    spot = load_reader("spot") if use_models else None
     with tempfile.TemporaryDirectory() as tmp:
         plugin = main.Plugin()
         plugin.data_dir = tmp
         plugin.config = json.loads((ROOT / "defaults/config.json").read_text())
-        plugin.config["enable_vocr6_retry"] = args.models
-        plugin.config["enable_textspot_names"] = args.models
-        if args.models:
+        plugin.config["enable_vocr6_retry"] = use_models
+        plugin.config["enable_textspot_names"] = use_models
+        if use_models:
             Path(tmp, "models").mkdir()
             Path(tmp, "models/vocr6").symlink_to(MODELS, target_is_directory=True)
+        if args.speaker_lite:
+            from backend.speaker_ocr import MODEL
+            from backend.speaker_yolox import YOLOX_MODEL, yolox_model_status
+
+            Path(tmp, "models/yolox").symlink_to(MODELS.parent / "yolox", target_is_directory=True)
+            if not yolox_model_status(tmp, YOLOX_MODEL)["verified"]:
+                parser.error(f"Missing or invalid model at {MODELS.parent / 'yolox' / YOLOX_MODEL}")
+            verified(MODEL)
+            plugin.config.update(enable_yolox_speakers=True, enable_hybrid_speakers=True,
+                                 enable_roi_cache=False)
         for mode in args.modes:
             evaluate(mode, frames, args.images, plugin, spot)
