@@ -954,6 +954,7 @@ class Plugin:
                 "--no-cache-dir",
                 "--upgrade",
                 "--require-hashes",
+                "--no-deps",
                 "-r",
                 req_path,
             ]
