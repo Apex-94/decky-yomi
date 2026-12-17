@@ -64,11 +64,47 @@ def name_regions(rgb, model):
 _PARTICLES = ("は", "が", "の", "に", "と", "を", "で", "も", "や", "へ")
 _STATUS_RE = re.compile(r"^\d+/\d+$|^Lv\.?\d+$|^\d+$", re.IGNORECASE)
 _BACKLOG_HEADERS = {"BACKLOG", "HISTORY", "LOG"}
-_VN_CONTROLS = {
+_VN_CONTROL_EXACT = {
     "load", "save", "q.load", "q.save", "skip", "auto", "menu", "config", "voice",
     "back", "log", "backlog", "history", "repeat", "title", "exit", "hide",
+    "data", "map", "next", "close", "open", "help", "about", "system", "return",
+    "continue", "start", "options", "status", "quick", "quickload", "quicksave",
+    "window", "choice", "hold", "lock",
+    "credits", "previous", "option", "save.", "load.", "q.save.", "q.load.",
+    "rq.save", "rq.load", "lsave", "lload", "oskip", "o.skip", "o.save", "o.load",
+    "ahold", "hhold", "hoice", "hidew", "ddskip", "ffont", "config.",
     "自動", "履歴", "速読", "早送り", "自動再生", "バックログ", "スキップ", "オートモード",
+    "セーブ", "ロード", "コンフィグ", "システム", "表示", "つぎ", "もど", "タイトル",
 }
+
+
+def _is_vn_control(text):
+    """True for VN quickbar labels, including garbled single-glyph prefixes."""
+    t = text.strip().lower()
+    t = re.sub(r"[\s.·・]+$", "", t)
+    if t in _VN_CONTROL_EXACT:
+        return True
+    # Strip decoration and one or two garbled prefix glyphs, then re-check.
+    bare = re.sub(r"^[^a-zぁ-ゖァ-ヺ一-龯]*", "", t)
+    bare = re.sub(r"[\W_&!。・\s]+$", "", bare)
+    if bare in _VN_CONTROL_EXACT:
+        return True
+    if any(word in t for word in ("セーブ", "ロード", "コンフィグ", "バックログ", "オート", "スキップ", "履歴", "システム")):
+        return True
+    if not bare.isascii():
+        return False
+    letters = re.sub(r"[^a-z]", "", bare)
+    if not letters or len(letters) > 16:
+        return False
+    # Quickbar stems survive with one missing or extra glyph from OCR noise.
+    for stem in ("load", "save", "skip", "auto", "config", "menu", "back", "log",
+                 "exit", "hide", "next", "data", "map", "help", "open", "close"):
+        if letters == stem:
+            return True
+        if len(letters) == len(stem) + 1 and letters[0] in stem:
+            if sum(a != b for a, b in zip(letters[1:], stem)) <= 1:
+                return True
+    return False
 
 
 def _label(text, *, allow_particle=True):
@@ -88,7 +124,7 @@ def _label(text, *, allow_particle=True):
             name = name[:-1].strip()
         if name.endswith("》") and "《" not in name:
             name = name[:-1].strip()
-    if name.lower() in _VN_CONTROLS:
+    if _is_vn_control(name):
         return ""
     if not allow_particle and not marked and name.endswith(_PARTICLES):
         return ""
@@ -175,7 +211,7 @@ def _looks_like_menu_or_status(rows):
     has_quoted = any(t.startswith(("「", "『")) or t.endswith(("」", "』")) for t in texts)
     status_hits = sum(
         1 for t in texts
-        if _STATUS_RE.search(t) or (t.isascii() and len(t) <= 16 and t.lower().lstrip("*・") not in _VN_CONTROLS)
+        if _STATUS_RE.search(t) or (t.isascii() and len(t) <= 16 and not _is_vn_control(t))
     )
     if status_hits >= 2 and not has_quoted:
         return True
@@ -183,7 +219,7 @@ def _looks_like_menu_or_status(rows):
         return False
     short_menu = sum(
         1 for t in texts
-        if len(t) <= 12 and t.lower().lstrip("*>・") not in _VN_CONTROLS
+        if len(t) <= 12 and not _is_vn_control(t)
         and not t.endswith(("。", "！", "？", "…", "」", "』"))
     )
     return short_menu >= 3

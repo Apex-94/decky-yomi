@@ -8,7 +8,7 @@ import unicodedata
 
 import numpy as np
 
-from backend.speaker_candidates import _is_dialogue_text, _overlap, _PARTICLES, _STATUS_RE, _VN_CONTROLS
+from backend.speaker_candidates import _is_dialogue_text, _is_vn_control, _overlap, _PARTICLES, _STATUS_RE
 
 MODEL_PATH = Path(__file__).resolve().parents[1] / "defaults" / "speaker-v1.json"
 MODEL_SHA256 = "e848ca633e843b4ac85086946165d8491740809458f04b78d7c27d3e5b582ea0"
@@ -104,7 +104,7 @@ def extract_frame_candidates(rgb: np.ndarray, raw_rows: list, ts_regions: list, 
         x1, y1, x2, y2 = box
         bw, bh = max(1, x2 - x1), max(1, y2 - y1)
         s = text.strip()
-        if not s or len(s) > 14 or s.lower().lstrip("*・") in _VN_CONTROLS or _STATUS_RE.search(s):
+        if not s or len(s) > 14 or _is_vn_control(s) or _STATUS_RE.search(s):
             return
         below = [
             (r, dt) for r, dt in dlg_rows

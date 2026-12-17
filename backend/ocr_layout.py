@@ -135,7 +135,7 @@ def split_nameplate(results, bounds, image_height, *, cropped=False):
     closes = body.endswith(("」", "』"))
     quoted_ellipsis = opens and bool(re.search(r"[.…・0oO|ー―]{3,}", body))
     if not marked and (
-            (not re.search(r"[ァ-ヺ一-龯A-Z]", name)
+            (not re.search(r"[ぁ-ゖァ-ヺ一-龯A-Z]", name)
              and not (quoted_ellipsis and 2 <= len(name) <= 6))
             or name.endswith(("は", "が", "の", "に", "と", "を", "で", "も"))):
         return "", results

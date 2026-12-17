@@ -3,7 +3,7 @@ import re
 import unicodedata
 
 from backend.speaker_candidates import (
-    _is_backlog_screen, _is_dialogue_text, _is_resource_grid, _label, _overlap, _VN_CONTROLS,
+    _is_backlog_screen, _is_dialogue_text, _is_resource_grid, _is_vn_control, _label, _overlap,
 )
 from backend.speaker_ocr import matching_read
 from backend.speaker_workflow import _box_containment
@@ -161,7 +161,7 @@ def _recover(box, rows, dialogue, read):
             return _label(read(box, (.12, .25), (.1, .5)))
         return ""
     name = _key(raw)
-    if raw.startswith(("「", "『")) or name.lower() in _VN_CONTROLS:
+    if raw.startswith(("「", "『")) or _is_vn_control(name):
         return ""
     footer = any(0 <= y - q[3] <= 7 * h and any(_overlap(q, d) >= .4 for d in dialogue)
                  for q in quotes)
