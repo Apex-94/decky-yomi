@@ -14,7 +14,7 @@ import { call } from "../utils/diagnostics";
 import { openFilePicker, FileSelectionType, toaster } from "@decky/api";
 import { DownloadManager } from "./DownloadManager";
 import { shortcutManager, resolveRegionBox } from "../utils/shortcutManager";
-import type { AIStatus, CustomDictInfo, EngineStatus, Settings } from "../utils/types";
+import type { AIStatus, CustomDictInfo, EngineStatus, Settings, YoloxStatus } from "../utils/types";
 
 interface SettingsPanelProps {
   engineStatus?: EngineStatus | null;
@@ -30,6 +30,9 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
   onTestCapture,
 }) => {
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [installingReader, setInstallingReader] = useState(false);
+  const [installingYolox, setInstallingYolox] = useState(false);
+  const [yoloxStatus, setYoloxStatus] = useState<YoloxStatus | null>(null);
   const [saving, setSaving] = useState(false);
   const [importingDict, setImportingDict] = useState(false);
   const [importStatus, setImportStatus] = useState<string | null>(null);
@@ -53,6 +56,9 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
   const refreshAiStatus = () => {
     call<[], AIStatus>("get_ai_status")
       .then(setAiStatus)
+      .catch(() => {});
+    call<[], YoloxStatus>("get_yolox_status")
+      .then(setYoloxStatus)
       .catch(() => {});
     refreshCustomDicts();
   };
@@ -84,6 +90,60 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
       clearTimeout(stallTimer);
     };
   }, []);
+
+  const latestYolox = yoloxStatus?.latest_version || "v5-lite";
+  const yoloxUpdateAvailable = Boolean(
+    yoloxStatus && (yoloxStatus.update_available ?? (yoloxStatus.verified && yoloxStatus.version !== latestYolox))
+  );
+  const yoloxBusy = installingYolox || Boolean(yoloxStatus?.installing);
+
+  useEffect(() => {
+    if (!yoloxBusy) return;
+    let cancelled = false;
+    const timer = setInterval(() => {
+      call<[], YoloxStatus>("get_yolox_status")
+        .then((status) => {
+          if (!cancelled) setYoloxStatus(status);
+        })
+        .catch(() => {});
+    }, 400);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [yoloxBusy]);
+
+  const handleInstallYolox = async (enableAfter: boolean) => {
+    setInstallingYolox(true);
+    try {
+      const result = await call<[], YoloxStatus & { ok?: boolean }>("install_yolox");
+      setYoloxStatus(result);
+      if (!result.ok) {
+        if (enableAfter && result.verified) {
+          await updateSetting("enable_yolox_speakers", true);
+          toaster.toast({
+            title: "Decky Yomi",
+            body: result.error || `Using verified ${result.version} offline.`,
+          });
+          return;
+        }
+        throw new Error(result.error || "YOLOX model unavailable");
+      }
+      onInstalled?.();
+      if (enableAfter) {
+        await updateSetting("enable_yolox_speakers", true);
+      } else {
+        toaster.toast({
+          title: "Decky Yomi",
+          body: `Speaker Lite upgraded to ${result.version}.`,
+        });
+      }
+    } catch (error) {
+      toaster.toast({ title: "Decky Yomi", body: String(error) });
+    } finally {
+      setInstallingYolox(false);
+    }
+  };
 
   const updateSettingsBatch = async (patch: Partial<Settings>) => {
     if (!settings) return;
@@ -540,11 +600,83 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         <PanelSectionRow>
           <ToggleField
             label="Remember Dialogue Area"
-            description="Auto mode learns where dialogue appears in each game. Turn off if text moves."
+            description="Auto remembers the dialogue area per game. In Bottom 40% and Auto, Speaker Lite can reread names where they appeared before."
             checked={!!settings.enable_roi_cache}
             onChange={(v) => updateSetting("enable_roi_cache", v)}
           />
         </PanelSectionRow>
+
+        {(["enable_vocr6_retry", "enable_textspot_names"] as const).map((key) => {
+          const detect = key === "enable_textspot_names";
+          return (
+            <PanelSectionRow key={key}>
+              <ToggleField
+                label={detect ? "Suggest Missed Speakers" : "Retry Uncertain Speaker Names"}
+                description={detect
+                  ? "Experimental. Downloads TextSpot8 and VOCR6 Large (2.6 MB) from GitHub for non-commercial use. Suggestions leave the dialogue intact."
+                  : "Experimental. Downloads VOCR6 Large (2.5 MB) from GitHub for non-commercial use. Suggestions run offline."}
+                checked={!!settings[key]}
+                disabled={installingReader || yoloxBusy || saving}
+                onChange={async (enabled) => {
+                  if (!enabled) return updateSetting(key, false);
+                  setInstallingReader(true);
+                  try {
+                    const result = await call<[boolean], { ok?: boolean; error?: string }>("install_vocr6", detect);
+                    if (!result.ok) throw new Error(result.error || "Model unavailable");
+                    await updateSetting(key, true);
+                  } catch (error) {
+                    toaster.toast({ title: "Decky Yomi", body: String(error) });
+                  } finally {
+                    setInstallingReader(false);
+                  }
+                }}
+              />
+            </PanelSectionRow>
+          );
+        })}
+
+        {settings.enable_textspot_names && ["bottom_40", "auto", "fullscreen"].includes(settings.ocr_mode || "") && (
+          <>
+            <PanelSectionRow>
+              <ToggleField
+                label="Try Extra Speaker Suggestions"
+                description="Experimental. Checks unresolved names beside quoted dialogue in Bottom 40%, Auto, and Full Screen. Leaves dialogue intact. If name retries are on, close character scores trigger a second reading."
+                checked={!!settings.enable_hybrid_speakers}
+                disabled={installingReader || yoloxBusy || saving}
+                onChange={(v) => updateSetting("enable_hybrid_speakers", v)}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField
+                label="Try Visual Layout Detector (Speaker Lite)"
+                description={yoloxBusy
+                  ? `Downloading and verifying ${latestYolox} (${yoloxStatus?.percent ?? 0}%)...`
+                  : yoloxUpdateAvailable
+                    ? `Verified ${yoloxStatus?.version}. ${latestYolox} (3.5 MB) is available below; ${yoloxStatus?.version} keeps working offline.`
+                    : `${yoloxStatus?.verified ? `Verified ${yoloxStatus.version}.` : `Downloads and verifies ${latestYolox} (3.5 MB).`} Finds missed names. With name retries on, repeated readings can also correct uncertain characters. The original stays available.`}
+                checked={!!settings.enable_yolox_speakers}
+                disabled={installingReader || yoloxBusy || saving}
+                onChange={(enabled) => {
+                  if (!enabled) return updateSetting("enable_yolox_speakers", false);
+                  void handleInstallYolox(true);
+                }}
+              />
+            </PanelSectionRow>
+            {yoloxUpdateAvailable && (
+              <PanelSectionRow>
+                <ButtonItem
+                  layout="below"
+                  disabled={installingReader || yoloxBusy || saving}
+                  onClick={() => { void handleInstallYolox(false); }}
+                >
+                  {yoloxBusy
+                    ? `⏳ Downloading Speaker Lite ${latestYolox} (${yoloxStatus?.percent ?? 0}%)...`
+                    : `⬆️ Upgrade Speaker Lite to ${latestYolox} (3.5 MB)`}
+                </ButtonItem>
+              </PanelSectionRow>
+            )}
+          </>
+        )}
 
         <PanelSectionRow>
           <ToggleField

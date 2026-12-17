@@ -77,6 +77,27 @@ If you want to pre-install Python dependencies manually before deploying, run `.
 - **Y**: Re-capture and re-read
 - **B** (or hold `L4`): Close overlay
 
+## Speaker names
+
+Auto, Fullscreen and both bottom presets can separate a speaker name from dialogue. Try **Bottom 40%** if a smaller crop cuts off the name. Manual selections keep their original boundaries.
+
+### Recovering faint names
+
+1. Choose **Bottom 40%**, **Auto**, or **Full Screen** and open **OCR Accuracy**.
+2. Enable **Suggest Missed Speakers**, then **Try Visual Layout Detector (Speaker Lite)**. The first setup downloads TextSpot8 and VOCR6 Large (2.6 MB combined, [non-commercial use](https://github.com/bee-san/vita-vn-ocr/releases/tag/v0.5.1-onnx.2)) and [Speaker Detector Lite](https://github.com/Apex-94/decky-yomi/releases/tag/yolox-models) (3.48 MB). The plugin verifies the files with SHA-256 and runs them locally.
+3. If the name stays in one place, enable **Remember Dialogue Area**. Capture at least three changing lines in the same game, including two with a name in the same spot. VOCR6 can then reread that position on the current frame. Bottom 40% keeps its full capture area. Auto can also learn a narrower dialogue area.
+
+**Upgrading Speaker Lite** — New installs get `v5-lite`. If Settings shows `v3-lite`, you can keep using it offline or select **Upgrade Speaker Lite to v5-lite** in **OCR Accuracy** (offline fallback stays active if the download fails). Both versions use the bundled v4 scorer to recover faint names above quoted dialogue, even before the game has a saved position.
+
+Suggestions leave dialogue text, word lookup and restoration controls unchanged. If the image is too ambiguous, the plugin leaves the speaker blank. Turn off **Remember Dialogue Area** if the game's layout moves often.
+
+### Other optional checks
+
+- **Retry Uncertain Speaker Names** asks VOCR6 Large to check a name that MeikiOCR already separated. With Speaker Lite on, two additional matching crops can correct a weak character or remove a misread decoration. Both readings stay visible. **Include … in editable text** always restores the original line.
+- **Try Extra Speaker Suggestions** uses a bundled 26-feature classifier to rank unresolved names in Bottom 40%, Auto, and Full Screen. Enabling name retries also triggers a second read when the top two character scores are close.
+
+## Reading and dictionary lookup
+
 The overlay groups expressions such as 気をつけて and inflections such as 行った. The reading above each group follows the text on screen. Its dictionary entry shows the base form, such as 行く【いく】, with one sense displayed at a time. To fix a recognition error, open the **Read** tab, edit the captured text, and choose **Look up text**.
 
 Yomitan imports support term banks with plain or structured definitions. Structured definitions are displayed and exported as text. The import result lists skipped bank types, including frequency and pitch metadata.
@@ -125,7 +146,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the high-level system diagram, captur
 
 ## Third-Party Models & Dictionaries
 
-- **OCR Models & Runtimes:** [MeikiOCR](https://github.com/rtr46/meikiocr) ([ONNX Runtime](https://onnxruntime.ai/)), [manga-ocr](https://github.com/kha-white/manga-ocr) ([PyTorch](https://pytorch.org/) / [Transformers](https://huggingface.co/docs/transformers))
+- **OCR Models & Runtimes:** [MeikiOCR](https://github.com/rtr46/meikiocr) ([ONNX Runtime](https://onnxruntime.ai/)), [manga-ocr](https://github.com/kha-white/manga-ocr) ([PyTorch](https://pytorch.org/) / [Transformers](https://huggingface.co/docs/transformers)), optional [YOLOX-Nano](https://github.com/Megvii-BaseDetection/YOLOX) (Apache-2.0), optional [VOCR6 Large & TextSpot8](https://github.com/bee-san/vita-vn-ocr) (non-commercial)
 - **Japanese NLP & Dictionaries:** [fugashi](https://github.com/polm/fugashi) + [unidic-lite](https://github.com/polm/unidic-lite) (MeCab), [jamdict](https://github.com/neocl/jamdict) ([JMDict](https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project) + [KANJIDIC2](https://www.edrdg.org/wiki/index.php/KANJIDIC_Project)), Yomitan `.zip` & Pixiv dictionary formats
 
 ## License
