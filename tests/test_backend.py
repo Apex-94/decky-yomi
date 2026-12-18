@@ -778,5 +778,75 @@ for line in sys.stdin:
             finally:
                 mon.stop()
 
+    def test_controller_monitor_legion_go_s_hidraw_packet(self):
+        from backend.controller_monitor import ControllerButtonMonitor
+
+        mon = ControllerButtonMonitor()
+        self.assertEqual(mon._match_hidraw_protocol("HID_ID=0003:00001A86:0000E310"), "legion_go_s")
+        self.assertEqual(mon._match_hidraw_protocol("HID_ID=0003:00001A86:0000E311"), "legion_go_s")
+        self.assertEqual(mon._match_hidraw_protocol("HID_ID=0003:000028DE:00001205"), "steam_deck")
+        self.assertIsNone(mon._match_hidraw_protocol("HID_ID=0003:0000045E:0000028E"))
+
+        # Byte 0: DPAD_UP (0x10) | STEAM (0x01)
+        # Byte 1: L1 (0x10) | A (0x01)
+        # Byte 2: SELECT (0x40) | Y2/R4 (0x02) | Y1/L4 (0x01)
+        pkt = bytearray(32)
+        pkt[0] = 0x11
+        pkt[1] = 0x11
+        pkt[2] = 0x43
+        mon._process_legion_go_s_packet(bytes(pkt))
+        self.assertEqual(
+            mon.get_pressed_buttons(),
+            {"DPAD_UP", "STEAM", "L1", "A", "SELECT", "L4", "R4"},
+        )
+
+    def test_controller_monitor_evdev_multi_device_and_fallback(self):
+        from unittest.mock import patch
+        from backend.controller_monitor import (
+            ABS_HAT0X,
+            ABS_HAT0Y,
+            ABS_RZ,
+            ABS_Z,
+            EV_ABS,
+            EV_KEY,
+            ControllerButtonMonitor,
+        )
+
+        mon = ControllerButtonMonitor()
+        mon.evdev_abs_ranges[10] = {ABS_Z: (0, 255), ABS_RZ: (0, 1023)}
+
+        # Device fd 10: A, SELECT, L2 > 50%, DPAD_LEFT
+        mon._process_evdev_event(10, EV_KEY, 0x130, 1)  # BTN_SOUTH -> A
+        mon._process_evdev_event(10, EV_KEY, 0x13A, 1)  # BTN_SELECT -> SELECT
+        mon._process_evdev_event(10, EV_ABS, ABS_Z, 200)
+        mon._process_evdev_event(10, EV_ABS, ABS_RZ, 100)
+        mon._process_evdev_event(10, EV_ABS, ABS_HAT0X, -1)
+        # Device fd 11: Y1/L4 (BTN_TRIGGER_HAPPY1) + R4 (BTN_GRIPR) + DPAD_DOWN
+        mon._process_evdev_event(11, EV_KEY, 0x2C0, 1)
+        mon._process_evdev_event(11, EV_KEY, 0x225, 1)
+        mon._process_evdev_event(11, EV_ABS, ABS_HAT0Y, 1)
+        mon._sync_evdev_buttons()
+
+        self.assertEqual(
+            mon.get_pressed_buttons(),
+            {"A", "SELECT", "L2", "DPAD_LEFT", "L4", "R4", "DPAD_DOWN"},
+        )
+
+        # Release SELECT and DPAD_LEFT
+        mon._process_evdev_event(10, EV_KEY, 0x13A, 0)
+        mon._process_evdev_event(10, EV_ABS, ABS_HAT0X, 0)
+        mon._sync_evdev_buttons()
+        self.assertEqual(
+            mon.get_pressed_buttons(),
+            {"A", "L2", "L4", "R4", "DPAD_DOWN"},
+        )
+
+        # Verify fallback order: hidraw None -> ring None -> evdev
+        with patch.object(mon, "find_hidraw_device", return_value=None), \
+             patch.object(mon, "find_fakeinput_ring", return_value=None), \
+             patch.object(mon, "_start_evdev", return_value=True) as mock_evdev:
+            self.assertTrue(mon.start())
+            mock_evdev.assert_called_once()
+
 if __name__ == "__main__":
     unittest.main()

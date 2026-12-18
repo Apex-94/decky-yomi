@@ -1,9 +1,10 @@
-"""Low-level controller button monitor for Steam Deck (hidraw) and external pads (evdev).
+"""Low-level controller button monitor for Steam Deck / Legion Go S (hidraw) and external pads (evdev).
 
-Provides raw button state (including rear grip buttons L4/L5/R4/R5) which Steam normally
-consumes before regular browser window event listeners.
+Provides raw button state (including rear grip buttons L4/L5/R4/R5 and Legion Go S Y1/Y2)
+which Steam normally consumes before regular browser window event listeners.
 """
 
+import fcntl
 import glob
 import mmap
 import os
@@ -11,13 +12,90 @@ import select
 import struct
 import threading
 import time
-from typing import Set, Optional
+from typing import Dict, List, Optional, Set, Tuple
 
 # Steam Deck Controller constants
 VALVE_VID = 0x28DE
 STEAMDECK_PID = 0x1205
 INPUTPLUMBER_PID = 0x12FB
 PACKET_SIZE = 64
+
+# Lenovo Legion Go S Controller constants (QinHeng Electronics)
+LEGION_GO_S_VID = 0x1A86
+LEGION_GO_S_XINPUT_PID = 0xE310
+LEGION_GO_S_DINPUT_PID = 0xE311
+LEGION_GO_S_PACKET_SIZE = 32
+
+# Button masks in Bytes 0..2 of Legion Go S 32-byte XInputDataReport (msb0 bit order)
+LEGION_GO_S_BUTTONS: Tuple[Tuple[int, int, str], ...] = (
+    # Byte 0
+    (0, 0x80, "DPAD_RIGHT"),
+    (0, 0x40, "DPAD_LEFT"),
+    (0, 0x20, "DPAD_DOWN"),
+    (0, 0x10, "DPAD_UP"),
+    (0, 0x08, "R3"),
+    (0, 0x04, "L3"),
+    (0, 0x02, "QAM"),
+    (0, 0x01, "STEAM"),
+    # Byte 1
+    (1, 0x80, "R2"),
+    (1, 0x40, "R1"),
+    (1, 0x20, "L2"),
+    (1, 0x10, "L1"),
+    (1, 0x08, "Y"),
+    (1, 0x04, "X"),
+    (1, 0x02, "B"),
+    (1, 0x01, "A"),
+    # Byte 2
+    (2, 0x80, "START"),
+    (2, 0x40, "SELECT"),
+    (2, 0x02, "R4"),  # Y2 (rear right)
+    (2, 0x01, "L4"),  # Y1 (rear left)
+)
+
+# Linux evdev constants (pure-Python /dev/input/event* reader, no C compiler required)
+EV_KEY = 0x01
+EV_ABS = 0x03
+INPUT_EVENT_STRUCT = struct.Struct("llHHi")
+
+EVDEV_KEY_MAP: Dict[int, str] = {
+    0x130: "A",           # BTN_SOUTH
+    0x131: "B",           # BTN_EAST
+    0x133: "X",           # BTN_NORTH
+    0x134: "Y",           # BTN_WEST
+    0x136: "L1",          # BTN_TL
+    0x137: "R1",          # BTN_TR
+    0x138: "L2",          # BTN_TL2
+    0x139: "R2",          # BTN_TR2
+    0x13A: "SELECT",      # BTN_SELECT
+    0x13B: "START",       # BTN_START
+    0x13C: "STEAM",       # BTN_MODE
+    0x13D: "L3",          # BTN_THUMBL
+    0x13E: "R3",          # BTN_THUMBR
+    0x220: "DPAD_UP",     # BTN_DPAD_UP
+    0x221: "DPAD_DOWN",   # BTN_DPAD_DOWN
+    0x222: "DPAD_LEFT",   # BTN_DPAD_LEFT
+    0x223: "DPAD_RIGHT",  # BTN_DPAD_RIGHT
+    0x224: "L4",          # BTN_GRIPL
+    0x225: "R4",          # BTN_GRIPR
+    0x226: "L5",          # BTN_GRIPL2
+    0x227: "R5",          # BTN_GRIPR2
+    0x2C0: "L4",          # BTN_TRIGGER_HAPPY1
+    0x2C1: "R4",          # BTN_TRIGGER_HAPPY2
+    0x2C2: "L5",          # BTN_TRIGGER_HAPPY3
+    0x2C3: "R5",          # BTN_TRIGGER_HAPPY4
+}
+
+ABS_Z = 0x02
+ABS_RZ = 0x05
+ABS_HAT0X = 0x10
+ABS_HAT0Y = 0x11
+
+def _eviocgbit(ev_type: int, length: int) -> int:
+    return (2 << 30) | (length << 16) | (ord("E") << 8) | (0x20 + ev_type)
+
+def _eviocgabs(abs_code: int) -> int:
+    return (2 << 30) | (24 << 16) | (ord("E") << 8) | (0x40 + abs_code)
 
 # Button masks in ButtonsL (bytes 8-11, uint32 little-endian)
 BUTTONS_L = {
@@ -87,12 +165,17 @@ RBIF_EXTRA_BUTTONS = (
 
 
 class ControllerButtonMonitor:
-    """Monitors controller inputs via /dev/hidraw for Steam Deck or DroidDeck RBIF rings."""
+    """Monitors controller inputs via /dev/hidraw (Steam Deck / Legion Go S), evdev, or DroidDeck rings."""
 
     def __init__(self, logger=None):
         self.logger = logger
         self.device_path: Optional[str] = None
         self.device_fd: Optional[int] = None
+        self.device_protocol: str = "steam_deck"
+        self.evdev_fds: List[int] = []
+        self.evdev_states: Dict[int, Set[str]] = {}
+        self.evdev_abs_ranges: Dict[int, Dict[int, Tuple[int, int]]] = {}
+        self.last_evdev_buttons: Set[str] = set()
         self.ring_path: Optional[str] = None
         self.ring_fd: Optional[int] = None
         self.ring_mmap: Optional[mmap.mmap] = None
@@ -109,15 +192,23 @@ class ControllerButtonMonitor:
         if self.logger:
             getattr(self.logger, level, self.logger.info)(f"[ControllerMonitor] {msg}")
 
+    @staticmethod
+    def _match_hidraw_protocol(uevent_upper: str) -> Optional[str]:
+        if "28DE" in uevent_upper and ("1205" in uevent_upper or "12FB" in uevent_upper):
+            return "steam_deck"
+        if "1A86" in uevent_upper and ("E310" in uevent_upper or "E311" in uevent_upper):
+            return "legion_go_s"
+        return None
+
     def find_hidraw_device(self) -> Optional[str]:
-        """Find the Steam Deck gamepad hidraw device (:1.2 interface)."""
+        """Find a supported gamepad hidraw device (Steam Deck :1.2 or Legion Go S :1.6)."""
         indices = set(range(32))
         for p in glob.glob("/dev/hidraw*"):
             suffix = p.removeprefix("/dev/hidraw")
             if suffix.isdigit():
                 indices.add(int(suffix))
 
-        candidates = []
+        candidates: List[Tuple[int, str, str]] = []
         for i in sorted(indices):
             path = f"/dev/hidraw{i}"
             if not os.path.exists(path):
@@ -127,37 +218,43 @@ class ControllerButtonMonitor:
                 if os.path.exists(uevent_path):
                     with open(uevent_path, "r") as f:
                         content = f.read().upper()
-                    if "28DE" in content and ("1205" in content or "12FB" in content):
-                        candidates.append((i, path))
+                    proto = self._match_hidraw_protocol(content)
+                    if proto:
+                        candidates.append((i, path, proto))
             except Exception:
                 pass
 
-        # Check for interface :1.2
-        for i, path in candidates:
+        # Prefer known gamepad USB interfaces (:1.2 for Steam Deck, :1.6 for Legion Go S)
+        preferred_iface = {"steam_deck": ":1.2/", "legion_go_s": ":1.6/"}
+        for i, path, proto in candidates:
             try:
                 link = os.readlink(f"/sys/class/hidraw/hidraw{i}")
-                if ":1.2/" in link:
-                    self._log("info", f"Found Steam Deck gamepad interface at {path}")
+                if preferred_iface[proto] in link:
+                    self.device_protocol = proto
+                    self._log("info", f"Found {proto} gamepad interface at {path}")
                     return path
             except Exception:
                 pass
 
         # Fallback to readable candidate
-        for _, path in candidates:
+        for _, path, proto in candidates:
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
                 readable, _, _ = select.select([fd], [], [], 0.05)
                 if readable:
                     os.read(fd, PACKET_SIZE)
                     os.close(fd)
-                    self._log("info", f"Found active controller at {path}")
+                    self.device_protocol = proto
+                    self._log("info", f"Found active {proto} controller at {path}")
                     return path
                 os.close(fd)
             except Exception:
                 pass
 
         if candidates:
-            return candidates[-1][1]
+            _, path, proto = candidates[-1]
+            self.device_protocol = proto
+            return path
         return None
 
     def find_fakeinput_ring(self) -> Optional[str]:
@@ -200,15 +297,19 @@ class ControllerButtonMonitor:
         return None
 
     def _start_hidraw(self) -> bool:
+        self.device_protocol = "steam_deck"
         self.device_path = self.find_hidraw_device()
         if not self.device_path:
             return False
 
-        # Attempt O_RDWR so we can send CLEAR_DIGITAL_MAPPINGS; fall back to O_RDONLY
-        try:
-            self.device_fd = os.open(self.device_path, os.O_RDWR | os.O_NONBLOCK)
-            self._log("info", f"Opened {self.device_path} with O_RDWR")
-        except Exception:
+        # Attempt O_RDWR for Steam Deck CLEAR_DIGITAL_MAPPINGS; fall back to O_RDONLY
+        if self.device_protocol == "steam_deck":
+            try:
+                self.device_fd = os.open(self.device_path, os.O_RDWR | os.O_NONBLOCK)
+                self._log("info", f"Opened {self.device_path} with O_RDWR")
+            except Exception:
+                self.device_fd = None
+        if self.device_fd is None:
             try:
                 self.device_fd = os.open(self.device_path, os.O_RDONLY | os.O_NONBLOCK)
                 self._log("info", f"Opened {self.device_path} with O_RDONLY")
@@ -217,20 +318,20 @@ class ControllerButtonMonitor:
                 self.device_fd = None
                 return False
 
-        # Send CLEAR_DIGITAL_MAPPINGS (0x81) if device is writable
-        try:
-            import fcntl
-            HIDIOCSFEATURE = lambda size: (0xC0000000 | (size << 16) | (ord('H') << 8) | 0x06)
-            buf = bytes([0x81]) + bytes(63)
-            fcntl.ioctl(self.device_fd, HIDIOCSFEATURE(64), buf)
-            self._log("info", "Sent CLEAR_DIGITAL_MAPPINGS feature report to controller")
-        except Exception as e:
-            self._log("debug", f"Feature report skipped or failed: {e}")
+        # Send CLEAR_DIGITAL_MAPPINGS (0x81) to Valve Steam Deck controller if writable
+        if self.device_protocol == "steam_deck":
+            try:
+                HIDIOCSFEATURE = lambda size: (0xC0000000 | (size << 16) | (ord('H') << 8) | 0x06)
+                buf = bytes([0x81]) + bytes(63)
+                fcntl.ioctl(self.device_fd, HIDIOCSFEATURE(64), buf)
+                self._log("info", "Sent CLEAR_DIGITAL_MAPPINGS feature report to controller")
+            except Exception as e:
+                self._log("debug", f"Feature report skipped or failed: {e}")
 
         self.running = True
         self.thread = threading.Thread(target=self._read_loop, daemon=True)
         self.thread.start()
-        self._log("info", f"Started monitoring {self.device_path}")
+        self._log("info", f"Started monitoring {self.device_path} ({self.device_protocol})")
         return True
 
     def _start_fakeinput_ring(self) -> bool:
@@ -269,6 +370,86 @@ class ControllerButtonMonitor:
             self.ring_fd = None
         self.ring_size = 0
 
+    @staticmethod
+    def _has_evdev_bit(mask_bytes: bytes, code: int) -> bool:
+        byte_idx = code >> 3
+        return byte_idx < len(mask_bytes) and bool(mask_bytes[byte_idx] & (1 << (code & 7)))
+
+    def find_evdev_devices(self) -> List[str]:
+        """Find all /dev/input/event* devices that expose gamepad buttons."""
+        paths = []
+        for p in glob.glob("/dev/input/event*"):
+            suffix = p.removeprefix("/dev/input/event")
+            if suffix.isdigit():
+                paths.append((int(suffix), p))
+        paths.sort()
+
+        gamepads: List[str] = []
+        for _, path in paths:
+            fd = None
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                key_bits = bytearray(96)  # covers up to KEY_MAX (0x2ff)
+                fcntl.ioctl(fd, _eviocgbit(EV_KEY, len(key_bits)), key_bits)
+                # Standard gamepad devices advertise BTN_SOUTH (0x130) or BTN_SELECT (0x13a)
+                if self._has_evdev_bit(key_bits, 0x130) or self._has_evdev_bit(key_bits, 0x13A):
+                    gamepads.append(path)
+            except Exception:
+                pass
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except Exception:
+                        pass
+        return gamepads
+
+    def _start_evdev(self) -> bool:
+        paths = self.find_evdev_devices()
+        if not paths:
+            return False
+
+        opened: List[int] = []
+        for path in paths:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                abs_ranges: Dict[int, Tuple[int, int]] = {}
+                for abs_code in (ABS_Z, ABS_RZ):
+                    try:
+                        buf = bytearray(24)
+                        fcntl.ioctl(fd, _eviocgabs(abs_code), buf)
+                        _val, minimum, maximum, _fuzz, _flat, _res = struct.unpack("6i", buf)
+                        if maximum > minimum:
+                            abs_ranges[abs_code] = (minimum, maximum)
+                    except Exception:
+                        pass
+                opened.append(fd)
+                self.evdev_states[fd] = set()
+                self.evdev_abs_ranges[fd] = abs_ranges
+            except Exception as e:
+                self._log("debug", f"Failed to open evdev {path}: {e}")
+
+        if not opened:
+            return False
+
+        self.evdev_fds = opened
+        self.running = True
+        self.thread = threading.Thread(target=self._evdev_read_loop, daemon=True)
+        self.thread.start()
+        self._log("info", f"Started monitoring {len(opened)} evdev gamepad(s): {paths}")
+        return True
+
+    def _close_evdev(self):
+        for fd in self.evdev_fds:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+        self.evdev_fds = []
+        self.evdev_states.clear()
+        self.evdev_abs_ranges.clear()
+        self.last_evdev_buttons.clear()
+
     def start(self) -> bool:
         if self.running:
             return True
@@ -277,8 +458,10 @@ class ControllerButtonMonitor:
             return True
         if self._start_fakeinput_ring():
             return True
+        if self._start_evdev():
+            return True
 
-        self._log("warning", "No compatible Steam Deck hidraw or DroidDeck ring device found")
+        self._log("warning", "No compatible hidraw, evdev, or DroidDeck ring device found")
         return False
 
     def stop(self):
@@ -294,6 +477,7 @@ class ControllerButtonMonitor:
                 pass
             self.device_fd = None
 
+        self._close_evdev()
         self._close_ring()
 
         with self.lock:
@@ -368,6 +552,71 @@ class ControllerButtonMonitor:
                 self._log("warning", f"Ring read loop error: {e}")
                 time.sleep(0.05)
 
+    def _process_evdev_event(self, fd: int, ev_type: int, code: int, value: int):
+        state = self.evdev_states.setdefault(fd, set())
+        if ev_type == EV_KEY:
+            name = EVDEV_KEY_MAP.get(code)
+            if name:
+                if value:
+                    state.add(name)
+                else:
+                    state.discard(name)
+        elif ev_type == EV_ABS:
+            if code == ABS_HAT0X:
+                state.discard("DPAD_LEFT")
+                state.discard("DPAD_RIGHT")
+                if value < 0:
+                    state.add("DPAD_LEFT")
+                elif value > 0:
+                    state.add("DPAD_RIGHT")
+            elif code == ABS_HAT0Y:
+                state.discard("DPAD_UP")
+                state.discard("DPAD_DOWN")
+                if value < 0:
+                    state.add("DPAD_UP")
+                elif value > 0:
+                    state.add("DPAD_DOWN")
+            elif code in (ABS_Z, ABS_RZ):
+                btn = "L2" if code == ABS_Z else "R2"
+                lo, hi = self.evdev_abs_ranges.get(fd, {}).get(code, (0, 255))
+                if value > lo + (hi - lo) // 2:
+                    state.add(btn)
+                else:
+                    state.discard(btn)
+
+    def _sync_evdev_buttons(self):
+        merged: Set[str] = set()
+        for s in self.evdev_states.values():
+            merged |= s
+        if merged != self.last_evdev_buttons:
+            self.last_evdev_buttons = set(merged)
+            with self.lock:
+                self.current_buttons = set(merged)
+            if merged:
+                self._log("info", f"Buttons active: {sorted(merged)}")
+
+    def _evdev_read_loop(self):
+        ev_size = INPUT_EVENT_STRUCT.size
+        while self.running and self.evdev_fds:
+            try:
+                readable, _, _ = select.select(self.evdev_fds, [], [], 0.1)
+                if not readable:
+                    continue
+                for fd in readable:
+                    try:
+                        data = os.read(fd, ev_size * 32)
+                    except BlockingIOError:
+                        continue
+                    for offset in range(0, len(data) - (len(data) % ev_size), ev_size):
+                        _sec, _usec, ev_type, code, value = INPUT_EVENT_STRUCT.unpack_from(data, offset)
+                        self._process_evdev_event(fd, ev_type, code, value)
+                self._sync_evdev_buttons()
+            except (OSError, ValueError):
+                time.sleep(0.1)
+            except Exception as e:
+                self._log("warning", f"evdev read loop error: {e}")
+                time.sleep(0.1)
+
     def _read_loop(self):
         while self.running and self.device_fd is not None:
             try:
@@ -376,13 +625,30 @@ class ControllerButtonMonitor:
                     continue
 
                 packet = os.read(self.device_fd, PACKET_SIZE)
-                if len(packet) >= 16:
+                if self.device_protocol == "legion_go_s":
+                    if len(packet) >= 3:
+                        self._process_legion_go_s_packet(packet)
+                elif len(packet) >= 16:
                     self._process_packet(packet)
             except (OSError, ValueError):
                 time.sleep(0.1)
             except Exception as e:
                 self._log("warning", f"Read loop error: {e}")
                 time.sleep(0.1)
+
+    def _process_legion_go_s_packet(self, data: bytes):
+        active: Set[str] = set()
+        for byte_idx, mask, name in LEGION_GO_S_BUTTONS:
+            if data[byte_idx] & mask:
+                active.add(name)
+
+        with self.lock:
+            changed = active != self.current_buttons
+            if changed:
+                self.current_buttons = active
+
+        if changed and active:
+            self._log("info", f"Buttons active: {sorted(active)}")
 
     def _process_packet(self, data: bytes):
         try:
