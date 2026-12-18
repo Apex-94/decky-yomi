@@ -191,6 +191,7 @@ class ControllerButtonMonitor:
         self.last_buttons_h: int = 0
         self.last_ring_buttons: Set[str] = set()
         self._logged_legion_sample: bool = False
+        self._unmapped_evdev_logged: Set[Tuple[int, int]] = set()
 
     def _log(self, level: str, msg: str):
         if self.logger:
@@ -216,26 +217,27 @@ class ControllerButtonMonitor:
         scanned: List[str] = []
         for i in sorted(indices):
             path = f"/dev/hidraw{i}"
-            if not os.path.exists(path) or not os.access(path, os.R_OK):
+            if not os.path.exists(path):
                 continue
+            readable = os.access(path, os.R_OK)
             uevent_path = f"/sys/class/hidraw/hidraw{i}/device/uevent"
             try:
                 if os.path.exists(uevent_path):
                     with open(uevent_path, "r") as f:
                         content = f.read().upper()
-                    proto = self._match_hidraw_protocol(content)
+                    proto = self._match_hidraw_protocol(content) if readable else None
                     if proto:
                         candidates.append((i, path, proto))
                     else:
                         hid_id = next((ln for ln in content.splitlines() if ln.startswith("HID_ID=")), "")
                         hid_name = next((ln for ln in content.splitlines() if ln.startswith("HID_NAME=")), "")
                         if hid_id or hid_name:
-                            scanned.append(f"{path}({hid_id},{hid_name})")
+                            scanned.append(f"{path}[{'R' if readable else '-'}]({hid_id},{hid_name})")
             except Exception:
                 pass
 
         if not candidates and scanned:
-            self._log("info", f"No matching hidraw device; scanned: {', '.join(scanned[:8])}")
+            self._log("info", f"No matching readable hidraw; scanned: {', '.join(scanned[:16])}")
 
         # Prefer known gamepad USB interfaces (:1.2 for Steam Deck, :1.6 for Legion Go S)
         preferred_iface = {"steam_deck": ":1.2/", "legion_go_s": ":1.6/"}
@@ -398,10 +400,18 @@ class ControllerButtonMonitor:
         paths.sort()
 
         gamepads: List[str] = []
+        skipped: List[str] = []
         for _, path in paths:
             fd = None
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                name_buf = bytearray(256)
+                dev_name = path
+                try:
+                    fcntl.ioctl(fd, _eviocgname(len(name_buf)), name_buf)
+                    dev_name = name_buf.split(b"\x00", 1)[0].decode("utf-8", errors="replace") or path
+                except Exception:
+                    pass
                 key_bits = bytearray(96)  # covers up to KEY_MAX (0x2ff)
                 fcntl.ioctl(fd, _eviocgbit(EV_KEY, len(key_bits)), key_bits)
                 # Match standard gamepads (BTN_SOUTH/BTN_SELECT) or rear grip nodes (BTN_GRIPL/BTN_TRIGGER_HAPPY1)
@@ -412,6 +422,8 @@ class ControllerButtonMonitor:
                     or self._has_evdev_bit(key_bits, 0x2C0)
                 ):
                     gamepads.append(path)
+                else:
+                    skipped.append(f"{path}({dev_name})")
             except Exception:
                 pass
             finally:
@@ -420,6 +432,8 @@ class ControllerButtonMonitor:
                         os.close(fd)
                     except Exception:
                         pass
+        if skipped:
+            self._log("info", f"evdev non-gamepad readable nodes: {', '.join(skipped[:12])}")
         return gamepads
 
     def _start_evdev(self) -> bool:
@@ -588,6 +602,9 @@ class ControllerButtonMonitor:
                     state.add(name)
                 else:
                     state.discard(name)
+            elif value == 1 and (ev_type, code) not in self._unmapped_evdev_logged:
+                self._unmapped_evdev_logged.add((ev_type, code))
+                self._log("info", f"Unmapped evdev EV_KEY code=0x{code:x}")
         elif ev_type == EV_ABS:
             if code == ABS_HAT0X:
                 state.discard("DPAD_LEFT")
@@ -610,6 +627,9 @@ class ControllerButtonMonitor:
                     state.add(btn)
                 else:
                     state.discard(btn)
+            elif code not in (0, 1, 3, 4) and value != 0 and (ev_type, code) not in self._unmapped_evdev_logged:
+                self._unmapped_evdev_logged.add((ev_type, code))
+                self._log("info", f"Unmapped evdev EV_ABS code=0x{code:x} val={value}")
 
     def _sync_evdev_buttons(self):
         merged: Set[str] = set()
