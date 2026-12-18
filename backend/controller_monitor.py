@@ -97,6 +97,9 @@ def _eviocgbit(ev_type: int, length: int) -> int:
 def _eviocgabs(abs_code: int) -> int:
     return (2 << 30) | (24 << 16) | (ord("E") << 8) | (0x40 + abs_code)
 
+def _eviocgname(length: int) -> int:
+    return (2 << 30) | (length << 16) | (ord("E") << 8) | 0x06
+
 # Button masks in ButtonsL (bytes 8-11, uint32 little-endian)
 BUTTONS_L = {
     "R2": 0x00000001,
@@ -187,6 +190,7 @@ class ControllerButtonMonitor:
         self.last_buttons_l: int = 0
         self.last_buttons_h: int = 0
         self.last_ring_buttons: Set[str] = set()
+        self._logged_legion_sample: bool = False
 
     def _log(self, level: str, msg: str):
         if self.logger:
@@ -209,6 +213,7 @@ class ControllerButtonMonitor:
                 indices.add(int(suffix))
 
         candidates: List[Tuple[int, str, str]] = []
+        scanned: List[str] = []
         for i in sorted(indices):
             path = f"/dev/hidraw{i}"
             if not os.path.exists(path):
@@ -221,8 +226,16 @@ class ControllerButtonMonitor:
                     proto = self._match_hidraw_protocol(content)
                     if proto:
                         candidates.append((i, path, proto))
+                    else:
+                        hid_id = next((ln for ln in content.splitlines() if ln.startswith("HID_ID=")), "")
+                        hid_name = next((ln for ln in content.splitlines() if ln.startswith("HID_NAME=")), "")
+                        if hid_id or hid_name:
+                            scanned.append(f"{path}({hid_id},{hid_name})")
             except Exception:
                 pass
+
+        if not candidates and scanned:
+            self._log("info", f"No matching hidraw device; scanned: {', '.join(scanned[:8])}")
 
         # Prefer known gamepad USB interfaces (:1.2 for Steam Deck, :1.6 for Legion Go S)
         preferred_iface = {"steam_deck": ":1.2/", "legion_go_s": ":1.6/"}
@@ -410,9 +423,17 @@ class ControllerButtonMonitor:
             return False
 
         opened: List[int] = []
+        names: List[str] = []
         for path in paths:
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                name_buf = bytearray(256)
+                dev_name = path
+                try:
+                    fcntl.ioctl(fd, _eviocgname(len(name_buf)), name_buf)
+                    dev_name = name_buf.split(b"\x00", 1)[0].decode("utf-8", errors="replace") or path
+                except Exception:
+                    pass
                 abs_ranges: Dict[int, Tuple[int, int]] = {}
                 for abs_code in (ABS_Z, ABS_RZ):
                     try:
@@ -424,10 +445,11 @@ class ControllerButtonMonitor:
                     except Exception:
                         pass
                 opened.append(fd)
+                names.append(f"{path}({dev_name})")
                 self.evdev_states[fd] = set()
                 self.evdev_abs_ranges[fd] = abs_ranges
             except Exception as e:
-                self._log("debug", f"Failed to open evdev {path}: {e}")
+                self._log("warning", f"Failed to open evdev {path}: {e}")
 
         if not opened:
             return False
@@ -436,7 +458,7 @@ class ControllerButtonMonitor:
         self.running = True
         self.thread = threading.Thread(target=self._evdev_read_loop, daemon=True)
         self.thread.start()
-        self._log("info", f"Started monitoring {len(opened)} evdev gamepad(s): {paths}")
+        self._log("info", f"Started monitoring {len(opened)} evdev gamepad(s): {', '.join(names)}")
         return True
 
     def _close_evdev(self):
@@ -637,6 +659,9 @@ class ControllerButtonMonitor:
                 time.sleep(0.1)
 
     def _process_legion_go_s_packet(self, data: bytes):
+        if not self._logged_legion_sample:
+            self._logged_legion_sample = True
+            self._log("info", f"First Legion Go S packet: len={len(data)} hdr={data[:4].hex()}")
         active: Set[str] = set()
         for byte_idx, mask, name in LEGION_GO_S_BUTTONS:
             if data[byte_idx] & mask:
