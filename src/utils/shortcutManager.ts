@@ -71,30 +71,6 @@ export type OverlayAction =
 type StateListener = (state: OverlayState) => void;
 type ActionListener = (action: OverlayAction) => void;
 
-const STEAM_INPUT_BUTTON_MAP: Record<number, string> = {
-  0: "A",
-  1: "B",
-  2: "X",
-  3: "Y",
-  4: "DPAD_UP",
-  5: "DPAD_RIGHT",
-  6: "DPAD_DOWN",
-  7: "DPAD_LEFT",
-  8: "START",
-  9: "SELECT",
-  28: "L2",
-  29: "R2",
-  30: "L1",
-  31: "R1",
-  32: "L5",
-  33: "R5",
-  34: "STEAM",
-  35: "SELECT",
-  36: "START",
-  44: "L4",
-  45: "R4",
-};
-
 class ShortcutManager {
   private static readonly AUTO_DISMISS_MS = 30000;
   private static readonly DETAILS_AUTO_DISMISS_MS = 120000;
@@ -115,8 +91,7 @@ class ShortcutManager {
   private ignoreCancelUntil = 0;
   private hidrawActive = false;
   private releaseFallbackTimer: ReturnType<typeof setTimeout> | null = null;
-  private steamInputButtons: Set<string> = new Set();
-  private steamInputReg: { unregister?: () => void } | null = null;
+  private settingsLoaded = false;
 
   private state: OverlayState = {
     visible: false,
@@ -148,8 +123,9 @@ class ShortcutManager {
       if (settings && settings.hotkey_trigger) {
         this.currentTrigger = settings.hotkey_trigger;
       }
+      this.settingsLoaded = true;
     } catch {
-      this.currentTrigger = "L4";
+      this.settingsLoaded = false;
     }
   }
 
@@ -227,44 +203,13 @@ class ShortcutManager {
     this.isRunning = true;
     this.refreshSettings();
 
-    this.subscribeSteamInput();
-
     this.pollTimer = setInterval(async () => {
       await this.pollButtons();
     }, 80);
   }
 
-  private subscribeSteamInput(): void {
-    if (this.steamInputReg) return;
-    try {
-      const regFn = (window as any)?.SteamClient?.Input?.RegisterForControllerInputMessages;
-      if (typeof regFn === "function") {
-        this.steamInputReg = regFn((_controllerIndex: number, buttonCode: number, pressed: boolean) => {
-          const name = STEAM_INPUT_BUTTON_MAP[buttonCode];
-          if (!name) return;
-          if (pressed) {
-            this.steamInputButtons.add(name);
-          } else {
-            this.steamInputButtons.delete(name);
-          }
-        });
-      }
-    } catch {
-      // Ignore if SteamClient.Input is unavailable or changed
-    }
-  }
-
   public stop(): void {
     this.isRunning = false;
-    if (this.steamInputReg) {
-      try {
-        this.steamInputReg.unregister?.();
-      } catch {
-        // Ignore cleanup errors
-      }
-      this.steamInputReg = null;
-    }
-    this.steamInputButtons.clear();
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -558,20 +503,22 @@ class ShortcutManager {
   }
 
   private async pollButtons(): Promise<void> {
+    if (!this.settingsLoaded) {
+      await this.refreshSettings();
+    }
     if (this.currentTrigger === "none" && !this.state.visible) return;
 
     try {
       const res = await call<[], { success: boolean; buttons: string[] }>(
         "get_hidraw_button_state"
       );
-      const hidrawOk = Boolean(res && res.success);
-      this.hidrawActive = hidrawOk;
-
-      const buttons = new Set<string>(hidrawOk ? (res.buttons || []) : []);
-      this.steamInputButtons.forEach((b) => buttons.add(b));
-      if (!hidrawOk && !this.steamInputReg) {
+      if (!res || !res.success) {
+        this.hidrawActive = false;
         return;
       }
+      this.hidrawActive = true;
+
+      const buttons = new Set(res.buttons || []);
 
       if (this.state.visible && !this.state.loading) {
         this.handleOverlayNavigation(buttons);

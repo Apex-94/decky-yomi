@@ -216,7 +216,7 @@ class ControllerButtonMonitor:
         scanned: List[str] = []
         for i in sorted(indices):
             path = f"/dev/hidraw{i}"
-            if not os.path.exists(path):
+            if not os.path.exists(path) or not os.access(path, os.R_OK):
                 continue
             uevent_path = f"/sys/class/hidraw/hidraw{i}/device/uevent"
             try:
@@ -404,8 +404,13 @@ class ControllerButtonMonitor:
                 fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
                 key_bits = bytearray(96)  # covers up to KEY_MAX (0x2ff)
                 fcntl.ioctl(fd, _eviocgbit(EV_KEY, len(key_bits)), key_bits)
-                # Standard gamepad devices advertise BTN_SOUTH (0x130) or BTN_SELECT (0x13a)
-                if self._has_evdev_bit(key_bits, 0x130) or self._has_evdev_bit(key_bits, 0x13A):
+                # Match standard gamepads (BTN_SOUTH/BTN_SELECT) or rear grip nodes (BTN_GRIPL/BTN_TRIGGER_HAPPY1)
+                if (
+                    self._has_evdev_bit(key_bits, 0x130)
+                    or self._has_evdev_bit(key_bits, 0x13A)
+                    or self._has_evdev_bit(key_bits, 0x224)
+                    or self._has_evdev_bit(key_bits, 0x2C0)
+                ):
                     gamepads.append(path)
             except Exception:
                 pass
