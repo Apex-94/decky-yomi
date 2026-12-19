@@ -848,5 +848,44 @@ for line in sys.stdin:
             self.assertTrue(mon.start())
             mock_evdev.assert_called_once()
 
+    def test_controller_monitor_inputplumber_readonly_and_evdev_disconnect(self):
+        from unittest.mock import patch
+        from backend.controller_monitor import ControllerButtonMonitor
+
+        mon = ControllerButtonMonitor()
+        self.assertEqual(mon._match_hidraw_protocol("HID_ID=0003:000028DE:00001205"), "steam_deck")
+        self.assertEqual(mon._match_hidraw_protocol("HID_ID=0003:000028DE:000012FB"), "inputplumber")
+
+        # InputPlumber (12FB) must NEVER be opened O_RDWR or receive CLEAR_DIGITAL_MAPPINGS (0x81)
+        def fake_find():
+            mon.device_protocol = "inputplumber"
+            mon.device_is_primary_iface = False
+            return "/dev/hidraw9"
+
+        with patch.object(mon, "find_hidraw_device", side_effect=fake_find), \
+             patch("os.open", return_value=42) as mock_open, \
+             patch("fcntl.ioctl") as mock_ioctl, \
+             patch("threading.Thread") as mock_thread:
+            mock_thread.return_value.start.return_value = None
+            self.assertTrue(mon._start_hidraw())
+            mock_open.assert_called_once_with("/dev/hidraw9", os.O_RDONLY | os.O_NONBLOCK)
+            mock_ioctl.assert_not_called()
+            mon.running = False
+            mon.device_fd = None
+
+        # Disconnecting an evdev fd must clear its stuck buttons without affecting other sources
+        mon.hidraw_buttons = {"L4"}
+        mon.evdev_fds = [10, 11]
+        mon.evdev_fd_to_path = {10: "/dev/input/event18", 11: "/dev/input/event20"}
+        mon.evdev_states = {10: {"SELECT"}, 11: {"A"}}
+        mon._sync_evdev_buttons()
+        self.assertEqual(mon.get_pressed_buttons(), {"L4", "SELECT", "A"})
+
+        with patch("os.close"):
+            mon._drop_evdev_fd(10, reason="ENODEV")
+        mon._sync_evdev_buttons()
+        self.assertEqual(mon.evdev_fds, [11])
+        self.assertEqual(mon.get_pressed_buttons(), {"L4", "A"})
+
 if __name__ == "__main__":
     unittest.main()
