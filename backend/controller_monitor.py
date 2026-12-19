@@ -205,16 +205,17 @@ class ControllerButtonMonitor:
 
     @staticmethod
     def _match_hidraw_protocol(uevent_upper: str) -> Optional[str]:
+        # Only match Valve Steam Deck (28DE:1205) and InputPlumber virtual Deck (28DE:12FB).
+        # Never open 1A86:* Legion Go S vendor hidraw nodes — InputPlumber hides the gamepad
+        # interface (:1.6) and reading the remaining interfaces can stall controller input.
         if "28DE" in uevent_upper and "1205" in uevent_upper:
             return "steam_deck"
         if "28DE" in uevent_upper and "12FB" in uevent_upper:
             return "inputplumber"
-        if "1A86" in uevent_upper and ("E310" in uevent_upper or "E311" in uevent_upper):
-            return "legion_go_s"
         return None
 
     def find_hidraw_device(self) -> Optional[str]:
-        """Find a supported readable gamepad hidraw device (Steam Deck, InputPlumber, or Legion Go S)."""
+        """Find a supported readable Valve gamepad hidraw device (Steam Deck :1.2 or InputPlumber 12FB)."""
         self.device_is_primary_iface = False
         indices = set(range(32))
         for p in glob.glob("/dev/hidraw*"):
@@ -248,8 +249,8 @@ class ControllerButtonMonitor:
         if not candidates and scanned:
             self._log("info", f"No matching readable hidraw; scanned: {', '.join(scanned[:16])}")
 
-        # Prefer known gamepad USB interfaces (:1.2 for Steam Deck / InputPlumber, :1.6 for Legion Go S)
-        preferred_iface = {"steam_deck": ":1.2/", "inputplumber": ":1.2/", "legion_go_s": ":1.6/"}
+        # Prefer known gamepad USB interfaces (:1.2 for Steam Deck / InputPlumber)
+        preferred_iface = {"steam_deck": ":1.2/", "inputplumber": ":1.2/"}
         for i, path, proto, desc in candidates:
             try:
                 link = os.readlink(f"/sys/class/hidraw/hidraw{i}")
@@ -261,7 +262,7 @@ class ControllerButtonMonitor:
             except Exception:
                 pass
 
-        # Fallback to readable candidate
+        # Fallback to readable candidate that actively yields packets (never blind candidates[-1])
         for i, path, proto, desc in candidates:
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -277,12 +278,6 @@ class ControllerButtonMonitor:
             except Exception:
                 pass
 
-        if candidates:
-            _, path, proto, desc = candidates[-1]
-            self.device_protocol = proto
-            self.device_is_primary_iface = False
-            self._log("info", f"Selected fallback {proto} controller: {desc}")
-            return path
         return None
 
     def find_fakeinput_ring(self) -> Optional[str]:
@@ -504,15 +499,18 @@ class ControllerButtonMonitor:
             self._log("info", f"Opened evdev gamepad(s): {', '.join(added)}")
         return added
 
-    def _start_evdev(self) -> bool:
+    def _start_evdev(self, allow_empty: bool = False) -> bool:
         added = self._refresh_evdev_devices(quiet=False)
-        if not added and not self.evdev_fds:
+        if not added and not self.evdev_fds and not allow_empty:
             return False
 
         self.running = True
         self.evdev_thread = threading.Thread(target=self._evdev_read_loop, daemon=True)
         self.evdev_thread.start()
-        self._log("info", f"Started evdev monitor ({len(self.evdev_fds)} active)")
+        if self.evdev_fds:
+            self._log("info", f"Started evdev monitor ({len(self.evdev_fds)} active)")
+        else:
+            self._log("info", "Started evdev hotplug watcher (0 gamepads at startup; waiting for game)")
         return True
 
     def _close_evdev(self):
@@ -535,12 +533,12 @@ class ControllerButtonMonitor:
         hidraw_ok = self._start_hidraw()
         if hidraw_ok:
             if self.device_protocol != "steam_deck":
-                # Keep hotplug-safe evdev running alongside read-only InputPlumber / Legion Go S hidraw
-                self._start_evdev()
+                # Keep hotplug-safe evdev watcher running alongside read-only InputPlumber hidraw
+                self._start_evdev(allow_empty=True)
             return True
         if self._start_fakeinput_ring():
             return True
-        if self._start_evdev():
+        if self._start_evdev(allow_empty=True):
             return True
 
         self._log("warning", "No compatible hidraw, evdev, or DroidDeck ring device found")

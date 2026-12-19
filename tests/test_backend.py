@@ -779,26 +779,27 @@ for line in sys.stdin:
                 mon.stop()
 
     def test_controller_monitor_legion_go_s_hidraw_packet(self):
+        from unittest.mock import patch
         from backend.controller_monitor import ControllerButtonMonitor
 
         mon = ControllerButtonMonitor()
-        self.assertEqual(mon._match_hidraw_protocol("HID_ID=0003:00001A86:0000E310"), "legion_go_s")
-        self.assertEqual(mon._match_hidraw_protocol("HID_ID=0003:00001A86:0000E311"), "legion_go_s")
+        # 1A86:* Legion Go S vendor hidraw nodes must NOT be opened (InputPlumber hides :1.6)
+        self.assertIsNone(mon._match_hidraw_protocol("HID_ID=0003:00001A86:0000E310"))
+        self.assertIsNone(mon._match_hidraw_protocol("HID_ID=0003:00001A86:0000E311"))
         self.assertEqual(mon._match_hidraw_protocol("HID_ID=0003:000028DE:00001205"), "steam_deck")
+        self.assertEqual(mon._match_hidraw_protocol("HID_ID=0003:000028DE:000012FB"), "inputplumber")
         self.assertIsNone(mon._match_hidraw_protocol("HID_ID=0003:0000045E:0000028E"))
 
-        # Byte 0: DPAD_UP (0x10) | STEAM (0x01)
-        # Byte 1: L1 (0x10) | A (0x01)
-        # Byte 2: SELECT (0x40) | Y2/R4 (0x02) | Y1/L4 (0x01)
-        pkt = bytearray(32)
-        pkt[0] = 0x11
-        pkt[1] = 0x11
-        pkt[2] = 0x43
-        mon._process_legion_go_s_packet(bytes(pkt))
-        self.assertEqual(
-            mon.get_pressed_buttons(),
-            {"DPAD_UP", "STEAM", "L1", "A", "SELECT", "L4", "R4"},
-        )
+        # Hotplug watcher must start even when 0 evdev gamepads exist at startup
+        with patch.object(mon, "find_evdev_devices", return_value=[]):
+            self.assertTrue(mon._start_evdev(allow_empty=True))
+            try:
+                self.assertTrue(mon.running)
+                self.assertIsNotNone(mon.evdev_thread)
+                self.assertTrue(mon.evdev_thread.is_alive())
+            finally:
+                mon.stop()
+        self.assertFalse(mon.running)
 
     def test_controller_monitor_evdev_multi_device_and_fallback(self):
         from unittest.mock import patch
