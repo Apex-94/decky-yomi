@@ -32,6 +32,9 @@ await until(() => panel.querySelector("input")?.value.includes("風"), "Panel di
 host("read").click();
 await until(() => dialogText().includes("風"), "Overlay did not recognize the sample");
 
+await tap("ArrowRight");
+await tap("BracketRight");
+if (host("scene").value !== "0") throw new Error("Overlay navigation reached the game");
 await tap("KeyX");
 await until(() => dialogText().includes("Back"), "Details did not open");
 await tap("KeyB");

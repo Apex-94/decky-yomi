@@ -778,5 +778,163 @@ for line in sys.stdin:
             finally:
                 mon.stop()
 
+    def test_controller_monitor_hid_ids_and_empty_start(self):
+        from unittest.mock import patch
+        from backend.controller_monitor import ControllerButtonMonitor
+
+        mon = ControllerButtonMonitor()
+        for pid in ("12fe", "12FF", "12FB", "12F0"):
+            with self.subTest(pid=pid):
+                self.assertEqual(mon._match_hidraw_protocol(f"HID_ID=0003:000028DE:0000{pid}"), "inputplumber")
+        for device in ("1A86:0000E310", "1A86:0000E311", "17EF:000061EB", "045E:0000028E", "28DE:000012FD"):
+            self.assertIsNone(mon._match_hidraw_protocol(
+                f"HID_ID=0003:0000{device}\nHID_NAME=28DE:1205\nHID_UNIQ=12FF"
+            ))
+
+        # Hotplug watcher must start even when 0 evdev gamepads exist at startup
+        with patch.object(mon, "find_evdev_devices", return_value=[]):
+            self.assertTrue(mon._start_evdev(allow_empty=True))
+            try:
+                self.assertTrue(mon.running)
+                self.assertIsNotNone(mon.evdev_thread)
+                self.assertTrue(mon.evdev_thread.is_alive())
+            finally:
+                mon.stop()
+        self.assertFalse(mon.running)
+
+    def test_legion_go_virtual_reports_and_reconnect(self):
+        from unittest.mock import mock_open, patch
+        from backend.controller_monitor import ControllerButtonMonitor
+
+        mon = ControllerButtonMonitor()
+        path = "/dev/hidraw8"
+        with patch("glob.glob", return_value=[path]), patch("os.access", return_value=True), \
+             patch("builtins.open", mock_open(read_data="HID_ID=0003:000028DE:000012FF\n")), \
+             patch("os.open", return_value=42) as opened, patch("fcntl.ioctl") as ioctl, \
+             patch("threading.Thread"), patch("os.close"), patch("os.read") as read:
+            self.assertTrue(mon.start())
+            opened.assert_called_once_with(path, os.O_RDONLY | os.O_NONBLOCK)
+            ioctl.assert_not_called()
+
+            # The Xbox clone may contain A for the same physical button as L4.
+            mon.evdev_states[8] = {"A"}
+            mon._sync_evdev_buttons()
+            for invalid in (bytes(64), bytes.fromhex("01000940") + bytes(12)):
+                read.return_value = invalid
+                mon._read_inputplumber()
+                self.assertFalse(mon.inputplumber_active)
+                self.assertEqual(mon.get_pressed_buttons(), {"A"})
+
+            for offset, mask, button in (
+                (13, 2, "L4"), (13, 4, "R4"), (9, 128, "L5"), (10, 1, "R5"),
+                (8, 8, "L1"), (8, 4, "R1"), (9, 1, "DPAD_UP"), (9, 8, "DPAD_DOWN"),
+                (9, 4, "DPAD_LEFT"), (9, 2, "DPAD_RIGHT"), (9, 16, "SELECT"),
+            ):
+                report = bytearray(64)
+                report[:4] = bytes.fromhex("01000940")
+                report[offset] = mask
+                read.return_value = report
+                mon._read_inputplumber()
+                self.assertEqual(mon.get_pressed_buttons(), {button})
+
+            read.side_effect = OSError("disconnected")
+            mon._read_inputplumber()
+            self.assertIsNone(mon.device_fd)
+            self.assertFalse(mon.inputplumber_active)
+            self.assertEqual(mon.get_pressed_buttons(), set())
+            self.assertEqual(mon.find_hidraw_device(virtual_only=True), path)
+            self.assertTrue(mon._open_inputplumber(path))
+            read.side_effect = None
+            mon._read_inputplumber()
+            self.assertEqual(mon.get_pressed_buttons(), {"SELECT"})
+            mon.stop()
+
+    def test_controller_monitor_evdev_multi_device_and_fallback(self):
+        from unittest.mock import patch
+        from backend.controller_monitor import (
+            ABS_HAT0X,
+            ABS_HAT0Y,
+            ABS_RZ,
+            ABS_Z,
+            EV_ABS,
+            EV_KEY,
+            ControllerButtonMonitor,
+        )
+
+        mon = ControllerButtonMonitor()
+        mon.evdev_abs_ranges[10] = {ABS_Z: (0, 255), ABS_RZ: (0, 1023)}
+
+        # Device fd 10: A, SELECT, L2 > 50%, DPAD_LEFT
+        mon._process_evdev_event(10, EV_KEY, 0x130, 1)  # BTN_SOUTH -> A
+        mon._process_evdev_event(10, EV_KEY, 0x13A, 1)  # BTN_SELECT -> SELECT
+        mon._process_evdev_event(10, EV_ABS, ABS_Z, 200)
+        mon._process_evdev_event(10, EV_ABS, ABS_RZ, 100)
+        mon._process_evdev_event(10, EV_ABS, ABS_HAT0X, -1)
+        # Device fd 11: Y1/L4 (BTN_TRIGGER_HAPPY1) + R4 (BTN_GRIPR) + DPAD_DOWN
+        mon._process_evdev_event(11, EV_KEY, 0x2C0, 1)
+        mon._process_evdev_event(11, EV_KEY, 0x225, 1)
+        mon._process_evdev_event(11, EV_ABS, ABS_HAT0Y, 1)
+        mon._sync_evdev_buttons()
+
+        self.assertEqual(
+            mon.get_pressed_buttons(),
+            {"A", "SELECT", "L2", "DPAD_LEFT", "L4", "R4", "DPAD_DOWN"},
+        )
+
+        # Release SELECT and DPAD_LEFT
+        mon._process_evdev_event(10, EV_KEY, 0x13A, 0)
+        mon._process_evdev_event(10, EV_ABS, ABS_HAT0X, 0)
+        mon._sync_evdev_buttons()
+        self.assertEqual(
+            mon.get_pressed_buttons(),
+            {"A", "L2", "L4", "R4", "DPAD_DOWN"},
+        )
+
+        # Verify fallback order: hidraw None -> ring None -> evdev
+        with patch.object(mon, "find_hidraw_device", return_value=None), \
+             patch.object(mon, "find_fakeinput_ring", return_value=None), \
+             patch.object(mon, "_start_evdev", return_value=True) as mock_evdev:
+            self.assertTrue(mon.start())
+            mock_evdev.assert_called_once()
+
+    def test_controller_monitor_inputplumber_readonly_and_evdev_disconnect(self):
+        from unittest.mock import patch
+        from backend.controller_monitor import ControllerButtonMonitor
+
+        mon = ControllerButtonMonitor()
+        self.assertEqual(mon._match_hidraw_protocol("HID_ID=0003:000028DE:00001205"), "steam_deck")
+        self.assertEqual(mon._match_hidraw_protocol("HID_ID=0003:000028DE:000012FB"), "inputplumber")
+
+        # InputPlumber (12FB) must NEVER be opened O_RDWR or receive CLEAR_DIGITAL_MAPPINGS (0x81)
+        def fake_find():
+            mon.device_protocol = "inputplumber"
+            mon.device_is_primary_iface = False
+            return "/dev/hidraw9"
+
+        with patch.object(mon, "find_hidraw_device", side_effect=fake_find), \
+             patch("os.open", return_value=42) as mock_open, \
+             patch("fcntl.ioctl") as mock_ioctl, \
+             patch("threading.Thread") as mock_thread:
+            mock_thread.return_value.start.return_value = None
+            self.assertTrue(mon._start_hidraw())
+            mock_open.assert_called_once_with("/dev/hidraw9", os.O_RDONLY | os.O_NONBLOCK)
+            mock_ioctl.assert_not_called()
+            mon.running = False
+            mon.device_fd = None
+
+        # Disconnecting an evdev fd must clear its stuck buttons without affecting other sources
+        mon.hidraw_buttons = {"L4"}
+        mon.evdev_fds = [10, 11]
+        mon.evdev_fd_to_path = {10: "/dev/input/event18", 11: "/dev/input/event20"}
+        mon.evdev_states = {10: {"SELECT"}, 11: {"A"}}
+        mon._sync_evdev_buttons()
+        self.assertEqual(mon.get_pressed_buttons(), {"L4", "SELECT", "A"})
+
+        with patch("os.close"):
+            mon._drop_evdev_fd(10, reason="ENODEV")
+        mon._sync_evdev_buttons()
+        self.assertEqual(mon.evdev_fds, [11])
+        self.assertEqual(mon.get_pressed_buttons(), {"L4", "A"})
+
 if __name__ == "__main__":
     unittest.main()

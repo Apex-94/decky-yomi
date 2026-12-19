@@ -88,9 +88,15 @@ class ShortcutManager {
   private prevButtons: Set<string> = new Set();
   private navRepeatState: { button: string; nextAt: number } | null = null;
   private pendingBRelease = false;
+  private pendingYRelease = false;
   private ignoreCancelUntil = 0;
   private hidrawActive = false;
   private releaseFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private settingsLoaded = false;
+  private evdevFallback = false;
+  private modalMounted = false;
+  private captureId = 0;
+  private closeOnRelease = false;
 
   private state: OverlayState = {
     visible: false,
@@ -116,14 +122,24 @@ class ShortcutManager {
     this.refreshSettings();
   }
 
+  public setTrigger(trigger: Settings["hotkey_trigger"]): void {
+    if (trigger === this.currentTrigger) return;
+    this.currentTrigger = trigger;
+    this.closeOnRelease = false;
+    this.holdStartTime = null;
+    this.isTriggered = false;
+    this.updateState({ holding: false, triggerButton: trigger });
+  }
+
   public async refreshSettings(): Promise<void> {
     try {
       const settings = await call<[], Settings>("get_settings");
       if (settings && settings.hotkey_trigger) {
-        this.currentTrigger = settings.hotkey_trigger;
+        this.setTrigger(settings.hotkey_trigger);
       }
+      this.settingsLoaded = true;
     } catch {
-      this.currentTrigger = "L4";
+      this.settingsLoaded = false;
     }
   }
 
@@ -208,13 +224,10 @@ class ShortcutManager {
 
   public stop(): void {
     this.isRunning = false;
+    this.dismiss();
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
-    }
-    if (this.autoDismissTimer) {
-      clearTimeout(this.autoDismissTimer);
-      this.autoDismissTimer = null;
     }
     if (this.previewTimer) {
       clearTimeout(this.previewTimer);
@@ -292,7 +305,8 @@ class ShortcutManager {
   }
 
   public async requestDismissAfterRelease(): Promise<void> {
-    if (this.shouldIgnoreModalCancel()) return;
+    if (!this.state.visible || this.shouldIgnoreModalCancel()) return;
+    const captureId = this.captureId;
     if (this.state.detailsOpen) {
       this.closeDetails();
       return;
@@ -303,29 +317,25 @@ class ShortcutManager {
     }
     try {
       const res = await call<[], { success: boolean; buttons: string[] }>("get_hidraw_button_state");
+      if (captureId !== this.captureId) return;
       if (res?.success && Array.isArray(res.buttons) && res.buttons.includes("B")) {
         this.pendingBRelease = true;
         if (this.releaseFallbackTimer) clearTimeout(this.releaseFallbackTimer);
         this.releaseFallbackTimer = setTimeout(() => {
           this.releaseFallbackTimer = null;
-          if (this.pendingBRelease) {
-            this.pendingBRelease = false;
-            if (this.state.detailsOpen) {
-              this.closeDetails();
-            } else {
-              this.dismiss();
-            }
-          }
+          if (this.pendingBRelease) void this.requestDismissAfterRelease();
         }, 350);
         return;
       }
     } catch {
       // Fallback to immediate dismiss if hidraw query fails
     }
-    this.dismiss();
+    if (captureId === this.captureId) this.dismiss();
   }
 
   public dismiss(): void {
+    this.captureId++;
+    this.closeOnRelease = false;
     if (this.autoDismissTimer) {
       clearTimeout(this.autoDismissTimer);
       this.autoDismissTimer = null;
@@ -336,6 +346,7 @@ class ShortcutManager {
     }
     this.autoDismissPaused = false;
     this.pendingBRelease = false;
+    this.pendingYRelease = false;
     this.updateState({
       visible: false,
       loading: false,
@@ -346,6 +357,7 @@ class ShortcutManager {
 
   public async triggerCapture(region?: any): Promise<void> {
     if (this.state.loading) return;
+    const captureId = ++this.captureId;
 
     if (this.autoDismissTimer) {
       clearTimeout(this.autoDismissTimer);
@@ -356,6 +368,7 @@ class ShortcutManager {
     // Ensure holding badge & region guide are hidden before taking screenshot
     this.hideRegionPreview();
     this.pendingBRelease = false;
+    this.pendingYRelease = false;
     this.updateState({
       visible: false,
       holding: false,
@@ -368,10 +381,11 @@ class ShortcutManager {
 
     // Give Gamescope/CEF a frame (~90ms) to paint without any overlay before PipeWire captures
     await new Promise((r) => setTimeout(r, 90));
+    if (captureId !== this.captureId) return;
 
     // Show the loading indicator only after capture_screen (~230ms) has grabbed the clean frame
     const loadingRevealTimer = setTimeout(() => {
-      if (this.state.loading) {
+      if (captureId === this.captureId && this.state.loading) {
         this.updateState({
           visible: true,
           loadingMessage: "Reading Japanese dialogue...",
@@ -386,6 +400,7 @@ class ShortcutManager {
         String((Router as any)?.MainRunningApp?.appid ?? "")
       );
       clearTimeout(loadingRevealTimer);
+      if (captureId !== this.captureId) return;
 
       if (result.error) {
         this.updateState({
@@ -401,26 +416,40 @@ class ShortcutManager {
           result,
           error: null,
         });
-
-        // Auto-dismiss after 30s of inactivity
-        this.resetAutoDismiss(30000);
       }
+      this.resetAutoDismiss();
     } catch (e) {
       clearTimeout(loadingRevealTimer);
+      if (captureId !== this.captureId) return;
       this.updateState({
         visible: true,
         loading: false,
         error: String(e),
         result: null,
       });
+      this.resetAutoDismiss();
     }
   }
 
-  private handleOverlayNavigation(buttons: Set<string>): void {
+  public setModalMounted(mounted: boolean): void {
+    this.modalMounted = mounted;
+  }
+
+  public handleModalButton(button: string, repeat = false): void {
+    if (!this.modalMounted || !this.evdevFallback || !this.state.visible || this.state.loading) return;
+    if (this.pendingBRelease || (repeat && !button.startsWith("DPAD_"))) return;
+    if (button === "Y") {
+      this.emitAction("recapture");
+      return;
+    }
+    this.handleOverlayNavigation(new Set([button]), new Set());
+  }
+
+  private handleOverlayNavigation(buttons: Set<string>, previous = this.prevButtons): void {
     const now = Date.now();
     const newlyPressed = new Set<string>();
     buttons.forEach((b) => {
-      if (!this.prevButtons.has(b)) newlyPressed.add(b);
+      if (!previous.has(b)) newlyPressed.add(b);
     });
 
     if (newlyPressed.has("B")) {
@@ -443,19 +472,15 @@ class ShortcutManager {
       }
       return;
     }
-    if (this.state.error || !this.state.result) {
-      if (newlyPressed.has("Y")) {
-        this.emitAction("recapture");
-      } else if (newlyPressed.size > 0) {
-        this.resetAutoDismiss();
-      }
+    if (newlyPressed.size > 0) this.resetAutoDismiss();
+    // Re-capture hides the modal to get a clean frame. Wait for Y to be up first.
+    if (newlyPressed.has("Y")) this.pendingYRelease = true;
+    if (this.pendingYRelease && !buttons.has("Y")) {
+      this.pendingYRelease = false;
+      this.emitAction("recapture");
       return;
     }
-
-    // Any non-dismiss controller button press counts as user interaction
-    if (newlyPressed.size > 0) {
-      this.resetAutoDismiss();
-    }
+    if (this.state.error || !this.state.result) return;
 
     // Single-press actions
     if (newlyPressed.has("A")) {
@@ -463,8 +488,6 @@ class ShortcutManager {
     } else if (newlyPressed.has("X")) {
       this.setDetailsOpen(!this.state.detailsOpen);
       this.emitAction("toggle_details");
-    } else if (newlyPressed.has("Y")) {
-      this.emitAction("recapture");
     } else if (!this.state.detailsOpen && newlyPressed.has("L1")) {
       this.emitAction("prev_defined");
     } else if (!this.state.detailsOpen && newlyPressed.has("R1")) {
@@ -501,10 +524,13 @@ class ShortcutManager {
   }
 
   private async pollButtons(): Promise<void> {
+    if (!this.settingsLoaded) {
+      await this.refreshSettings();
+    }
     if (this.currentTrigger === "none" && !this.state.visible) return;
 
     try {
-      const res = await call<[], { success: boolean; buttons: string[] }>(
+      const res = await call<[], { success: boolean; buttons: string[]; evdev_fallback?: boolean }>(
         "get_hidraw_button_state"
       );
       if (!res || !res.success) {
@@ -512,11 +538,18 @@ class ShortcutManager {
         return;
       }
       this.hidrawActive = true;
+      this.evdevFallback = !!res.evdev_fallback;
 
       const buttons = new Set(res.buttons || []);
 
-      if (this.state.visible && !this.state.loading) {
-        this.handleOverlayNavigation(buttons);
+      if (this.modalMounted && this.state.visible && !this.state.loading) {
+        // Steam may stop sending game-facing events while its modal owns focus.
+        // Keep polling the shortcut and B release, but dispatch each action only once.
+        if (this.evdevFallback) {
+          this.handleOverlayNavigation(buttons.has("B") ? new Set(["B"]) : new Set());
+        } else {
+          this.handleOverlayNavigation(buttons);
+        }
       } else {
         this.navRepeatState = null;
       }
@@ -535,7 +568,8 @@ class ShortcutManager {
           // Held for >= 380ms
           this.isTriggered = true;
           this.updateState({ holding: false });
-          this.handleShortcutFired();
+          if (this.state.visible) this.closeOnRelease = true;
+          else void this.triggerCapture();
         }
       } else {
         if (this.holdStartTime !== null) {
@@ -543,6 +577,7 @@ class ShortcutManager {
         }
         this.holdStartTime = null;
         this.isTriggered = false;
+        if (this.closeOnRelease) this.dismiss();
       }
 
       this.prevButtons = buttons;
@@ -565,16 +600,6 @@ class ShortcutManager {
         return buttons.has("SELECT");
       default:
         return buttons.has("L4");
-    }
-  }
-
-  private handleShortcutFired(): void {
-    if (this.state.visible) {
-      // If overlay is already up, pressing the shortcut dismisses it
-      this.dismiss();
-    } else {
-      // Trigger new capture
-      this.triggerCapture();
     }
   }
 }

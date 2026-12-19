@@ -10,12 +10,13 @@ const { outputText } = ts.transpileModule(source, {
 });
 
 let pressed = [];
+let evdevFallback = false;
 const Router = {};
 const capturedApps = [];
 async function call(route, region, appId) {
   if (route === "capture_and_analyze") capturedApps.push(appId);
   if (route === "get_settings") return { hotkey_trigger: "L4" };
-  if (route === "get_hidraw_button_state") return { success: true, buttons: pressed };
+  if (route === "get_hidraw_button_state") return { success: true, buttons: pressed, evdev_fallback: evdevFallback };
   return {};
 }
 
@@ -61,6 +62,36 @@ async function main() {
   // Prime hidraw poll with no buttons pressed
   pressed = [];
   await sm.pollButtons();
+
+  pressed = ["A"];
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), [], "No controller action before Steam mounts the modal");
+  pressed = [];
+
+  // Steam can stop feeding the game-facing pad once a native modal owns input.
+  sm.setModalMounted(true);
+  evdevFallback = true;
+  await sm.pollButtons();
+  sm.handleModalButton("DPAD_RIGHT");
+  sm.handleModalButton("L1");
+  pressed = ["L1"];
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), ["next_word", "prev_defined"]);
+  evdevFallback = false;
+  pressed = ["R1"];
+  await sm.pollButtons();
+  sm.handleModalButton("R1");
+  assert.deepEqual(actions.splice(0), ["next_defined"]);
+  pressed = [];
+  await sm.pollButtons();
+
+  // Re-reading removes the overlay for a screenshot only after Y is up.
+  pressed = ["Y"];
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), []);
+  pressed = [];
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), ["recapture"]);
 
   // A saves, X toggles Details (must not save)
   pressed = ["A"];
@@ -162,6 +193,32 @@ async function main() {
     await capture;
   }
   assert.deepEqual(capturedApps, ["42", "73", ""]);
+
+  // Hold-to-close must retain focus through release, including after a binding change.
+  sm.setTrigger("select");
+  pressed = ["SELECT"];
+  await sm.pollButtons();
+  sm.holdStartTime -= 500;
+  sm.setTrigger("R4");
+  pressed = ["R4"];
+  await sm.pollButtons();
+  assert.equal(sm.isTriggered, false);
+  sm.holdStartTime -= 500;
+  await sm.pollButtons();
+  assert.equal(sm.isTriggered, true);
+  assert.equal(sm.getState().visible, true);
+  pressed = [];
+  await sm.pollButtons();
+  assert.equal(sm.getState().visible, false);
+
+  // A late OCR result cannot reopen a closed modal.
+  const capture = sm.triggerCapture();
+  const delay = [...scheduledTimers.values()].find(timer => timer.ms === 90);
+  delay.fn();
+  await Promise.resolve();
+  sm.dismiss();
+  await capture;
+  assert.equal(sm.getState().visible, false);
 
   unsub();
   sm.stop();

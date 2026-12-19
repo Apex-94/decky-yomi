@@ -104,6 +104,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         patch as Record<string, any>
       );
       setSettings(updated);
+      if ("hotkey_trigger" in patch) shortcutManager.setTrigger(updated.hotkey_trigger);
     } catch (e) {
       setImportStatus("Could not save settings: " + String(e));
     }
@@ -319,10 +320,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
               { label: "Disabled", data: "none" },
             ]}
             selectedOption={settings.hotkey_trigger || "L4"}
-            onChange={(opt) => {
-              updateSetting("hotkey_trigger", opt.data);
-              shortcutManager.refreshSettings();
-            }}
+            onChange={(opt) => updateSetting("hotkey_trigger", opt.data)}
           />
         </PanelSectionRow>
       </PanelSection>
