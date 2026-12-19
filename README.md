@@ -67,6 +67,17 @@ sudo systemctl restart plugin_loader
 
 If you want to pre-install Python dependencies manually before deploying, run `./backend/install_deps.sh`.
 
+## Legion Go shortcuts on SteamOS
+
+When InputPlumber exposes a readable virtual Deck controller, choose the shortcut in **Settings → In-Game Shortcut Button**. The default [InputPlumber mappings](https://github.com/ShadowBlip/InputPlumber/blob/1b56e81b22df93d3b43959cf782389355f43002e/src/input/target/steam_deck_uhid.rs#L198-L205) use the following buttons.
+
+| Handheld | L4 | R4 | L5 | R5 |
+| --- | --- | --- | --- | --- |
+| [Legion Go S](https://github.com/ShadowBlip/InputPlumber/blob/1b56e81b22df93d3b43959cf782389355f43002e/src/input/source/hidraw/legion_go_s/mod.rs#L138-L152) | Y1 | Y2 | — | — |
+| [Legion Go and Go 2](https://github.com/ShadowBlip/InputPlumber/blob/1b56e81b22df93d3b43959cf782389355f43002e/src/input/source/hidraw/legion_go/mod.rs#L146-L154) | Y1 | Y3 | Y2 | M3 |
+
+Look for `Using InputPlumber Deck reports` in the plugin log. If only an Xbox pad is available, try **Select / View**. A paddle mapped to A or X on that pad is indistinguishable from the face button. Leave InputPlumber's device permissions in place.
+
 ## Controls in Overlay
 
 - **D-Pad Left / Right**: Move between words

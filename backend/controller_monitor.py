@@ -1,8 +1,4 @@
-"""Low-level controller button monitor for Steam Deck / Legion Go S (hidraw) and external pads (evdev).
-
-Provides raw button state (including rear grip buttons L4/L5/R4/R5 and Legion Go S Y1/Y2)
-which Steam normally consumes before regular browser window event listeners.
-"""
+"""Controller shortcuts from Steam Deck HID reports, evdev or a DroidDeck ring."""
 
 import fcntl
 import glob
@@ -17,41 +13,14 @@ from typing import Dict, List, Optional, Set, Tuple
 # Steam Deck Controller constants
 VALVE_VID = 0x28DE
 STEAMDECK_PID = 0x1205
-INPUTPLUMBER_PID = 0x12FB
+# InputPlumber src/drivers/steam_deck/mod.rs (ProductId) and steam_deck_uhid.rs.
+INPUTPLUMBER_PIDS = {
+    0x12FE: "Legion Go",
+    0x12FF: "Legion Go S",
+    0x12FB: "Legion Go 2",
+    0x12F0: "Generic Deck",
+}
 PACKET_SIZE = 64
-
-# Lenovo Legion Go S Controller constants (QinHeng Electronics)
-LEGION_GO_S_VID = 0x1A86
-LEGION_GO_S_XINPUT_PID = 0xE310
-LEGION_GO_S_DINPUT_PID = 0xE311
-LEGION_GO_S_PACKET_SIZE = 32
-
-# Button masks in Bytes 0..2 of Legion Go S 32-byte XInputDataReport (msb0 bit order)
-LEGION_GO_S_BUTTONS: Tuple[Tuple[int, int, str], ...] = (
-    # Byte 0
-    (0, 0x80, "DPAD_RIGHT"),
-    (0, 0x40, "DPAD_LEFT"),
-    (0, 0x20, "DPAD_DOWN"),
-    (0, 0x10, "DPAD_UP"),
-    (0, 0x08, "R3"),
-    (0, 0x04, "L3"),
-    (0, 0x02, "QAM"),
-    (0, 0x01, "STEAM"),
-    # Byte 1
-    (1, 0x80, "R2"),
-    (1, 0x40, "R1"),
-    (1, 0x20, "L2"),
-    (1, 0x10, "L1"),
-    (1, 0x08, "Y"),
-    (1, 0x04, "X"),
-    (1, 0x02, "B"),
-    (1, 0x01, "A"),
-    # Byte 2
-    (2, 0x80, "START"),
-    (2, 0x40, "SELECT"),
-    (2, 0x02, "R4"),  # Y2 (rear right)
-    (2, 0x01, "L4"),  # Y1 (rear left)
-)
 
 # Linux evdev constants (pure-Python /dev/input/event* reader, no C compiler required)
 EV_KEY = 0x01
@@ -168,7 +137,7 @@ RBIF_EXTRA_BUTTONS = (
 
 
 class ControllerButtonMonitor:
-    """Monitors controller inputs via /dev/hidraw (Steam Deck / Legion Go S), evdev, or DroidDeck rings."""
+    """Monitors controller inputs via /dev/hidraw (Steam Deck / InputPlumber), evdev, or DroidDeck rings."""
 
     def __init__(self, logger=None):
         self.logger = logger
@@ -195,8 +164,7 @@ class ControllerButtonMonitor:
         self.last_buttons_l: int = 0
         self.last_buttons_h: int = 0
         self.last_ring_buttons: Set[str] = set()
-        self._logged_legion_sample: bool = False
-        self._logged_hidraw_sample: bool = False
+        self.inputplumber_active = False
         self._unmapped_evdev_logged: Set[Tuple[int, int]] = set()
 
     def _log(self, level: str, msg: str):
@@ -204,80 +172,71 @@ class ControllerButtonMonitor:
             getattr(self.logger, level, self.logger.info)(f"[ControllerMonitor] {msg}")
 
     @staticmethod
-    def _match_hidraw_protocol(uevent_upper: str) -> Optional[str]:
-        # Only match Valve Steam Deck (28DE:1205) and InputPlumber virtual Deck (28DE:12FB).
-        # Never open 1A86:* Legion Go S vendor hidraw nodes — InputPlumber hides the gamepad
-        # interface (:1.6) and reading the remaining interfaces can stall controller input.
-        if "28DE" in uevent_upper and "1205" in uevent_upper:
-            return "steam_deck"
-        if "28DE" in uevent_upper and "12FB" in uevent_upper:
-            return "inputplumber"
+    def _match_hidraw_protocol(uevent: str) -> Optional[str]:
+        for line in uevent.splitlines():
+            if not line.startswith("HID_ID="):
+                continue
+            try:
+                bus, vid, pid = (int(part, 16) for part in line[7:].split(":"))
+            except ValueError:
+                return None
+            if bus != 3 or vid != VALVE_VID:
+                return None
+            if pid == STEAMDECK_PID:
+                return "steam_deck"
+            if pid in INPUTPLUMBER_PIDS:
+                return "inputplumber"
+            return None
         return None
 
-    def find_hidraw_device(self) -> Optional[str]:
-        """Find a supported readable Valve gamepad hidraw device (Steam Deck :1.2 or InputPlumber 12FB)."""
+    def find_hidraw_device(self, virtual_only: bool = False) -> Optional[str]:
+        """Select by HID_ID. A UHID target has no physical USB interface number."""
         self.device_is_primary_iface = False
-        indices = set(range(32))
-        for p in glob.glob("/dev/hidraw*"):
-            suffix = p.removeprefix("/dev/hidraw")
-            if suffix.isdigit():
-                indices.add(int(suffix))
-
-        candidates: List[Tuple[int, str, str, str]] = []
-        scanned: List[str] = []
-        for i in sorted(indices):
-            path = f"/dev/hidraw{i}"
-            if not os.path.exists(path):
+        virtual = None
+        deck_fallbacks = []
+        scanned = []
+        for path in sorted(glob.glob("/dev/hidraw*")):
+            sys_path = f"/sys/class/hidraw/{os.path.basename(path)}"
+            try:
+                with open(f"{sys_path}/device/uevent") as f:
+                    content = f.read()
+                hid_id = next((ln for ln in content.splitlines() if ln.startswith("HID_ID=")), "")
+                readable = os.access(path, os.R_OK)
+                scanned.append(f"{path}[{'R' if readable else '-'}]({hid_id})")
+                if not readable:
+                    continue
+                protocol = self._match_hidraw_protocol(hid_id)
+                if protocol == "inputplumber":
+                    pid = int(hid_id.split(":")[-1], 16)
+                    if virtual is None or pid != 0x12F0:
+                        virtual = path, pid
+                elif protocol == "steam_deck" and not virtual_only:
+                    if ":1.2/" not in os.readlink(sys_path):
+                        deck_fallbacks.append(path)
+                        continue
+                    self.device_protocol = protocol
+                    self.device_is_primary_iface = True
+                    self._log("info", f"Found Steam Deck gamepad: {path} ({hid_id})")
+                    return path
+            except OSError:
                 continue
-            readable = os.access(path, os.R_OK)
-            uevent_path = f"/sys/class/hidraw/hidraw{i}/device/uevent"
+        if virtual:
+            path, pid = virtual
+            self.device_protocol = "inputplumber"
+            self._log("info", f"Found InputPlumber {INPUTPLUMBER_PIDS[pid]}: {path} (28de:{pid:04x})")
+            return path
+        # Some Deck-compatible devices omit USB interface numbers. Exclude
+        # mouse and keyboard interfaces by checking the actual input report.
+        for path in deck_fallbacks:
             try:
-                if os.path.exists(uevent_path):
-                    with open(uevent_path, "r") as f:
-                        content = f.read().upper()
-                    hid_id = next((ln for ln in content.splitlines() if ln.startswith("HID_ID=")), "")
-                    hid_name = next((ln for ln in content.splitlines() if ln.startswith("HID_NAME=")), "")
-                    desc = f"{path}[{'R' if readable else '-'}]({hid_id},{hid_name})"
-                    proto = self._match_hidraw_protocol(content) if readable else None
-                    if proto:
-                        candidates.append((i, path, proto, desc))
-                    elif hid_id or hid_name:
-                        scanned.append(desc)
-            except Exception:
-                pass
-
-        if not candidates and scanned:
-            self._log("info", f"No matching readable hidraw; scanned: {', '.join(scanned[:16])}")
-
-        # Prefer known gamepad USB interfaces (:1.2 for Steam Deck / InputPlumber)
-        preferred_iface = {"steam_deck": ":1.2/", "inputplumber": ":1.2/"}
-        for i, path, proto, desc in candidates:
-            try:
-                link = os.readlink(f"/sys/class/hidraw/hidraw{i}")
-                if preferred_iface[proto] in link:
-                    self.device_protocol = proto
-                    self.device_is_primary_iface = proto == "steam_deck"
-                    self._log("info", f"Found {proto} gamepad interface: {desc} link={link}")
-                    return path
-            except Exception:
-                pass
-
-        # Fallback to readable candidate that actively yields packets (never blind candidates[-1])
-        for i, path, proto, desc in candidates:
-            try:
-                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-                readable, _, _ = select.select([fd], [], [], 0.05)
-                if readable:
-                    os.read(fd, PACKET_SIZE)
-                    os.close(fd)
-                    self.device_protocol = proto
-                    self.device_is_primary_iface = False
-                    self._log("info", f"Found active {proto} controller: {desc}")
-                    return path
-                os.close(fd)
-            except Exception:
-                pass
-
+                with open(path, "rb", buffering=0) as device:
+                    if select.select([device], [], [], 0.05)[0] and self._is_deck_report(device.read(PACKET_SIZE)):
+                        self.device_protocol = "steam_deck"
+                        return path
+            except OSError:
+                continue
+        if scanned and not virtual_only:
+            self._log("info", f"No matching readable hidraw; scanned: {', '.join(scanned)}")
         return None
 
     def find_fakeinput_ring(self) -> Optional[str]:
@@ -326,14 +285,16 @@ class ControllerButtonMonitor:
         if not self.device_path:
             return False
 
-        # Only physical Steam Deck (28DE:1205 on :1.2/) is safe for O_RDWR + CLEAR_DIGITAL_MAPPINGS (0x81).
-        # Never send 0x81 to InputPlumber (28DE:12FB) or Legion Go S — doing so can lock up all buttons.
+        if self.device_protocol == "inputplumber":
+            return self._open_inputplumber(self.device_path)
+
         allow_clear_mappings = self.device_protocol == "steam_deck" and self.device_is_primary_iface
         if allow_clear_mappings:
             try:
                 self.device_fd = os.open(self.device_path, os.O_RDWR | os.O_NONBLOCK)
                 self._log("info", f"Opened {self.device_path} with O_RDWR")
             except Exception:
+                allow_clear_mappings = False
                 self.device_fd = None
         if self.device_fd is None:
             try:
@@ -358,6 +319,48 @@ class ControllerButtonMonitor:
         self.thread.start()
         self._log("info", f"Started monitoring {self.device_path} ({self.device_protocol})")
         return True
+
+    def _open_inputplumber(self, path: str) -> bool:
+        try:
+            self.device_fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            self._log("warning", f"Cannot read {path}: {exc}")
+            return False
+        self.device_path = path
+        self._log("info", f"Opened {path} read-only, waiting for Deck reports")
+        return True
+
+    @staticmethod
+    def _is_deck_report(packet: bytes) -> bool:
+        return len(packet) == PACKET_SIZE and packet[:3] == b"\x01\x00\x09"
+
+    def _read_inputplumber(self):
+        try:
+            packet = os.read(self.device_fd, PACKET_SIZE)
+            if not packet:
+                raise OSError("EOF")
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            self._log("info", f"InputPlumber disconnected: {self.device_path} ({exc})")
+            os.close(self.device_fd)
+            self.device_fd = None
+            self.inputplumber_active = False
+            self.last_buttons_l = self.last_buttons_h = 0
+            self.hidraw_buttons.clear()
+            self._merge_buttons()
+            return
+
+        if not self._is_deck_report(packet):
+            return
+        if not self.inputplumber_active:
+            # Steam's Xbox clone can turn a paddle press into A, X or a bumper.
+            # Use only the pre-remap reports once we know they are arriving.
+            self._close_evdev()
+            self._merge_buttons()
+            self.inputplumber_active = True
+            self._log("info", f"Using InputPlumber Deck reports from {self.device_path}")
+        self._process_packet(packet)
 
     def _start_fakeinput_ring(self) -> bool:
         self.ring_path = self.find_fakeinput_ring()
@@ -500,14 +503,16 @@ class ControllerButtonMonitor:
         return added
 
     def _start_evdev(self, allow_empty: bool = False) -> bool:
-        added = self._refresh_evdev_devices(quiet=False)
+        added = self._refresh_evdev_devices(quiet=False) if self.device_fd is None else []
         if not added and not self.evdev_fds and not allow_empty:
             return False
 
         self.running = True
         self.evdev_thread = threading.Thread(target=self._evdev_read_loop, daemon=True)
         self.evdev_thread.start()
-        if self.evdev_fds:
+        if self.device_fd is not None:
+            self._log("info", "Started InputPlumber monitor")
+        elif self.evdev_fds:
             self._log("info", f"Started evdev monitor ({len(self.evdev_fds)} active)")
         else:
             self._log("info", "Started evdev hotplug watcher (0 gamepads at startup; waiting for game)")
@@ -533,8 +538,7 @@ class ControllerButtonMonitor:
         hidraw_ok = self._start_hidraw()
         if hidraw_ok:
             if self.device_protocol != "steam_deck":
-                # Keep hotplug-safe evdev watcher running alongside read-only InputPlumber hidraw
-                self._start_evdev(allow_empty=True)
+                return self._start_evdev(allow_empty=True)
             return True
         if self._start_fakeinput_ring():
             return True
@@ -562,6 +566,8 @@ class ControllerButtonMonitor:
 
         self._close_evdev()
         self._close_ring()
+        self.inputplumber_active = False
+        self.last_buttons_l = self.last_buttons_h = 0
         self.hidraw_buttons.clear()
 
         with self.lock:
@@ -694,18 +700,32 @@ class ControllerButtonMonitor:
         next_rescan = time.monotonic() + 2.0
         while self.running:
             now = time.monotonic()
-            if now >= next_rescan:
+            if now >= next_rescan and not self.inputplumber_active:
+                if self.device_fd is None:
+                    path = self.find_hidraw_device(virtual_only=True)
+                    if path:
+                        self._open_inputplumber(path)
                 self._refresh_evdev_devices(quiet=True)
                 next_rescan = now + 2.0
 
-            if not self.evdev_fds:
+            fds = list(self.evdev_fds)
+            if self.device_fd is not None:
+                fds.append(self.device_fd)
+            if not fds:
                 time.sleep(0.25)
                 continue
 
             try:
-                readable, _, _ = select.select(list(self.evdev_fds), [], [], 0.1)
+                readable, _, _ = select.select(fds, [], [], 0.1)
                 if not readable:
                     continue
+                if self.device_fd in readable:
+                    readable.remove(self.device_fd)
+                    self._read_inputplumber()
+                    if self.device_fd is None:
+                        next_rescan = 0.0
+                    if self.inputplumber_active:
+                        continue
                 disconnected = False
                 for fd in readable:
                     try:
@@ -747,36 +767,13 @@ class ControllerButtonMonitor:
                     continue
 
                 packet = os.read(self.device_fd, PACKET_SIZE)
-                if not self._logged_hidraw_sample and packet and self.device_protocol != "steam_deck":
-                    self._logged_hidraw_sample = True
-                    self._log("info", f"First {self.device_protocol} packet: len={len(packet)} hdr={packet[:16].hex()}")
-                if self.device_protocol == "legion_go_s":
-                    if len(packet) >= 3:
-                        self._process_legion_go_s_packet(packet)
-                elif len(packet) >= 16:
+                if self._is_deck_report(packet):
                     self._process_packet(packet)
             except (OSError, ValueError):
                 time.sleep(0.1)
             except Exception as e:
                 self._log("warning", f"Read loop error: {e}")
                 time.sleep(0.1)
-
-    def _process_legion_go_s_packet(self, data: bytes):
-        if not self._logged_legion_sample:
-            self._logged_legion_sample = True
-            self._log("info", f"First Legion Go S packet: len={len(data)} hdr={data[:4].hex()}")
-        active: Set[str] = set()
-        for byte_idx, mask, name in LEGION_GO_S_BUTTONS:
-            if data[byte_idx] & mask:
-                active.add(name)
-
-        changed = active != self.hidraw_buttons
-        if changed:
-            self.hidraw_buttons = active
-            self._merge_buttons()
-
-        if changed and active:
-            self._log("info", f"Buttons active: {sorted(active)}")
 
     def _process_packet(self, data: bytes):
         try:
