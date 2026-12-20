@@ -8,7 +8,8 @@ import select
 import struct
 import threading
 import time
-from typing import Dict, List, Optional, Set, Tuple
+from contextlib import suppress
+from typing import Dict, Optional, Set, Tuple
 
 # Steam Deck Controller constants
 VALVE_VID = 0x28DE
@@ -145,11 +146,9 @@ class ControllerButtonMonitor:
         self.device_fd: Optional[int] = None
         self.device_protocol: str = "steam_deck"
         self.device_is_primary_iface: bool = False
-        self.evdev_fds: List[int] = []
         self.evdev_fd_to_path: Dict[int, str] = {}
         self.evdev_states: Dict[int, Set[str]] = {}
         self.evdev_abs_ranges: Dict[int, Dict[int, Tuple[int, int]]] = {}
-        self.last_evdev_buttons: Set[str] = set()
         self.evdev_buttons: Set[str] = set()
         self.hidraw_buttons: Set[str] = set()
         self.ring_path: Optional[str] = None
@@ -403,150 +402,100 @@ class ControllerButtonMonitor:
         byte_idx = code >> 3
         return byte_idx < len(mask_bytes) and bool(mask_bytes[byte_idx] & (1 << (code & 7)))
 
-    def find_evdev_devices(self, quiet: bool = False) -> List[str]:
-        """Find all /dev/input/event* devices that expose gamepad buttons."""
+    def _refresh_evdev_devices(self):
+        """Probe new event nodes and keep the same descriptor for reading."""
         paths = []
-        for p in glob.glob("/dev/input/event*"):
-            suffix = p.removeprefix("/dev/input/event")
+        for path in glob.glob("/dev/input/event*"):
+            suffix = path.removeprefix("/dev/input/event")
             if suffix.isdigit():
-                paths.append((int(suffix), p))
-        paths.sort()
-
-        gamepads: List[str] = []
-        skipped: List[str] = []
-        for _, path in paths:
-            fd = None
+                paths.append((int(suffix), path))
+        for _, path in sorted(paths):
+            if path in self.evdev_fd_to_path.values():
+                continue
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-                name_buf = bytearray(256)
-                dev_name = path
-                try:
-                    fcntl.ioctl(fd, _eviocgname(len(name_buf)), name_buf)
-                    dev_name = name_buf.split(b"\x00", 1)[0].decode("utf-8", errors="replace") or path
-                except Exception:
-                    pass
-                key_bits = bytearray(96)  # covers up to KEY_MAX (0x2ff)
-                fcntl.ioctl(fd, _eviocgbit(EV_KEY, len(key_bits)), key_bits)
-                # Match standard gamepads (BTN_SOUTH/BTN_SELECT) or rear grip nodes (BTN_GRIPL/BTN_TRIGGER_HAPPY1)
-                if (
-                    self._has_evdev_bit(key_bits, 0x130)
-                    or self._has_evdev_bit(key_bits, 0x13A)
-                    or self._has_evdev_bit(key_bits, 0x224)
-                    or self._has_evdev_bit(key_bits, 0x2C0)
-                ):
-                    gamepads.append(path)
-                else:
-                    skipped.append(f"{path}({dev_name})")
-            except Exception:
-                pass
-            finally:
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except Exception:
-                        pass
-        if skipped and not quiet:
-            self._log("info", f"evdev non-gamepad readable nodes: {', '.join(skipped[:12])}")
-        return gamepads
-
-    def _open_evdev_path(self, path: str) -> Optional[str]:
-        if path in self.evdev_fd_to_path.values():
-            return None
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-            name_buf = bytearray(256)
-            dev_name = path
+            except OSError:
+                continue
             try:
-                fcntl.ioctl(fd, _eviocgname(len(name_buf)), name_buf)
-                dev_name = name_buf.split(b"\x00", 1)[0].decode("utf-8", errors="replace") or path
-            except Exception:
-                pass
-            abs_ranges: Dict[int, Tuple[int, int]] = {}
-            for abs_code in (ABS_Z, ABS_RZ):
-                try:
-                    buf = bytearray(24)
-                    fcntl.ioctl(fd, _eviocgabs(abs_code), buf)
-                    _val, minimum, maximum, _fuzz, _flat, _res = struct.unpack("6i", buf)
-                    if maximum > minimum:
-                        abs_ranges[abs_code] = (minimum, maximum)
-                except Exception:
-                    pass
-            self.evdev_fds.append(fd)
-            self.evdev_fd_to_path[fd] = path
-            self.evdev_states[fd] = set()
-            self.evdev_abs_ranges[fd] = abs_ranges
-            return f"{path}({dev_name})"
-        except Exception as e:
-            self._log("warning", f"Failed to open evdev {path}: {e}")
-            return None
+                key_bits = bytearray(96)
+                fcntl.ioctl(fd, _eviocgbit(EV_KEY, len(key_bits)), key_bits)
+                # BTN_SOUTH, BTN_SELECT, BTN_GRIPL or BTN_TRIGGER_HAPPY1.
+                if not any(self._has_evdev_bit(key_bits, code) for code in (0x130, 0x13A, 0x224, 0x2C0)):
+                    continue
+                self.evdev_abs_ranges[fd] = self._evdev_trigger_ranges(fd)
+                self.evdev_states[fd] = set()
+                self.evdev_fd_to_path[fd] = path
+            except OSError:
+                continue
+            finally:
+                if fd not in self.evdev_fd_to_path:
+                    with suppress(OSError):
+                        os.close(fd)
+
+            name = bytearray(256)
+            with suppress(OSError):
+                fcntl.ioctl(fd, _eviocgname(len(name)), name)
+            label = name.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            self._log("info", f"Opened evdev gamepad: {path} ({label})")
+
+    @staticmethod
+    def _evdev_trigger_ranges(fd: int) -> Dict[int, Tuple[int, int]]:
+        ranges = {}
+        for code in (ABS_Z, ABS_RZ):
+            buf = bytearray(24)
+            try:
+                fcntl.ioctl(fd, _eviocgabs(code), buf)
+            except OSError:
+                continue
+            _, minimum, maximum, _, _, _ = struct.unpack("6i", buf)
+            if maximum > minimum:
+                ranges[code] = (minimum, maximum)
+        return ranges
 
     def _drop_evdev_fd(self, fd: int, reason: str = ""):
         path = self.evdev_fd_to_path.pop(fd, f"fd={fd}")
-        if fd in self.evdev_fds:
-            self.evdev_fds.remove(fd)
         self.evdev_states.pop(fd, None)
         self.evdev_abs_ranges.pop(fd, None)
-        try:
+        with suppress(OSError):
             os.close(fd)
-        except Exception:
-            pass
         self._log("info", f"evdev device disconnected: {path}{f' ({reason})' if reason else ''}")
 
-    def _refresh_evdev_devices(self, quiet: bool = True) -> List[str]:
-        added: List[str] = []
-        for path in self.find_evdev_devices(quiet=quiet):
-            label = self._open_evdev_path(path)
-            if label:
-                added.append(label)
-        if added:
-            self._log("info", f"Opened evdev gamepad(s): {', '.join(added)}")
-        return added
-
-    def _start_evdev(self, allow_empty: bool = False) -> bool:
-        added = self._refresh_evdev_devices(quiet=False) if self.device_fd is None else []
-        if not added and not self.evdev_fds and not allow_empty:
-            return False
-
+    def _start_evdev(self) -> bool:
+        # Start the watcher even when Steam has yet to create the gamepad.
+        if self.device_fd is None:
+            self._refresh_evdev_devices()
         self.running = True
         self.evdev_thread = threading.Thread(target=self._evdev_read_loop, daemon=True)
         self.evdev_thread.start()
         if self.device_fd is not None:
             self._log("info", "Started InputPlumber monitor")
-        elif self.evdev_fds:
-            self._log("info", f"Started evdev monitor ({len(self.evdev_fds)} active)")
+        elif self.evdev_fd_to_path:
+            self._log("info", f"Started evdev monitor ({len(self.evdev_fd_to_path)} active)")
         else:
             self._log("info", "Started evdev hotplug watcher (0 gamepads at startup; waiting for game)")
         return True
 
     def _close_evdev(self):
-        for fd in list(self.evdev_fds):
-            try:
+        for fd in self.evdev_fd_to_path:
+            with suppress(OSError):
                 os.close(fd)
-            except Exception:
-                pass
-        self.evdev_fds = []
         self.evdev_fd_to_path.clear()
         self.evdev_states.clear()
         self.evdev_abs_ranges.clear()
-        self.last_evdev_buttons.clear()
         self.evdev_buttons.clear()
 
     def start(self) -> bool:
         if self.running:
             return True
 
-        hidraw_ok = self._start_hidraw()
-        if hidraw_ok:
-            if self.device_protocol != "steam_deck":
-                return self._start_evdev(allow_empty=True)
+        if self._start_hidraw():
+            # InputPlumber and its evdev fallback share one polling thread.
+            if self.device_protocol == "inputplumber":
+                return self._start_evdev()
             return True
         if self._start_fakeinput_ring():
             return True
-        if self._start_evdev(allow_empty=True):
-            return True
-
-        self._log("warning", "No compatible hidraw, evdev, or DroidDeck ring device found")
-        return False
+        return self._start_evdev()
 
     def stop(self):
         self.running = False
@@ -685,12 +634,9 @@ class ControllerButtonMonitor:
             self.current_buttons = self.hidraw_buttons | self.evdev_buttons
 
     def _sync_evdev_buttons(self):
-        merged: Set[str] = set()
-        for s in self.evdev_states.values():
-            merged |= s
-        if merged != self.last_evdev_buttons:
-            self.last_evdev_buttons = set(merged)
-            self.evdev_buttons = set(merged)
+        merged = set().union(*self.evdev_states.values())
+        if merged != self.evdev_buttons:
+            self.evdev_buttons = merged
             self._merge_buttons()
             if merged:
                 self._log("info", f"Buttons active: {sorted(merged)}")
@@ -705,10 +651,10 @@ class ControllerButtonMonitor:
                     path = self.find_hidraw_device(virtual_only=True)
                     if path:
                         self._open_inputplumber(path)
-                self._refresh_evdev_devices(quiet=True)
+                self._refresh_evdev_devices()
                 next_rescan = now + 2.0
 
-            fds = list(self.evdev_fds)
+            fds = list(self.evdev_fd_to_path)
             if self.device_fd is not None:
                 fds.append(self.device_fd)
             if not fds:
@@ -747,7 +693,7 @@ class ControllerButtonMonitor:
                 if disconnected:
                     next_rescan = 0.0
             except (OSError, ValueError):
-                for fd in list(self.evdev_fds):
+                for fd in list(self.evdev_fd_to_path):
                     try:
                         os.fstat(fd)
                     except OSError:

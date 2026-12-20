@@ -792,8 +792,8 @@ for line in sys.stdin:
             ))
 
         # Hotplug watcher must start even when 0 evdev gamepads exist at startup
-        with patch.object(mon, "find_evdev_devices", return_value=[]):
-            self.assertTrue(mon._start_evdev(allow_empty=True))
+        with patch("glob.glob", return_value=[]):
+            self.assertTrue(mon._start_evdev())
             try:
                 self.assertTrue(mon.running)
                 self.assertIsNotNone(mon.evdev_thread)
@@ -801,6 +801,34 @@ for line in sys.stdin:
             finally:
                 mon.stop()
         self.assertFalse(mon.running)
+
+    def test_evdev_rescan_keeps_the_probed_gamepad_and_closes_rejected_nodes(self):
+        from unittest.mock import call, patch
+        from backend.controller_monitor import ControllerButtonMonitor
+
+        mon = ControllerButtonMonitor()
+        pad, keyboard, gone = (f"/dev/input/event{i}" for i in (1, 2, 3))
+
+        def ioctl(fd, request, buf):
+            if fd == 13:
+                raise OSError("disconnected during probe")
+            if fd == 11 and len(buf) == 96:
+                buf[0x13A // 8] |= 1 << (0x13A % 8)  # BTN_SELECT
+
+        with patch("glob.glob", side_effect=[[keyboard, gone, pad], [pad]]), \
+             patch("os.open", side_effect=[11, 12, 13]) as opened, \
+             patch("fcntl.ioctl", side_effect=ioctl), patch("os.close") as closed:
+            mon._refresh_evdev_devices()
+            mon.evdev_states[11].add("SELECT")
+            mon._refresh_evdev_devices()
+            self.assertEqual(opened.call_args_list, [
+                call(path, os.O_RDONLY | os.O_NONBLOCK) for path in (pad, keyboard, gone)
+            ])
+            self.assertEqual(mon.evdev_fd_to_path, {11: pad})
+            self.assertEqual(mon.evdev_states, {11: {"SELECT"}})
+            self.assertEqual(closed.call_args_list, [call(12), call(13)])
+            mon.stop()
+            closed.assert_called_with(11)
 
     def test_legion_go_virtual_reports_and_reconnect(self):
         from unittest.mock import mock_open, patch
@@ -924,7 +952,6 @@ for line in sys.stdin:
 
         # Disconnecting an evdev fd must clear its stuck buttons without affecting other sources
         mon.hidraw_buttons = {"L4"}
-        mon.evdev_fds = [10, 11]
         mon.evdev_fd_to_path = {10: "/dev/input/event18", 11: "/dev/input/event20"}
         mon.evdev_states = {10: {"SELECT"}, 11: {"A"}}
         mon._sync_evdev_buttons()
@@ -933,7 +960,7 @@ for line in sys.stdin:
         with patch("os.close"):
             mon._drop_evdev_fd(10, reason="ENODEV")
         mon._sync_evdev_buttons()
-        self.assertEqual(mon.evdev_fds, [11])
+        self.assertEqual(mon.evdev_fd_to_path, {11: "/dev/input/event20"})
         self.assertEqual(mon.get_pressed_buttons(), {"L4", "A"})
 
 if __name__ == "__main__":
