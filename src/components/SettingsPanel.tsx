@@ -1,20 +1,17 @@
 import { useEffect, useState, FC } from "react";
-import {
-  PanelSection,
-  PanelSectionRow,
-  ToggleField,
-  SliderField,
-  DropdownItem,
-  ButtonItem,
-  DialogButton,
-  Focusable,
-  TextField,
-} from "@decky/ui";
+import { PanelSection, PanelSectionRow, ToggleField, SliderField, DropdownItem } from "@decky/ui";
 import { call } from "../utils/diagnostics";
-import { openFilePicker, FileSelectionType, toaster } from "@decky/api";
 import { DownloadManager } from "./DownloadManager";
 import { shortcutManager, resolveRegionBox } from "../utils/shortcutManager";
 import type { AIStatus, CustomDictInfo, EngineStatus, Settings } from "../utils/types";
+import { OcrSettings } from "./OcrSettings";
+import { AiSettings } from "./AiSettings";
+import { DictionarySettings } from "./DictionarySettings";
+
+export interface SettingsSectionProps {
+  settings: Settings;
+  updateSetting: (key: keyof Settings, value: any) => Promise<void>;
+}
 
 interface SettingsPanelProps {
   engineStatus?: EngineStatus | null;
@@ -31,18 +28,10 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
 }) => {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [saving, setSaving] = useState(false);
-  const [importingDict, setImportingDict] = useState(false);
   const [importStatus, setImportStatus] = useState<string | null>(null);
   const [customDicts, setCustomDicts] = useState<CustomDictInfo[]>([]);
   const [pinPreview, setPinPreview] = useState(false);
   const [aiStatus, setAiStatus] = useState<AIStatus | null>(null);
-  const [detectingRegion, setDetectingRegion] = useState(false);
-  const [aiActionStatus, setAiActionStatus] = useState<string | null>(null);
-  const [slmEndpointDraft, setSlmEndpointDraft] = useState("");
-  const [slmModelDraft, setSlmModelDraft] = useState("");
-  const [slmApiKeyDraft, setSlmApiKeyDraft] = useState("");
-  const [availableModels, setAvailableModels] = useState<string[]>([]);
-  const [fetchingModels, setFetchingModels] = useState(false);
 
   const refreshCustomDicts = () => {
     call<[], CustomDictInfo[]>("get_custom_dicts")
@@ -69,9 +58,6 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         settled = true;
         clearTimeout(stallTimer);
         setSettings(loaded);
-        setSlmEndpointDraft(loaded.ai_slm_endpoint ?? "");
-        setSlmModelDraft(loaded.ai_slm_model ?? "");
-        setSlmApiKeyDraft("");
       })
       .catch((e) => {
         settled = true;
@@ -113,183 +99,6 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
   const updateSetting = (key: keyof Settings, value: any) =>
     updateSettingsBatch({ [key]: value });
 
-  const handleAutoDetectRegion = async () => {
-    setDetectingRegion(true);
-    setImportStatus(null);
-    try {
-      const res = await call<
-        [],
-        {
-          success: boolean;
-          region?: { x: number; y: number; w: number; h: number };
-          box_count?: number;
-          error?: string;
-        }
-      >("detect_dialogue_region");
-      if (res.success && res.region) {
-        const wPct = Math.max(5, Math.min(100, Math.round(res.region.w)));
-        const hPct = Math.max(5, Math.min(100, Math.round(res.region.h)));
-        const xPct = Math.max(0, Math.min(100 - wPct, Math.round(res.region.x)));
-        const yPct = Math.max(0, Math.min(100 - hPct, Math.round(res.region.y)));
-        await updateSettingsBatch({
-          ocr_mode: "custom",
-          custom_region_x: xPct,
-          custom_region_y: yPct,
-          custom_region_w: wPct,
-          custom_region_h: hPct,
-        });
-        toaster.toast({
-          title: "Decky Yomi",
-          body: `Dialogue box locked: ${xPct}%, ${yPct}% (${wPct}%×${hPct}%)`,
-        });
-      } else {
-        toaster.toast({
-          title: "Decky Yomi",
-          body: res.error || "No dialogue text boxes detected on screen",
-        });
-      }
-    } catch (e) {
-      toaster.toast({ title: "Decky Yomi", body: "Auto-detect failed: " + String(e) });
-    }
-    setDetectingRegion(false);
-  };
-
-  const handleImportYomitanDict = async () => {
-    setImportingDict(true);
-    setImportStatus(null);
-    try {
-      const res = await openFilePicker(
-        FileSelectionType.FILE,
-        "/home/deck",
-        true,
-        false,
-        undefined,
-        ["zip"]
-      );
-
-      const targetPath = res.realpath || res.path;
-      if (targetPath) {
-        setImportStatus(`Importing ${targetPath.split("/").pop()}...`);
-        const result = await call<[string], { imported: boolean; title?: string; terms?: number; ignored_banks?: string[]; error?: string }>(
-          "import_yomitan_dict",
-          targetPath
-        );
-
-        if (result.imported) {
-          const skipped = result.ignored_banks?.length ? ` · Skipped banks: ${result.ignored_banks.join(", ")}` : "";
-          const msg = `Imported "${result.title}" (${result.terms} terms)${skipped}`;
-          setImportStatus(`✅ ${msg}`);
-          refreshCustomDicts();
-          try {
-            toaster.toast({
-              title: "Decky Yomi",
-              body: msg,
-              duration: 4000,
-            });
-          } catch {}
-        } else {
-          setImportStatus(`❌ Import failed: ${result.error}`);
-        }
-      }
-    } catch (e) {
-      console.error("Yomitan dict file picker failed:", e);
-      setImportStatus("Import cancelled or failed");
-    }
-    setImportingDict(false);
-  };
-
-  const handleDownloadPixivDict = async () => {
-    setImportingDict(true);
-    setImportStatus("Downloading & importing Pixiv Encyclopedia (Full)... This may take a few minutes.");
-    try {
-      const result = await call<[string], { imported: boolean; title?: string; terms?: number; error?: string }>(
-        "download_pixiv_dict",
-        "full"
-      );
-      if (result.imported) {
-        const msg = `Imported "${result.title}" (${result.terms?.toLocaleString()} terms)`;
-        setImportStatus(`✅ ${msg}`);
-        refreshCustomDicts();
-        try {
-          toaster.toast({
-            title: "Decky Yomi",
-            body: msg,
-            duration: 4000,
-          });
-        } catch {}
-      } else {
-        setImportStatus(`❌ Pixiv download failed: ${result.error}`);
-      }
-    } catch (e) {
-      setImportStatus(`❌ Pixiv download failed: ${String(e)}`);
-    }
-    setImportingDict(false);
-  };
-
-  const handleDeleteCustomDict = async (table: string, name: string) => {
-    try {
-      const res = await call<[string], { deleted: boolean; error?: string }>("delete_custom_dict", table);
-      if (res.deleted) {
-        setImportStatus(`Removed "${name}"`);
-        if (settings?.dict_priority_order?.includes(table)) {
-          updateSetting(
-            "dict_priority_order",
-            settings.dict_priority_order.filter((id) => id !== table)
-          );
-        }
-        refreshCustomDicts();
-      } else if (res.error) {
-        setImportStatus(`❌ ${res.error}`);
-      }
-    } catch (e) {
-      setImportStatus(`❌ Could not remove "${name}": ${String(e)}`);
-    }
-  };
-
-  const getOrderedDictionaries = () => {
-    const customFirst = settings?.custom_dict_priority ?? true;
-    const defaultSortedCustom = [...customDicts].sort((a, b) => {
-      const aPixiv = a.name.toLowerCase().includes("pixiv") ? 0 : 1;
-      const bPixiv = b.name.toLowerCase().includes("pixiv") ? 0 : 1;
-      return aPixiv - bPixiv || a.name.localeCompare(b.name);
-    });
-    const customItems = defaultSortedCustom.map((d) => ({
-      id: d.table,
-      label: d.name,
-      terms: d.terms,
-      isCustom: true,
-    }));
-    const jmdictItem = { id: "jmdict", label: "JMdict (Built-in)", terms: null as number | null, isCustom: false };
-    const defaultList = customFirst ? [...customItems, jmdictItem] : [jmdictItem, ...customItems];
-
-    const savedOrder = settings?.dict_priority_order ?? [];
-    if (!savedOrder.length) return defaultList;
-
-    const byId = new Map(defaultList.map((d) => [d.id, d]));
-    const ordered: typeof defaultList = [];
-    for (const id of savedOrder) {
-      const item = byId.get(id);
-      if (item) {
-        ordered.push(item);
-        byId.delete(id);
-      }
-    }
-    for (const item of defaultList) {
-      if (byId.has(item.id)) ordered.push(item);
-    }
-    return ordered;
-  };
-
-  const moveDictionary = (dictId: string, delta: -1 | 1) => {
-    const ordered = getOrderedDictionaries();
-    const idx = ordered.findIndex((d) => d.id === dictId);
-    const targetIdx = idx + delta;
-    if (idx < 0 || targetIdx < 0 || targetIdx >= ordered.length) return;
-    const nextOrder = ordered.map((d) => d.id);
-    [nextOrder[idx], nextOrder[targetIdx]] = [nextOrder[targetIdx], nextOrder[idx]];
-    updateSetting("dict_priority_order", nextOrder);
-  };
-
   if (!settings) {
     return (
       <PanelSection title="⚙️ Settings">
@@ -327,262 +136,14 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         </PanelSectionRow>
       </PanelSection>
 
-      {/* ── OCR Engine & Processing ── */}
-      <PanelSection title="🔧 OCR & Pre-Processing">
-        <PanelSectionRow>
-          <DropdownItem
-            label="OCR Engine"
-            description="MeikiOCR is much faster and trained for game/VN text; Manga-OCR is best for manga"
-            rgOptions={[
-              { label: "MeikiOCR (Fast Game/VN ONNX)", data: "meikiocr" },
-              { label: "Manga-OCR (Vertical Manga / PyTorch)", data: "manga_ocr" },
-            ]}
-            selectedOption={settings.ocr_engine || "meikiocr"}
-            onChange={(opt) => updateSetting("ocr_engine", opt.data)}
-          />
-        </PanelSectionRow>
-
-
-        <PanelSectionRow>
-          <DropdownItem
-            label="Capture Region Preset"
-            description="Area of screen fed into Japanese OCR"
-            rgOptions={[
-              { label: "Auto-Detect Dialogue Box (AI)", data: "auto" },
-              { label: "VN Dialogue Box (Bottom 30%)", data: "bottom_30" },
-              { label: "VN Dialogue Box (Bottom 40%)", data: "bottom_40" },
-              { label: "Screen Center (50%)", data: "center" },
-              { label: "Custom Region (Sliders)", data: "custom" },
-              { label: "Full Screen (100%)", data: "fullscreen" },
-            ]}
-            selectedOption={
-              settings.ocr_mode === "region" ? "bottom_30" : (settings.ocr_mode || "bottom_30")
-            }
-            onChange={(opt) => updateSetting("ocr_mode", opt.data)}
-          />
-        </PanelSectionRow>
-
-        {(() => {
-          const box = resolveRegionBox(settings);
-          return (
-            <>
-              <PanelSectionRow>
-                <div style={{ width: "100%", padding: "4px 0" }}>
-                  <div
-                    style={{
-                      position: "relative",
-                      width: "100%",
-                      aspectRatio: "16 / 10",
-                      background: "linear-gradient(135deg, #121722 0%, #1b2434 100%)",
-                      borderRadius: "6px",
-                      border: "1px solid rgba(255,255,255,0.18)",
-                      overflow: "hidden",
-                    }}
-                  >
-                    <div
-                      style={{
-                        position: "absolute",
-                        left: `${box.x}%`,
-                        top: `${box.y}%`,
-                        width: `${box.w}%`,
-                        height: `${box.h}%`,
-                        border: "1.5px dashed #58a6ff",
-                        background: "rgba(88, 166, 255, 0.16)",
-                        boxSizing: "border-box",
-                      }}
-                    >
-                      <div style={{ position: "absolute", left: 0, right: 0, top: "50%", borderTop: "1px solid rgba(255, 215, 0, 0.55)" }} />
-                      <div style={{ position: "absolute", top: 0, bottom: 0, left: "50%", borderLeft: "1px solid rgba(255, 215, 0, 0.45)" }} />
-                    </div>
-                    <div
-                      style={{
-                        position: "absolute",
-                        bottom: "4px",
-                        right: "6px",
-                        fontSize: "10px",
-                        color: "rgba(255,255,255,0.75)",
-                        background: "rgba(0,0,0,0.55)",
-                        padding: "1px 5px",
-                        borderRadius: "4px",
-                      }}
-                    >
-                      {box.x}%, {box.y}% · {box.w}%×{box.h}%
-                    </div>
-                  </div>
-                </div>
-              </PanelSectionRow>
-              <PanelSectionRow>
-                <ButtonItem
-                  layout="below"
-                  disabled={detectingRegion}
-                  onClick={() => { void handleAutoDetectRegion(); }}
-                >
-                  {detectingRegion ? "⏳ Scanning Screen..." : "🎯 Auto-Detect Dialogue Box"}
-                </ButtonItem>
-              </PanelSectionRow>
-              <PanelSectionRow>
-                <ToggleField
-                  label="Show Helper Lines on Screen"
-                  description="Overlay guide lines over the game while positioning"
-                  checked={pinPreview}
-                  onChange={(v) => {
-                    setPinPreview(v);
-                    if (v) {
-                      shortcutManager.showRegionPreview(box, true);
-                    } else {
-                      shortcutManager.hideRegionPreview();
-                    }
-                  }}
-                />
-              </PanelSectionRow>
-            </>
-          );
-        })()}
-
-        {settings.ocr_mode === "custom" && (
-          <>
-            <PanelSectionRow>
-              <div style={{ fontSize: "12px", opacity: 0.85, padding: "2px 0" }}>
-                📐 Custom Box: ({settings.custom_region_x ?? 0}%, {settings.custom_region_y ?? 70}%) — Size: {settings.custom_region_w ?? 100}% × {settings.custom_region_h ?? 30}%
-              </div>
-            </PanelSectionRow>
-            <PanelSectionRow>
-              <SliderField
-                label="Left Offset (X)"
-                description={`${settings.custom_region_x ?? 0}% from left`}
-                min={0}
-                max={90}
-                step={5}
-                value={settings.custom_region_x ?? 0}
-                onChange={(v) => updateSetting("custom_region_x", v)}
-              />
-            </PanelSectionRow>
-            <PanelSectionRow>
-              <SliderField
-                label="Top Offset (Y)"
-                description={`${settings.custom_region_y ?? 70}% from top`}
-                min={0}
-                max={90}
-                step={5}
-                value={settings.custom_region_y ?? 70}
-                onChange={(v) => updateSetting("custom_region_y", v)}
-              />
-            </PanelSectionRow>
-            <PanelSectionRow>
-              <SliderField
-                label="Box Width"
-                description={`${settings.custom_region_w ?? 100}% width`}
-                min={10}
-                max={100}
-                step={5}
-                value={settings.custom_region_w ?? 100}
-                onChange={(v) => updateSetting("custom_region_w", v)}
-              />
-            </PanelSectionRow>
-            <PanelSectionRow>
-              <SliderField
-                label="Box Height"
-                description={`${settings.custom_region_h ?? 30}% height`}
-                min={10}
-                max={100}
-                step={5}
-                value={settings.custom_region_h ?? 30}
-                onChange={(v) => updateSetting("custom_region_h", v)}
-              />
-            </PanelSectionRow>
-            <PanelSectionRow>
-              <ButtonItem
-                layout="below"
-                onClick={async () => {
-                  await updateSetting("custom_region_x", 0);
-                  await updateSetting("custom_region_y", 70);
-                  await updateSetting("custom_region_w", 100);
-                  await updateSetting("custom_region_h", 30);
-                }}
-              >
-                Reset Custom Box to Bottom 30%
-              </ButtonItem>
-            </PanelSectionRow>
-          </>
-        )}
-
-
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Enhance Contrast"
-            description="Boosts text contrast in transparent dialogue boxes"
-            checked={settings.ocr_preprocess ?? true}
-            onChange={(v) => updateSetting("ocr_preprocess", v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Auto-Copy to Clipboard"
-            description="Copies extracted sentence to Linux clipboard (wl-copy)"
-            checked={settings.auto_copy_clipboard ?? false}
-            onChange={(v) => updateSetting("auto_copy_clipboard", v)}
-          />
-        </PanelSectionRow>
-      </PanelSection>
-
-      <PanelSection title="OCR Accuracy">
-        <PanelSectionRow>
-          <ToggleField
-            label="Filter Game HUD & UI Noise"
-            description="Drop RPG status bars, HP/Gold counters, and button hints before word lookup"
-            checked={settings.enable_hud_filter !== false}
-            onChange={(v) => updateSetting("enable_hud_filter", v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Remember Dialogue Area"
-            description="Auto mode learns where dialogue appears in each game. Turn off if text moves."
-            checked={!!settings.enable_roi_cache}
-            onChange={(v) => updateSetting("enable_roi_cache", v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Fix Missing Voicing Marks"
-            description="Use the dictionary to restore marks like ゛ and ゜ in words."
-            checked={settings.enable_mecab_dakuten_fix !== false}
-            onChange={(v) => updateSetting("enable_mecab_dakuten_fix", v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Show Suggested Corrections"
-            description="Choose a suggested change such as か to が. Select it again to undo."
-            checked={settings.enable_soft_hints !== false}
-            onChange={(v) => updateSetting("enable_soft_hints", v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Retry Hard-to-Read Text"
-            description="Try MangaOCR when MeikiOCR is unsure. This can take several seconds."
-            checked={settings.auto_ocr_fallback !== false}
-            onChange={(v) => updateSetting("auto_ocr_fallback", v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Wait for Stable Typewriter Text"
-            description="Sample two close frames so animated dialogue finishes printing before OCR"
-            checked={!!settings.stable_capture}
-            onChange={(v) => updateSetting("stable_capture", v)}
-          />
-        </PanelSectionRow>
-
-      </PanelSection>
+      <OcrSettings
+        settings={settings}
+        updateSetting={updateSetting}
+        pinPreview={pinPreview}
+        setPinPreview={setPinPreview}
+        updateSettingsBatch={updateSettingsBatch}
+        setImportStatus={setImportStatus}
+      />
 
       {/* ── Dictionary Display ── */}
       <PanelSection title="📖 Dictionary Display">
@@ -675,15 +236,8 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         )}
       </PanelSection>
 
-      {/* ── Vocabulary & Mining ── */}
-      
-
       {/* ── Advanced ── */}
       <PanelSection title="🔬 Advanced">
-
-
-
-
         <PanelSectionRow>
           <SliderField
             label="Max Results per Word"
@@ -712,297 +266,22 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         </PanelSectionRow>
       </PanelSection>
 
-      {/* ── Local AI & Memory (Experimental / Optional) ── */}
-      <PanelSection title="🤖 Local AI & Memory">
-        <PanelSectionRow>
-          <SliderField
-            label="AI CPU Thread Cap"
-            description="Limits PyTorch / ONNX threads to protect game frame times"
-            value={settings.ai_cpu_threads ?? 2}
-            min={1}
-            max={4}
-            step={1}
-            showValue={true}
-            onChange={(v) => updateSetting("ai_cpu_threads", v)}
-          />
-        </PanelSectionRow>
+      <AiSettings
+        settings={settings}
+        updateSetting={updateSetting}
+        aiStatus={aiStatus}
+        refreshAiStatus={refreshAiStatus}
+      />
 
-        <PanelSectionRow>
-          <SliderField
-            label="Idle Model Unload"
-            description="Free optional MangaOCR RAM after inactivity (0 = keep loaded)"
-            value={settings.ai_idle_unload_seconds ?? 120}
-            min={0}
-            max={300}
-            step={30}
-            showValue={true}
-            valueSuffix="s"
-            onChange={(v) => updateSetting("ai_idle_unload_seconds", v)}
-          />
-        </PanelSectionRow>
-
-        {aiStatus && (
-          <PanelSectionRow>
-            <div style={{ fontSize: "11px", opacity: 0.78, lineHeight: 1.45, width: "100%" }}>
-              <div>
-                MangaOCR RAM:{" "}
-                <strong>
-                  {aiStatus.manga_ocr_loaded
-                    ? "Loaded"
-                    : aiStatus.manga_ocr_deferred
-                    ? "Deferred (0 MB)"
-                    : "Not Loaded"}
-                </strong>
-              </div>
-            </div>
-          </PanelSectionRow>
-        )}
-
-        <PanelSectionRow>
-          <ButtonItem
-            layout="below"
-            onClick={async () => {
-              try {
-                await call<[], { unloaded: boolean }>("unload_ai_models");
-                setAiActionStatus("Unloaded optional OCR models from RAM.");
-                refreshAiStatus();
-              } catch (e) {
-                setAiActionStatus("Unload failed: " + String(e));
-              }
-            }}
-          >
-            🧹 Unload Optional Models Now
-          </ButtonItem>
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <TextField
-            label="AI Endpoint URL"
-            description="OpenAI-compatible HTTPS URL (Gemini, Groq, OpenRouter) or local/LAN Ollama"
-            placeholder="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-            mustBeURL={false}
-            value={slmEndpointDraft}
-            onChange={(e) => setSlmEndpointDraft(e.target.value)}
-            onBlur={() => {
-              const trimmed = slmEndpointDraft.trim();
-              if (trimmed !== (settings.ai_slm_endpoint ?? "")) {
-                void updateSetting("ai_slm_endpoint", trimmed);
-              }
-            }}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <TextField
-            label="AI Model Name"
-            placeholder="qwen/qwen3.8-27b"
-            value={slmModelDraft}
-            onChange={(e) => setSlmModelDraft(e.target.value)}
-            onBlur={() => {
-              const trimmed = slmModelDraft.trim();
-              setSlmModelDraft(trimmed);
-              if (trimmed !== (settings.ai_slm_model ?? "")) {
-                void updateSetting("ai_slm_model", trimmed);
-              }
-            }}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ButtonItem
-            layout="below"
-            disabled={fetchingModels}
-            onClick={async () => {
-              setFetchingModels(true);
-              setAiActionStatus("Fetching models from endpoint...");
-              try {
-                const res = await call<[string], { ok: boolean; models: string[]; error?: string }>(
-                  "list_ai_models",
-                  slmEndpointDraft.trim() || settings.ai_slm_endpoint || ""
-                );
-                if (res.ok && res.models.length > 0) {
-                  setAvailableModels(res.models);
-                  setAiActionStatus(`Loaded ${res.models.length} models.`);
-                } else {
-                  setAvailableModels([]);
-                  setAiActionStatus(res.error || "No models returned by endpoint.");
-                }
-              } catch (e) {
-                setAiActionStatus("Failed to fetch models: " + String(e));
-              }
-              setFetchingModels(false);
-            }}
-          >
-            {fetchingModels ? "⏳ Fetching Models..." : "🔄 Fetch Available Models"}
-          </ButtonItem>
-        </PanelSectionRow>
-
-        {availableModels.length > 0 && (
-          <PanelSectionRow>
-            <DropdownItem
-              label="Select Fetched Model"
-              rgOptions={availableModels.map((m) => ({ data: m, label: m }))}
-              selectedOption={slmModelDraft || availableModels[0]}
-              onChange={(opt) => {
-                const chosen = String(opt.data);
-                setSlmModelDraft(chosen);
-                void updateSetting("ai_slm_model", chosen);
-              }}
-            />
-          </PanelSectionRow>
-        )}
-
-        <PanelSectionRow>
-          <TextField
-            label={settings.ai_slm_api_key_set ? "API Key (Stored Securely)" : "API Key (Optional)"}
-            description="Saved to owner-only secrets.json (0600), never in config.json"
-            placeholder={settings.ai_slm_api_key_set ? "•••••••• (enter new key to replace)" : "AIza... or gsk_... or sk-or-..."}
-            bIsPassword={true}
-            value={slmApiKeyDraft}
-            onChange={(e) => setSlmApiKeyDraft(e.target.value)}
-            onBlur={() => {
-              const trimmed = slmApiKeyDraft.trim();
-              if (trimmed) {
-                setSlmApiKeyDraft("");
-                void updateSetting("ai_slm_api_key", trimmed);
-                setAiActionStatus("API key saved securely.");
-              }
-            }}
-          />
-        </PanelSectionRow>
-
-        {settings.ai_slm_api_key_set && (
-          <PanelSectionRow>
-            <ButtonItem
-              layout="below"
-              onClick={() => {
-                setSlmApiKeyDraft("");
-                void updateSetting("ai_slm_api_key", "");
-                setAiActionStatus("Stored API key cleared.");
-              }}
-            >
-              🗑️ Clear Stored API Key
-            </ButtonItem>
-          </PanelSectionRow>
-        )}
-
-        {aiActionStatus && (
-          <PanelSectionRow>
-            <div style={{ fontSize: "11px", opacity: 0.85, overflowWrap: "anywhere" }}>
-              {aiActionStatus}
-            </div>
-          </PanelSectionRow>
-        )}
-      </PanelSection>
-
-      {/* ── Appearance ── */}
-      
-
-      {/* ── Custom Dictionaries (Yomitan) ── */}
-      <PanelSection title="📦 Yomitan Dictionaries">
-        <PanelSectionRow>
-          <ToggleField
-            label="Prioritize Custom / Pixiv Dictionaries (1st)"
-            description="Show imported dictionaries (e.g. Pixiv Encyclopedia) before JMdict"
-            checked={settings.custom_dict_priority ?? true}
-            onChange={(val) => updateSetting("custom_dict_priority", val)}
-          />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem
-            layout="below"
-            onClick={handleDownloadPixivDict}
-            disabled={importingDict}
-          >
-            {importingDict ? "⏳ Downloading / Importing..." : "⬇️ Download Pixiv Encyclopedia (Full)"}
-          </ButtonItem>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem
-            layout="below"
-            onClick={handleImportYomitanDict}
-            disabled={importingDict}
-          >
-            {importingDict ? "⏳ Importing..." : "📁 Import Yomitan Dictionary (.zip)"}
-          </ButtonItem>
-        </PanelSectionRow>
-        {(() => {
-          const orderedDicts = getOrderedDictionaries();
-          return (
-            <>
-              {orderedDicts.map((dict, idx) => (
-                <PanelSectionRow key={dict.id}>
-                  <Focusable
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: "6px",
-                      width: "100%",
-                      padding: "4px 0",
-                    }}
-                    flow-children="horizontal"
-                  >
-                    <div style={{ flex: 1, minWidth: 0, fontSize: "12px", overflow: "hidden", textOverflow: "ellipsis" }}>
-                      <strong>#{idx + 1}</strong> {dict.label}
-                      {dict.terms !== null ? ` (${dict.terms.toLocaleString()})` : ""}
-                    </div>
-                    <DialogButton
-                      style={{ minWidth: "34px", width: "34px", padding: "4px" }}
-                      disabled={idx === 0 || saving}
-                      onClick={() => moveDictionary(dict.id, -1)}
-                    >
-                      ▲
-                    </DialogButton>
-                    <DialogButton
-                      style={{ minWidth: "34px", width: "34px", padding: "4px" }}
-                      disabled={idx === orderedDicts.length - 1 || saving}
-                      onClick={() => moveDictionary(dict.id, 1)}
-                    >
-                      ▼
-                    </DialogButton>
-                    {dict.isCustom && (
-                      <DialogButton
-                        style={{ minWidth: "34px", width: "34px", padding: "4px" }}
-                        disabled={importingDict}
-                        onClick={() => handleDeleteCustomDict(dict.id, dict.label)}
-                      >
-                        🗑️
-                      </DialogButton>
-                    )}
-                  </Focusable>
-                </PanelSectionRow>
-              ))}
-              {(settings.dict_priority_order?.length ?? 0) > 0 && (
-                <PanelSectionRow>
-                  <ButtonItem
-                    layout="below"
-                    disabled={saving}
-                    onClick={() => updateSetting("dict_priority_order", [])}
-                  >
-                    ↺ Reset Dictionary Order
-                  </ButtonItem>
-                </PanelSectionRow>
-              )}
-            </>
-          );
-        })()}
-        {importStatus && (
-          <PanelSectionRow>
-            <div
-              style={{
-                fontSize: "11px",
-                padding: "6px 8px",
-                background: "rgba(255, 255, 255, 0.05)",
-                borderRadius: "4px",
-                wordBreak: "break-all",
-              }}
-            >
-              {importStatus}
-            </div>
-          </PanelSectionRow>
-        )}
-      </PanelSection>
+      <DictionarySettings
+        settings={settings}
+        updateSetting={updateSetting}
+        customDicts={customDicts}
+        refreshCustomDicts={refreshCustomDicts}
+        saving={saving}
+        importStatus={importStatus}
+        setImportStatus={setImportStatus}
+      />
 
       {/* ── Setup & In-UI Engine Downloader ── */}
       <DownloadManager
