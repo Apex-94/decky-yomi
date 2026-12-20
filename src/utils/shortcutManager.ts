@@ -93,6 +93,9 @@ class ShortcutManager {
   private hidrawActive = false;
   private releaseFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private settingsLoaded = false;
+  private settingsVisible = false;
+  private inputRevision = 0;
+  private waitForTriggerRelease = false;
   private evdevFallback = false;
   private modalMounted = false;
   private captureId = 0;
@@ -125,21 +128,39 @@ class ShortcutManager {
   public setTrigger(trigger: Settings["hotkey_trigger"]): void {
     if (trigger === this.currentTrigger) return;
     this.currentTrigger = trigger;
+    this.resetTriggerHold();
+  }
+
+  public setSettingsVisible(visible: boolean): void {
+    if (this.settingsVisible === visible) return;
+    this.settingsVisible = visible;
+    if (visible) {
+      this.resetTriggerHold();
+      // A capture started just before the menu opened must not take focus later.
+      if (this.state.loading) this.dismiss();
+    }
+  }
+
+  private resetTriggerHold(): void {
+    this.inputRevision++;
+    this.waitForTriggerRelease = true;
     this.closeOnRelease = false;
     this.holdStartTime = null;
     this.isTriggered = false;
-    this.updateState({ holding: false, triggerButton: trigger });
+    this.updateState({ holding: false, triggerButton: this.currentTrigger });
   }
 
   public async refreshSettings(): Promise<void> {
+    const revision = this.inputRevision;
     try {
       const settings = await call<[], Settings>("get_settings");
+      if (revision !== this.inputRevision) return;
       if (settings && settings.hotkey_trigger) {
         this.setTrigger(settings.hotkey_trigger);
       }
       this.settingsLoaded = true;
     } catch {
-      this.settingsLoaded = false;
+      if (revision === this.inputRevision) this.settingsLoaded = false;
     }
   }
 
@@ -524,15 +545,17 @@ class ShortcutManager {
   }
 
   private async pollButtons(): Promise<void> {
-    if (!this.settingsLoaded) {
-      await this.refreshSettings();
-    }
+    if (this.settingsVisible) return;
+    if (!this.settingsLoaded) return this.refreshSettings();
     if (this.currentTrigger === "none" && !this.state.visible) return;
 
     try {
+      const revision = this.inputRevision;
       const res = await call<[], { success: boolean; buttons: string[]; evdev_fallback?: boolean }>(
         "get_hidraw_button_state"
       );
+      // Discard samples taken before opening Settings or changing the shortcut.
+      if (revision !== this.inputRevision) return;
       if (!res || !res.success) {
         this.hidrawActive = false;
         return;
@@ -556,7 +579,9 @@ class ShortcutManager {
 
       const isTargetPressed = this.currentTrigger !== "none" && this.isTriggerActive(buttons);
 
-      if (isTargetPressed) {
+      if (this.waitForTriggerRelease) {
+        this.waitForTriggerRelease = isTargetPressed;
+      } else if (isTargetPressed) {
         const now = Date.now();
         if (this.holdStartTime === null) {
           this.holdStartTime = now;

@@ -29,6 +29,37 @@ button("Preview Capture Box").click();
 await until(() => deck.querySelector("#decky-yomi-region-guide") && trace().includes("Composition · notification"), "Preview failed to request notification composition");
 button("Capture & Analyze").click();
 await until(() => panel.querySelector("input")?.value.includes("風"), "Panel did not recognize the sample");
+
+// Rebind in the running game. A Select press in Settings must not take focus.
+button("Settings").click();
+const shortcut = () => [...panel.querySelectorAll("select")].find(s => s.textContent.includes("Select / View"));
+await until(shortcut, "Shortcut picker missing");
+async function bindShortcut(label) {
+  const picker = shortcut();
+  const option = [...picker.options].find(o => o.text.startsWith(label));
+  if (!option) throw new Error("Missing shortcut " + label);
+  const before = trace().split("update_settings ·").length;
+  picker.selectedIndex = option.index;
+  picker.dispatchEvent(new frame.Event("change", { bubbles: true }));
+  await until(() => trace().split("update_settings ·").length > before &&
+    shortcut()?.selectedOptions[0]?.text.startsWith(label), "Shortcut save failed for " + label);
+}
+await bindShortcut("R4");
+await bindShortcut("Select");
+await sleep(200); // Allow a neutral controller sample before pressing Select in Settings.
+frame.dispatchEvent(new frame.KeyboardEvent("keydown", { code: "KeyR" }));
+if (!trace().includes("Quick Access input · SELECT")) throw new Error("Select binding did not take effect");
+await sleep(1150);
+if (deck.querySelector("dialog") || host("owner").textContent !== "Input · Quick Access") {
+  throw new Error("Shortcut stole Quick Access focus after R4 to Select");
+}
+frame.session.closeQam();
+await sleep(1100);
+if (deck.querySelector("dialog") || deck.querySelector("#decky-yomi-overlay-container").textContent.includes("Holding")) {
+  throw new Error("Held Select carried over from Settings");
+}
+frame.dispatchEvent(new frame.KeyboardEvent("keyup", { code: "KeyR" }));
+await sleep(200);
 host("read").click();
 await until(() => dialogText().includes("風"), "Overlay did not recognize the sample");
 

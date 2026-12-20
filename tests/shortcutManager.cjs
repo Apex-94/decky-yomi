@@ -1,4 +1,4 @@
-// Exercise v0.2.0 ShortcutManager overlay, Details, and B-release focus safety.
+// Exercise ShortcutManager focus, button releases and shortcut changes.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
@@ -29,6 +29,14 @@ function fakeSetTimeout(fn, ms) {
 }
 function fakeClearTimeout(id) {
   scheduledTimers.delete(id);
+}
+
+function runCaptureDelay() {
+  const entry = [...scheduledTimers].find(([, timer]) => timer.ms === 90);
+  assert.ok(entry, "Expected a pending screen capture");
+  const [id, timer] = entry;
+  scheduledTimers.delete(id);
+  timer.fn();
 }
 
 const api = {};
@@ -187,19 +195,21 @@ async function main() {
   for (const appid of [42, 73, undefined]) {
     Router.MainRunningApp = appid ? { appid } : undefined;
     const capture = sm.triggerCapture();
-    const [id, delay] = [...scheduledTimers].find(([, timer]) => timer.ms === 90);
-    scheduledTimers.delete(id);
-    delay.fn();
+    runCaptureDelay();
     await capture;
   }
   assert.deepEqual(capturedApps, ["42", "73", ""]);
 
   // Hold-to-close must retain focus through release, including after a binding change.
   sm.setTrigger("select");
+  await sm.pollButtons(); // Select is up before a new hold.
   pressed = ["SELECT"];
   await sm.pollButtons();
   sm.holdStartTime -= 500;
   sm.setTrigger("R4");
+  assert.equal(sm.holdStartTime, null);
+  pressed = [];
+  await sm.pollButtons();
   pressed = ["R4"];
   await sm.pollButtons();
   assert.equal(sm.isTriggered, false);
@@ -211,10 +221,48 @@ async function main() {
   await sm.pollButtons();
   assert.equal(sm.getState().visible, false);
 
+  // Issue #14: neither an old R4 hold nor a Select press in Settings can
+  // open the overlay when returning to the game.
+  pressed = ["R4"];
+  await sm.pollButtons();
+  assert.equal(sm.getState().holding, true);
+  pressed = [];
+  const staleRelease = sm.pollButtons();
+  const staleSettings = sm.refreshSettings();
+  sm.setSettingsVisible(true);
+  assert.equal(sm.getState().holding, false);
+  sm.setTrigger("select");
+  await sm.pollButtons(); // A release inside Settings must not arm the shortcut.
+  pressed = ["SELECT"];
+  await sm.pollButtons();
+  assert.equal(sm.getState().holding, false);
+  sm.setSettingsVisible(false);
+  await Promise.all([staleRelease, staleSettings]);
+  assert.equal(sm.getState().triggerButton, "select");
+  await sm.pollButtons();
+  assert.equal(sm.getState().holding, false, "Held Select must be released after returning to the game");
+  pressed = ["R4"];
+  await sm.pollButtons();
+  assert.equal(sm.getState().holding, false);
+  pressed = ["SELECT"];
+  await sm.pollButtons();
+  assert.equal(sm.getState().holding, true, "Fresh Select press must work");
+  pressed = [];
+  await sm.pollButtons();
+
+  // Entering Settings while a capture is pending must preserve menu focus.
+  scheduledTimers.clear();
+  const pending = sm.triggerCapture();
+  sm.setSettingsVisible(true);
+  runCaptureDelay();
+  await pending;
+  assert.equal(sm.getState().visible, false);
+  assert.equal(sm.getState().loading, false);
+  sm.setSettingsVisible(false);
+
   // A late OCR result cannot reopen a closed modal.
   const capture = sm.triggerCapture();
-  const delay = [...scheduledTimers.values()].find(timer => timer.ms === 90);
-  delay.fn();
+  runCaptureDelay();
   await Promise.resolve();
   sm.dismiss();
   await capture;
@@ -222,7 +270,7 @@ async function main() {
 
   unsub();
   sm.stop();
-  console.log("ShortcutManager v0.2.0 controller tests passed.");
+  console.log("ShortcutManager controller tests passed.");
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });
