@@ -50,20 +50,6 @@ def _base_form(part: dict) -> str:
     return part.get("base") or part.get("lemma") or part.get("surface", "")
 
 
-def _polite_non_past(base: str, pos: str) -> str:
-    if base == "来る":
-        return "来ます"
-    if base == "する":
-        return "します"
-    if pos.startswith("形容詞"):
-        return f"{base}です"
-    return base
-
-
-def _te_form_join(stem_part: dict, conn_part: dict) -> str:
-    return stem_part["surface"] + conn_part["surface"]
-
-
 def explain_word_grammar(parts: list[dict], prev_word: dict | None = None, next_word: dict | None = None) -> dict | None:
     """Build deterministic grammar notes for inflected verbs/adjectives or particles.
 

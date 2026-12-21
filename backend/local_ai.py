@@ -11,6 +11,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+
 _SYSTEM_CA_BUNDLES = (
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/tls/certs/ca-bundle.crt",
@@ -430,7 +432,7 @@ class LocalSlmExplainer:
                 text = (
                     ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
                 ).strip()
-            text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+            text = _THINK_TAG_RE.sub("", text).strip()
             if not text:
                 raise ValueError("Empty response from AI endpoint")
             return {"explained": True, "text": text, "source": "slm"}
