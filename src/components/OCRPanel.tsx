@@ -7,7 +7,7 @@ import {
   TextField,
 } from "@decky/ui";
 import { call } from "../utils/diagnostics";
-import { shortcutManager, resolveRegionBox } from "../utils/shortcutManager";
+import { OCR_REGION_OPTIONS, shortcutManager, resolveRegionBox } from "../utils/shortcutManager";
 import type { Region, Settings, AnalysisResult, EngineStatus } from "../utils/types";
 
 interface OCRPanelProps {
@@ -72,14 +72,7 @@ export const OCRPanel: FC<OCRPanelProps> = ({
         <DropdownItem
           label="Capture Region"
           description="Hold L4 in-game or capture below"
-          rgOptions={[
-            { label: "Auto-Detect Dialogue Box (AI)", data: "auto" },
-            { label: "VN Dialogue Box (Bottom 30%)", data: "bottom_30" },
-            { label: "VN Dialogue Box (Bottom 40%)", data: "bottom_40" },
-            { label: "Screen Center (50%)", data: "center" },
-            { label: "Custom Region (Settings)", data: "custom" },
-            { label: "Full Screen (100%)", data: "fullscreen" },
-          ]}
+          rgOptions={OCR_REGION_OPTIONS}
           selectedOption={ocrMode}
           onChange={(opt) => handleModeChange(opt.data)}
         />
