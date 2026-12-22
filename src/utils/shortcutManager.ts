@@ -23,6 +23,15 @@ export interface OverlayState {
   regionPreview: RegionPreview;
 }
 
+export const OCR_REGION_OPTIONS: { label: string; data: Settings["ocr_mode"] }[] = [
+  { label: "Auto-Detect Dialogue Box (AI)", data: "auto" },
+  { label: "VN Dialogue Box (Bottom 30%)", data: "bottom_30" },
+  { label: "VN Dialogue Box (Bottom 40%)", data: "bottom_40" },
+  { label: "Screen Center (50%)", data: "center" },
+  { label: "Custom Region (Sliders)", data: "custom" },
+  { label: "Full Screen (100%)", data: "fullscreen" },
+];
+
 export function resolveRegionBox(
   settings: Partial<
     Pick<

@@ -178,6 +178,10 @@ POS_HINTS = {
     "感動詞": ("interjection",), "接続詞": ("conjunction",),
     "接尾辞": ("suffix",), "接頭辞": ("prefix",),
 }
+_POS_HINT_PATTERNS = {
+    key: tuple(re.compile(r"\b" + hint + r"\b") for hint in hints)
+    for key, hints in POS_HINTS.items()
+}
 
 
 def jmdict_entries(entry, term):
@@ -319,7 +323,7 @@ class JapaneseLookup:
 
     def lookup(self, word):
         reading = hiragana(word.get("base_reading") or word["reading"])
-        hints = POS_HINTS.get(word["pos"].split(",")[0], ())
+        hint_patterns = _POS_HINT_PATTERNS.get(word["pos"].split(",")[0], ())
         terms = word_terms(word)
         if not terms:
             return {"query": "", "entries": [], "kanji": []}
@@ -329,7 +333,7 @@ class JapaneseLookup:
             for item in raw:
                 for entry in jmdict_entries(item, term):
                     tags = {p for sense in entry["senses"] for p in sense["pos"]}
-                    pos_match = any(re.search(r"\b" + hint + r"\b", tag) for hint in hints for tag in tags)
+                    pos_match = any(pat.search(tag) for pat in hint_patterns for tag in tags)
                     common_form = any(f.pri for f in item.kana_forms if f.text == entry["reading"])
                     score = (index == 0, hiragana(entry["reading"]) == reading, self._dict_rank("jmdict"), pos_match, -index, common_form)
                     key = ("jmdict", entry["id"], entry["reading"])

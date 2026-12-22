@@ -18,7 +18,7 @@ plugin._load_config()
 allowed = {
     '_init_engines', 'get_engine_status', 'run_ocr', '_analyze_frame', 'segment_text',
     'analyze_text', 'lookup_word', 'detect_dialogue_region',
-    'get_ai_status', 'download_ai_reranker', 'unload_ai_models',
+    'get_ai_status', 'unload_ai_models',
 }
 loop = asyncio.new_event_loop()
 for line in sys.stdin:

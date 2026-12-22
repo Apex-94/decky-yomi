@@ -34,11 +34,13 @@ class DakutenMicroCNN:
 
     CLASSES = ("none", "dakuten", "handakuten")
 
-    def __init__(self, weights_path: str | Path):
-        self.path = Path(weights_path)
+    def __init__(self, weights_path: str | Path = "", *, onnx_path: str | Path = ""):
+        resolved = str(weights_path or onnx_path or "")
+        self.onnx_path = resolved
+        self.path = Path(resolved) if resolved else Path("")
         self._weights: dict[str, Any] | None = None
         self._ort = None
-        if self.path.exists():
+        if resolved and self.path.exists():
             if self.path.suffix == ".onnx":
                 try:
                     import onnxruntime as ort
@@ -101,7 +103,7 @@ class DakutenMicroCNN:
         probs = exps / float(np.sum(exps))
         return (float(probs[0]), float(probs[1]), float(probs[2]))
 
-    def log_probs(self, bgr_crop: np.ndarray) -> dict[str, float]:
+    def log_probs(self, bgr_crop: "np.ndarray") -> dict[str, float]:
         p0, p1, p2 = self.predict_probs(bgr_crop)
         eps = 1e-6
         return {
@@ -109,3 +111,17 @@ class DakutenMicroCNN:
             "dakuten": math.log10(max(eps, p1)),
             "handakuten": math.log10(max(eps, p2)),
         }
+
+    def predict_log_probs(self, bgr_image: Any, bbox: list[int], pad: int = 3) -> dict[int, float] | None:
+        """Return {0: log_p_none, 1: log_p_dakuten, 2: log_p_handakuten} for a single kana bbox."""
+        if not self.available or bgr_image is None or not bbox or len(bbox) != 4:
+            return None
+        h, w = bgr_image.shape[:2]
+        x1 = max(0, int(bbox[0]) - pad)
+        y1 = max(0, int(bbox[1]) - pad)
+        x2 = min(w, int(bbox[2]) + pad)
+        y2 = min(h, int(bbox[3]) + pad)
+        if x2 <= x1 or y2 <= y1:
+            return None
+        probs = self.predict_probs(bgr_image[y1:y2, x1:x2])
+        return {i: math.log10(max(1e-6, float(probs[i]))) for i in range(3)}

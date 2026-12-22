@@ -311,7 +311,8 @@ def build_dialogue_ngram_lm(
             tmp_db.unlink()
 
         try:
-            with sqlite3.connect(tmp_db) as conn:
+            from contextlib import closing
+            with closing(sqlite3.connect(tmp_db)) as conn, conn:
                 conn.execute("PRAGMA journal_mode=OFF")
                 conn.execute("PRAGMA synchronous=OFF")
                 conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
@@ -319,7 +320,6 @@ def build_dialogue_ngram_lm(
                 conn.execute("INSERT INTO meta VALUES ('total_unigrams', ?)", (str(total_unigrams),))
                 conn.execute("INSERT INTO meta VALUES ('sentences', ?)", (str(n_sents),))
                 conn.executemany("INSERT INTO ngrams VALUES (?, ?)", kept)
-                conn.commit()
             os.replace(tmp_db, out_path)
         finally:
             if tmp_db.exists():

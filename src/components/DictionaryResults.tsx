@@ -11,6 +11,7 @@ import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { KanjiDetail } from "./KanjiDetail";
 import { GrammarDetail } from "./GrammarDetail";
+import { SoftHintButtons } from "./SentenceStrip";
 import type { AnalysisResult, EngineStatus, OcrHint, Settings } from "../utils/types";
 
 import {
@@ -190,34 +191,18 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
           >
             {result.ocr_speaker && <div style={{ opacity: 0.75 }}>Possible speaker · {result.ocr_speaker}</div>}
             {result.raw_text}
-            {(result.soft_hints?.length ?? 0) > 0 && onResultUpdate && (
-              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "6px" }}>
-                {result.soft_hints!.map((hint: OcrHint, hIdx: number) => (
-                  <button
-                    key={hIdx}
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        const updated = await flipOcrHint(result, hint);
-                        if (updated) onResultUpdate(updated);
-                      } catch {
-                        // Keep existing results on transient error
-                      }
-                    }}
-                    style={{
-                      fontSize: "11px",
-                      background: "rgba(240, 180, 41, 0.16)",
-                      border: "1px dotted #f0b429",
-                      color: "#f0b429",
-                      borderRadius: "6px",
-                      padding: "2px 8px",
-                      cursor: "pointer",
-                    }}
-                  >
-                    Change {hint.original} to {hint.replacement}
-                  </button>
-                ))}
-              </div>
+            {onResultUpdate && (
+              <SoftHintButtons
+                hints={result.soft_hints}
+                onFlipHint={async (hint: OcrHint) => {
+                  try {
+                    const updated = await flipOcrHint(result, hint);
+                    if (updated) onResultUpdate(updated);
+                  } catch {
+                    // Keep existing results on transient error
+                  }
+                }}
+              />
             )}
           </div>
         </PanelSectionRow>
