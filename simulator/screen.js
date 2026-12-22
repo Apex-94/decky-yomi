@@ -59,7 +59,8 @@ function renderMenu() {
   $("plugin-list").hidden = active;
   title.render(active && instance ? instance.titleView : "Decky");
   listing.render(instance ? [React.createElement("span", { key: "icon" }, instance.icon), " " + instance.name] : "Loading plugin…");
-  panel.render(active && instance && (menu || instance.alwaysRender) ? instance.content : null);
+  const content = active && instance && (menu || instance.alwaysRender) ? instance.content : null;
+  panel.render(React.createElement(loader.QuickAccessProvider, { value: menu }, content));
   ownerChanged();
 }
 

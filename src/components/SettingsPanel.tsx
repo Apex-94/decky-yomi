@@ -1,4 +1,4 @@
-import { useEffect, useState, FC } from "react";
+import { useEffect, useLayoutEffect, useState, FC } from "react";
 import {
   PanelSection,
   PanelSectionRow,
@@ -11,7 +11,7 @@ import {
   TextField,
 } from "@decky/ui";
 import { call } from "../utils/diagnostics";
-import { openFilePicker, FileSelectionType, toaster } from "@decky/api";
+import { openFilePicker, FileSelectionType, toaster, useQuickAccessVisible } from "@decky/api";
 import { DownloadManager } from "./DownloadManager";
 import { shortcutManager, resolveRegionBox } from "../utils/shortcutManager";
 import type { AIStatus, CustomDictInfo, EngineStatus, Settings } from "../utils/types";
@@ -43,6 +43,14 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
   const [slmApiKeyDraft, setSlmApiKeyDraft] = useState("");
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
+
+  // Decky keeps this tab mounted when Quick Access closes.
+  const quickAccessVisible = useQuickAccessVisible();
+  useLayoutEffect(() => {
+    if (!quickAccessVisible) return;
+    shortcutManager.setSettingsVisible(true);
+    return () => shortcutManager.setSettingsVisible(false);
+  }, [quickAccessVisible]);
 
   const refreshCustomDicts = () => {
     call<[], CustomDictInfo[]>("get_custom_dicts")
@@ -104,6 +112,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         patch as Record<string, any>
       );
       setSettings(updated);
+      if ("hotkey_trigger" in patch) shortcutManager.setTrigger(updated.hotkey_trigger);
     } catch (e) {
       setImportStatus("Could not save settings: " + String(e));
     }
@@ -319,10 +328,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
               { label: "Disabled", data: "none" },
             ]}
             selectedOption={settings.hotkey_trigger || "L4"}
-            onChange={(opt) => {
-              updateSetting("hotkey_trigger", opt.data);
-              shortcutManager.refreshSettings();
-            }}
+            onChange={(opt) => updateSetting("hotkey_trigger", opt.data)}
           />
         </PanelSectionRow>
       </PanelSection>

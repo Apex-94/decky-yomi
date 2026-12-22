@@ -1,8 +1,8 @@
 import { flipOcrHint } from "../utils/ocrHints";
 import { surfaceReading } from "../utils/readings";
 import { FC, useState, useEffect, useRef, useCallback } from "react";
-import { findModuleChild, showModal, ModalRoot, Focusable, findSP } from "@decky/ui";
-import type { ShowModalResult } from "@decky/ui";
+import { findModuleChild, showModal, ModalRoot, Focusable, GamepadButton, findSP } from "@decky/ui";
+import { toaster } from "@decky/api";
 import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { senseChoices, senseSaveKey, saveSenseChoice, type SenseChoice } from "../utils/vocabulary";
@@ -1159,8 +1159,14 @@ const OverlayResultsCard: FC = () => {
 };
 
 const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
+  useEffect(() => {
+    shortcutManager.setModalMounted(true);
+    return () => shortcutManager.setModalMounted(false);
+  }, []);
+
+  const cancelHeld = useRef(false);
   const handleCancel = () => {
-    void shortcutManager.requestDismissAfterRelease();
+    if (!cancelHeld.current) void shortcutManager.requestDismissAfterRelease();
   };
 
   return (
@@ -1169,10 +1175,27 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
         preferredFocus
         onCancelButton={handleCancel}
         onButtonDown={(evt) => {
+          if (evt.detail.button === GamepadButton.CANCEL) cancelHeld.current = true;
+          const button = {
+            [GamepadButton.DIR_UP]: "DPAD_UP",
+            [GamepadButton.DIR_DOWN]: "DPAD_DOWN",
+            [GamepadButton.DIR_LEFT]: "DPAD_LEFT",
+            [GamepadButton.DIR_RIGHT]: "DPAD_RIGHT",
+            [GamepadButton.BUMPER_LEFT]: "L1",
+            [GamepadButton.BUMPER_RIGHT]: "R1",
+            [GamepadButton.OK]: "A",
+            [GamepadButton.SECONDARY]: "X",
+          }[evt.detail.button];
+          if (button) shortcutManager.handleModalButton(button, evt.detail.is_repeat);
           shortcutManager.resetAutoDismiss();
           evt.stopPropagation();
         }}
         onButtonUp={(evt) => {
+          if (evt.detail.button === GamepadButton.OPTIONS) shortcutManager.handleModalButton("Y");
+          if (evt.detail.button === GamepadButton.CANCEL && cancelHeld.current) {
+            cancelHeld.current = false;
+            handleCancel();
+          }
           shortcutManager.resetAutoDismiss();
           evt.stopPropagation();
         }}
@@ -1186,8 +1209,6 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
 
 export const InGameOverlay: FC = () => {
   const [state, setState] = useState<OverlayState>(shortcutManager.getState());
-  const modalRef = useRef<ShowModalResult | null>(null);
-  const [modalActive, setModalActive] = useState<boolean>(false);
 
   useEffect(() => {
     return shortcutManager.subscribe((newState) => {
@@ -1195,56 +1216,43 @@ export const InGameOverlay: FC = () => {
     });
   }, []);
 
-  // Open/close native Steam Modal when interactive overlay becomes visible so ABXY/DPAD don't leak to game
+  // Inline rendering cannot transfer controller focus away from the game.
   useEffect(() => {
-    if (state.visible && !modalRef.current && typeof showModal === "function") {
-      try {
-        const targetWin = typeof findSP === "function" ? findSP() || window : window;
-        modalRef.current = showModal(<OverlayModalHost />, targetWin, {
-          strTitle: "Decky Yomi",
-          bHideActionIcons: true,
-          fnOnClose: () => {
-            modalRef.current = null;
-            setModalActive(false);
-            if (shortcutManager.getState().visible) {
-              shortcutManager.dismiss();
-            }
-          },
-        });
-        setModalActive(true);
-      } catch (e) {
-        console.warn("showModal fallback to inline overlay:", e);
-        modalRef.current = null;
-        setModalActive(false);
-      }
-    } else if (!state.visible && modalRef.current) {
-      const handle = modalRef.current;
-      modalRef.current = null;
-      setModalActive(false);
-      try {
+    if (!state.visible) return;
+    let active = true;
+    const closed = () => {
+      if (!active) return;
+      active = false;
+      shortcutManager.dismiss();
+    };
+    try {
+      const targetWin = typeof findSP === "function" ? findSP() || window : window;
+      const handle = showModal(<OverlayModalHost />, targetWin, {
+        strTitle: "Decky Yomi",
+        bHideActionIcons: true,
+        bNeverPopOut: true,
+        fnOnClose: closed,
+      });
+      if (!handle?.Close) throw new Error("Missing Steam modal handle");
+      handle.ClosedPromise?.then(closed);
+      return () => {
+        if (!active) return;
+        active = false;
         handle.Close();
-      } catch {}
+      };
+    } catch (error) {
+      console.warn("Decky Yomi could not open the Steam modal", error);
+      closed();
+      toaster.toast({ title: "Decky Yomi", body: "Could not open the overlay. Use the Read tab in Quick Access." });
     }
   }, [state.visible]);
 
-  useEffect(() => {
-    return () => {
-      if (modalRef.current) {
-        try {
-          modalRef.current.Close();
-        } catch {}
-        modalRef.current = null;
-      }
-    };
-  }, []);
-
   const preview = state.regionPreview;
-  const showInlineCard = state.visible && !modalActive;
-  const isVisible = showInlineCard || state.holding || preview.visible;
+  const isVisible = state.visible || state.holding || preview.visible;
 
   return (
     <>
-      {isVisible && <CompositionRequest level={showInlineCard ? UIComposition.Overlay : UIComposition.Notification} />}
+      {isVisible && <CompositionRequest level={state.visible ? UIComposition.Overlay : UIComposition.Notification} />}
 
       {/* Live OCR Region Helper Lines Overlay */}
       {preview.visible && (
@@ -1322,8 +1330,8 @@ export const InGameOverlay: FC = () => {
           left: "50%",
           transform: "translateX(-50%)",
           zIndex: 899999,
-          pointerEvents: showInlineCard ? "auto" : "none",
-          opacity: showInlineCard || (state.holding && !state.visible) ? 1 : 0,
+          pointerEvents: "none",
+          opacity: state.holding && !state.visible ? 1 : 0,
           transition: "opacity 0.15s ease",
           boxSizing: "border-box",
         }}
@@ -1350,9 +1358,6 @@ export const InGameOverlay: FC = () => {
             <span>Holding <strong>{state.triggerButton || "L4"}</strong> to read dialogue...</span>
           </div>
         )}
-
-        {/* Fallback inline card if showModal is unavailable */}
-        {showInlineCard && <OverlayResultsCard />}
       </div>
     </>
   );

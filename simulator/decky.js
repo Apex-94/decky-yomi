@@ -13,6 +13,7 @@ function button({ children, onClick, disabled, style, className }) {
 }
 
 export function installLoader({ call, ownerChanged, trace }) {
+  const QuickAccess = React.createContext(false);
   const components = new Map();
   const routes = new Map();
   const listeners = new Map();
@@ -208,6 +209,7 @@ export function installLoader({ call, ownerChanged, trace }) {
       trace("Loader · connect " + name + " (API v" + version + ")");
       return {
         _version: version,
+        useQuickAccessVisible: () => React.useContext(QuickAccess),
         call,
         callable: method => (...args) => call(method, ...args),
         addEventListener(event, listener) {
@@ -247,6 +249,7 @@ export function installLoader({ call, ownerChanged, trace }) {
   };
 
   return {
+    QuickAccessProvider: QuickAccess.Provider,
     modalOpen: () => dialogs.length > 0,
     routeOpen: () => Boolean(activeRoute && routes.has(activeRoute)),
     closeRoute: () => Navigation.NavigateBack(),
