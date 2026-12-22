@@ -19,5 +19,12 @@ export async function flipOcrHint(result: AnalysisResult, hint: OcrHint) {
     }
     return h.start >= hint.end ? { ...h, start: h.start + delta, end: h.end + delta } : h;
   });
-  return { ...updated, ocr_speaker: result.ocr_speaker, soft_hints };
+  return {
+    ...updated,
+    ocr_speaker: result.ocr_speaker,
+    ocr_speaker_original: result.ocr_speaker_original,
+    ocr_speaker_suggestion: result.ocr_speaker_suggestion,
+    ocr_speaker_candidate: result.ocr_speaker_candidate,
+    soft_hints,
+  };
 }

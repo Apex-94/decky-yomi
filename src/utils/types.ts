@@ -77,6 +77,9 @@ export interface OcrHint {
 /** Full pipeline result from capture_and_analyze */
 export interface AnalysisResult {
   ocr_speaker?: string;
+  ocr_speaker_original?: string;
+  ocr_speaker_suggestion?: string;
+  ocr_speaker_candidate?: string;
   raw_text: string;
   words: WordResult[];
   image_path: string;
@@ -128,6 +131,10 @@ export interface Settings {
   ai_slm_api_key_set?: boolean;
   enable_hud_filter?: boolean;
   enable_roi_cache?: boolean;
+  enable_vocr6_retry?: boolean;
+  enable_textspot_names?: boolean;
+  enable_hybrid_speakers?: boolean;
+  enable_yolox_speakers?: boolean;
   enable_mecab_dakuten_fix?: boolean;
   enable_native_2x_dakuten?: boolean;
   enable_kenlm_rerank?: boolean;
@@ -173,8 +180,25 @@ export interface EngineStatus {
   ocr: boolean;
   segmentation: boolean;
   dictionary: boolean;
+  yolox_model?: boolean;
   loading?: boolean;
   loading_component?: string | null;
+}
+
+/** Verified YOLOX speaker detector asset status */
+export interface YoloxStatus {
+  model: string;
+  version: string;
+  latest_version?: string;
+  installed: boolean;
+  verified: boolean;
+  update_available?: boolean;
+  size: number;
+  sha256: string;
+  installing?: boolean;
+  percent?: number;
+  error?: string;
+  install_error?: string;
 }
 
 /** Region coordinates for selection */

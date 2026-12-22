@@ -12,6 +12,7 @@ Implements the Steam Deck-safe post-OCR pipeline for Decky Yomi:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import hashlib
 import json
 import math
 import os
@@ -161,9 +162,10 @@ def filter_hud_and_ui_boxes(
         if is_ui_hud_label(text):
             continue
         ratio = japanese_char_ratio(text)
-        # Preserve very short Japanese interjections/punctuation if surrounded by dialogue,
+        # Preserve very short Japanese interjections or quoted ellipsis lines,
         # but drop ASCII/digit-heavy HUD labels.
-        if ratio < min_jp_ratio:
+        is_quoted_ellipsis = text.startswith(("「", "『")) and len(text) >= 5 and bool(re.search(r"[.…・0oO|ー―]{3,}", text))
+        if ratio < min_jp_ratio and not is_quoted_ellipsis:
             continue
         # Drop narrow top-corner/edge HUD strips when a clear bottom ADV dialogue cluster exists
         kept.append(item)
@@ -227,7 +229,7 @@ def filter_hud_and_ui_boxes(
 class DialogueROICache:
     """Per-Steam-app_id persistent Dialogue ROI learner and cache (Track 0 / E2)."""
 
-    def __init__(self, cache_path: str | Path, min_observations: int = 2):
+    def __init__(self, cache_path: str | Path, min_observations: int = 3):
         self.cache_path = Path(cache_path)
         self.min_observations = max(1, int(min_observations))
         self._data: dict[str, dict[str, Any]] = {}
@@ -255,6 +257,96 @@ class DialogueROICache:
         if not entry or not entry.get("locked"):
             return None
         return entry.get("roi")
+
+    def is_manual(self, app_id: str) -> bool:
+        return bool(self._data.get(str(app_id), {}).get("manual"))
+
+    @staticmethod
+    def _speaker_region(boxes, width, height):
+        """Keep the latest consistent name row, with padding relative to its glyphs."""
+        if not boxes or width <= 0 or height <= 0:
+            return None
+        left, top, right, bottom = boxes[-1]
+        h = bottom - top
+        aligned = [b for b in boxes
+                   if abs(b[1] - top) <= .5 * h and abs(b[3] - bottom) <= .5 * h
+                   and min(right, b[2]) > max(left, b[0])]
+        if len(aligned) < 2:
+            return None
+        # Speakers have different name lengths. Allow horizontal room for a longer
+        # name but keep VOCR6's expanded views clear of the following dialogue.
+        pad_y = max(2, round(.16 * h))
+        x1 = max(0, min(b[0] for b in aligned) * 100 / width - 3)
+        x2 = min(100, max(b[2] for b in aligned) * 100 / width + 3)
+        y1 = max(0, (min(b[1] for b in aligned) - pad_y) * 100 / height)
+        y2 = min(100, (max(b[3] for b in aligned) + pad_y) * 100 / height)
+        return dict(x=round(x1, 2), y=round(y1, 2), w=round(x2-x1, 2),
+                    h=round(y2-y1, 2), unit="percent")
+
+    def get_speaker_region(self, app_id: str) -> Optional[dict]:
+        entry = self._data.get(str(app_id))
+        if not entry or not entry.get("locked") or entry.get("manual"):
+            return None
+        # Recompute from measured boxes so older v2 profiles lose their oversized margins.
+        try:
+            return self._speaker_region(entry.get("speaker_boxes"), *entry["screen"])
+        except (KeyError, IndexError, TypeError, ValueError, OverflowError):
+            return None
+
+    def get_confirmed_names(self, app_id: str) -> list[str]:
+        entry = self._data.get(str(app_id))
+        if not entry:
+            return []
+        return [str(n) for n in (entry.get("confirmed_names") or []) if isinstance(n, str) and n]
+
+    @staticmethod
+    def _clean_confirmed_name(name: str) -> str:
+        cleaned = (name or "").strip(" \t\r\n・◆◇【】[]()（）「」『』")
+        if not cleaned or len(cleaned) > 20 or is_ui_hud_label(cleaned):
+            return ""
+        return cleaned
+
+    def record_confirmed_name(self, app_id: str, name: str, limit: int = 32) -> list[str]:
+        if not app_id:
+            return []
+        cleaned = self._clean_confirmed_name(name)
+        if not cleaned:
+            return self.get_confirmed_names(app_id)
+        key = str(app_id)
+        entry = self._data.setdefault(key, {"observations": 0, "prev_signatures": [], "dynamic_boxes": [], "locked": False})
+        names = [str(n) for n in (entry.get("confirmed_names") or []) if isinstance(n, str) and n]
+        if names and names[-1] == cleaned:
+            return names
+        names = [n for n in names if n != cleaned]
+        names.append(cleaned)
+        entry["confirmed_names"] = names[-max(1, int(limit)):]
+        self._save()
+        return list(entry["confirmed_names"])
+
+    def capture_roi(self, app_id: str) -> Optional[dict]:
+        """Relearn legacy auto crops once. Never widen a player's explicit crop."""
+        entry = self._data.get(str(app_id), {})
+        if self.is_manual(app_id) or entry.get("layout_version") == 2:
+            return self.get_roi(app_id)
+        return None
+
+    def cached_result(self, app_id: str, *, readable: bool, width: int, height: int) -> None:
+        entry = self._data.get(str(app_id))
+        if not entry or entry.get("manual"):
+            return
+        roi = entry["roi"]
+        w, h = entry["screen"]
+        if width and height and (abs(width - w * roi["w"] / 100) > 2
+                                 or abs(height - h * roi["h"] / 100) > 2):
+            self.reset_automatic_roi(app_id)
+            return
+        # Narration is a valid hit even if no name is present.
+        failures = 0 if readable else entry.get("failures", 0) + 1
+        if failures >= 2:
+            self.reset_automatic_roi(app_id)
+        elif failures != entry.get("failures", 0):
+            entry["failures"] = failures
+            self._save()
 
     def reset_automatic_roi(self, app_id: str) -> bool:
         if self._data.get(str(app_id), {}).get("manual"):
@@ -291,20 +383,35 @@ class DialogueROICache:
         if entry.get("manual"):
             return entry.get("roi")
 
+        if entry.get("screen") != [img_w, img_h] or entry.get("layout_version") != 2:
+            confirmed = [str(n) for n in (entry.get("confirmed_names") or []) if isinstance(n, str) and n]
+            entry = {"screen": [img_w, img_h], "layout_version": 2}
+            if confirmed:
+                entry["confirmed_names"] = confirmed
         prev_sigs = set(entry.get("prev_signatures") or [])
         curr_sigs = []
         changing_boxes = []
-        all_jp_boxes = []
 
         for item in results:
             txt = (item.get("text") or "").strip()
             bounds = _box_bounds(item)
+            if bounds and item.get("speaker"):
+                x, y, r, b = bounds
+                if not (0 <= x < r <= img_w and 0 <= y < b <= img_h
+                        and r - x <= .4 * img_w and b - y <= .12 * img_h):
+                    continue
+                # A repeated label is static even while the dialogue changes.
+                entry["speaker_box"] = list(bounds)
+                sboxes = list(entry.get("speaker_boxes") or [])
+                sboxes.append(list(bounds))
+                entry["speaker_boxes"] = sboxes[-8:]
+                continue
             if not txt or not bounds or is_ui_hud_label(txt) or japanese_char_ratio(txt) < 0.25:
                 continue
             # Quantize coordinates to 2% grid so identical static HUD labels match across frames
             sig = f"{round(bounds[0] * 50 / img_w)}:{round(bounds[1] * 50 / img_h)}:{txt}"
+            sig = hashlib.sha256(sig.encode()).hexdigest()
             curr_sigs.append(sig)
-            all_jp_boxes.append(bounds)
             if prev_sigs and sig not in prev_sigs:
                 changing_boxes.append(bounds)
 
@@ -317,20 +424,47 @@ class DialogueROICache:
             # Keep bounded history
             entry["dynamic_boxes"] = entry["dynamic_boxes"][-24:]
 
+        if entry.get("speaker_boxes"):
+            sboxes = entry["speaker_boxes"]
+            entry["speaker_region"] = self._speaker_region(sboxes, img_w, img_h)
+
         if entry["observations"] >= self.min_observations and entry.get("dynamic_boxes"):
-            boxes = entry["dynamic_boxes"]
-            x1 = max(0.0, (min(b[0] for b in boxes) / img_w) * 100.0 - pad_pct)
-            y1 = max(0.0, (min(b[1] for b in boxes) / img_h) * 100.0 - pad_pct)
-            x2 = min(100.0, (max(b[2] for b in boxes) / img_w) * 100.0 + pad_pct)
-            y2 = min(100.0, (max(b[3] for b in boxes) / img_h) * 100.0 + pad_pct)
-            entry["roi"] = {
-                "x": round(x1, 2),
-                "y": round(y1, 2),
-                "w": round(max(1.0, x2 - x1), 2),
-                "h": round(max(1.0, y2 - y1), 2),
-                "unit": "percent",
-            }
-            entry["locked"] = True
+            dyn_boxes = list(entry["dynamic_boxes"])
+            boxes = list(dyn_boxes)
+            has_speaker = bool(entry.get("speaker_boxes") or entry.get("speaker_box"))
+            if entry.get("speaker_boxes"):
+                boxes.extend(entry["speaker_boxes"])
+            elif entry.get("speaker_box"):
+                boxes.append(entry["speaker_box"])
+
+            heights = sorted(((b[3] - b[1]) / img_h) * 100.0 for b in dyn_boxes)
+            med_line_h = min(12.0, max(2.0, heights[len(heights) // 2]))
+            top_pad = max(pad_pct, min(1.0 * med_line_h, 5.0) if has_speaker else min(2.2 * med_line_h, 9.0))
+            bot_pad = max(pad_pct, min(1.8 * med_line_h, 8.0))
+
+            raw_x1 = (min(b[0] for b in boxes) / img_w) * 100.0
+            raw_x2 = (max(b[2] for b in boxes) / img_w) * 100.0
+            raw_y2 = (max(b[3] for b in boxes) / img_h) * 100.0
+            # Dialogue lines and opening quotes vary across frames; avoid horizontal slicing.
+            wide_band = raw_x1 <= 45.0 and raw_x2 >= 45.0
+            x1 = max(0.0, 0.0 if wide_band else raw_x1 - max(pad_pct, 12.0))
+            x2 = min(100.0, 100.0 if wide_band else raw_x2 + max(pad_pct, 25.0))
+            y1 = max(0.0, (min(b[1] for b in boxes) / img_h) * 100.0 - top_pad)
+            y2 = min(100.0, 100.0 if raw_y2 >= 75.0 else raw_y2 + bot_pad)
+            w_pct = max(1.0, x2 - x1)
+            h_pct = max(1.0, y2 - y1)
+            if h_pct > 55.0 or (w_pct * h_pct / 100.0) > 55.0:
+                entry.pop("roi", None)
+                entry["locked"] = False
+            else:
+                entry["roi"] = {
+                    "x": round(x1, 2),
+                    "y": round(y1, 2),
+                    "w": round(w_pct, 2),
+                    "h": round(h_pct, 2),
+                    "unit": "percent",
+                }
+                entry["locked"] = True
 
         self._data[key] = entry
         self._save()

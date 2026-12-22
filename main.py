@@ -16,6 +16,7 @@ import shutil
 import platform
 import urllib.request
 import hashlib
+import math
 import zipfile
 import gc
 from typing import Optional
@@ -43,6 +44,8 @@ from backend.local_ai import (
 )
 from backend.ocr_layout import (filter_menu_groups, filter_dialogue_extras, split_nameplate,
                                 recover_next_reply, vertical_split)
+from backend.speaker_ocr import retry_name, verify_split_correction
+from backend.speaker_candidates import suggest_name
 from backend.post_ocr import (
     DakutenMicroCNN,
     DialogueROICache,
@@ -84,6 +87,10 @@ except ImportError:
         logger = MockDeckyLogger()
 
     decky = MockDecky()  # type: ignore
+
+class _WorkerRemoteError(RuntimeError):
+    """Application-level exception returned by engine_worker; does not warrant killing the worker."""
+
 
 # ─── Lazy-loaded heavy modules ─────────────────────────────────
 manga_ocr_engine = None
@@ -335,6 +342,7 @@ class Plugin:
             "manga_ocr": False,
             "segmentation": False,
             "dictionary": False,
+            "yolox_model": False,
         }
 
     def _clear_worker_state(self, proc=None):
@@ -354,7 +362,7 @@ class Plugin:
             raise RuntimeError("Engine worker stopped; see diagnostics for details")
         response = json.loads(line)
         if response.get("error"):
-            raise RuntimeError(response["error"])
+            raise _WorkerRemoteError(response["error"])
         return response["result"]
 
     async def _worker_call(self, method, *args):
@@ -402,6 +410,8 @@ class Plugin:
                 if method == "_init_engines":
                     self.worker_status = dict(result)
                 return result
+            except _WorkerRemoteError:
+                raise
             except BaseException:
                 if proc.returncode is None:
                     proc.kill()
@@ -540,9 +550,40 @@ class Plugin:
                 self.loading_component = None
         return manga_ocr_engine
 
+    def _unload_optional_models(self, *, force_manga: bool = False):
+        """Release optional heavy models and cached ONNX sessions to free Steam Deck unified RAM."""
+        global manga_ocr_engine, manga_ocr_deferred, kenlm_reranker, dakuten_micro_cnn
+        unloaded_manga = False
+        if manga_ocr_engine is not None and (force_manga or self.config.get("ocr_engine", "meikiocr") != "manga_ocr"):
+            manga_ocr_engine = None
+            manga_ocr_deferred = self._is_module_available("manga_ocr")
+            unloaded_manga = True
+        if kenlm_reranker is not None:
+            if getattr(kenlm_reranker, "_ngram_lm", None) is not None:
+                kenlm_reranker._ngram_lm.close()
+            kenlm_reranker = None
+        dakuten_micro_cnn = None
+        for mod_name in ("backend.speaker_yolox", "backend.speaker_ocr"):
+            try:
+                mod = __import__(mod_name, fromlist=["clear_caches"])
+                mod.clear_caches()
+            except Exception:
+                pass
+        try:
+            from backend.speaker_classifier import load_classifier
+            load_classifier.cache_clear()
+        except Exception:
+            pass
+        try:
+            from backend.speaker_rescore import load_model
+            load_model.cache_clear()
+        except Exception:
+            pass
+        gc.collect()
+        return unloaded_manga
+
     def _maybe_unload_idle_ai(self):
         """Release optional heavy models after idle timeout to save Steam Deck unified RAM."""
-        global manga_ocr_engine, manga_ocr_deferred
         idle_s = float(self.config.get("ai_idle_unload_seconds", 120) or 0)
         if idle_s <= 0:
             return
@@ -553,26 +594,15 @@ class Plugin:
             and last_manga_ocr_used > 0
             and (now - last_manga_ocr_used) >= idle_s
         ):
-            manga_ocr_engine = None
-            manga_ocr_deferred = True
-            decky.logger.info("Decky Yomi: Unloaded idle manga-ocr engine to free RAM")
-            gc.collect()
+            if self._unload_optional_models():
+                decky.logger.info("Decky Yomi: Unloaded idle manga-ocr engine to free RAM")
 
     @traced
     async def unload_ai_models(self) -> dict:
         """Explicitly free optional heavy models (lazy MangaOcr & cached post-OCR models)."""
-        global manga_ocr_engine, manga_ocr_deferred, kenlm_reranker, dakuten_micro_cnn
         if getattr(sys, "frozen", False):
             return await self._worker_call("unload_ai_models")
-        if manga_ocr_engine is not None and self.config.get("ocr_engine", "meikiocr") != "manga_ocr":
-            manga_ocr_engine = None
-            manga_ocr_deferred = self._is_module_available("manga_ocr")
-        if kenlm_reranker is not None:
-            if getattr(kenlm_reranker, "_ngram_lm", None) is not None:
-                kenlm_reranker._ngram_lm.close()
-            kenlm_reranker = None
-        dakuten_micro_cnn = None
-        gc.collect()
+        self._unload_optional_models()
         return {"unloaded": True}
 
     @traced
@@ -580,12 +610,14 @@ class Plugin:
         """Return which engines are currently loaded."""
         loading = bool(getattr(self, "engines_loading", False))
         loading_component = getattr(self, "loading_component", None) if loading else None
+        from backend.speaker_yolox import yolox_model_status
+        yolox_verified = yolox_model_status(self.data_dir)["verified"]
         if getattr(sys, "frozen", False):
             proc = getattr(self, "engine_process", None)
             if proc is None or proc.returncode is not None:
                 self._clear_worker_state(proc)
-                return {**self._empty_engine_status(), "loading": loading, "loading_component": loading_component}
-            return {**getattr(self, "worker_status", self._empty_engine_status()), "loading": loading, "loading_component": loading_component}
+                return {**self._empty_engine_status(), "yolox_model": yolox_verified, "loading": loading, "loading_component": loading_component}
+            return {**getattr(self, "worker_status", self._empty_engine_status()), "yolox_model": yolox_verified, "loading": loading, "loading_component": loading_component}
         return {
             "ocr": (meiki_ocr_engine is not None) or (manga_ocr_engine is not None),
             "meikiocr": meiki_ocr_engine is not None,
@@ -593,6 +625,7 @@ class Plugin:
             "manga_ocr_deferred": bool(manga_ocr_deferred),
             "segmentation": morphological_tagger is not None,
             "dictionary": dictionary_engine is not None,
+            "yolox_model": yolox_verified,
             "loading": loading,
             "loading_component": loading_component,
         }
@@ -1962,7 +1995,127 @@ class Plugin:
             max(c["bbox"][3] for c in chars),
         ]
 
-    def _run_meiki_detailed(self, image_path: str, with_layout=False) -> dict:
+    @staticmethod
+    def _normalize_speaker_roi(roi) -> Optional[dict]:
+        """Validate and clamp a percent-unit speaker ROI so worker IPC stays isolated."""
+        if not isinstance(roi, dict):
+            return None
+        try:
+            x = float(roi["x"])
+            y = float(roi["y"])
+            w = float(roi["w"])
+            h = float(roi["h"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(w) and math.isfinite(h)):
+            return None
+        if w <= 0.0 or h <= 0.0 or x >= 100.0 or y >= 100.0 or x + w <= 0.0 or y + h <= 0.0:
+            return None
+        nx = max(0.0, min(100.0, x))
+        ny = max(0.0, min(100.0, y))
+        nw = min(100.0 - nx, w - max(0.0, nx - x))
+        nh = min(100.0 - ny, h - max(0.0, ny - y))
+        if nw <= 0.0 or nh <= 0.0:
+            return None
+        return {"x": nx, "y": ny, "w": nw, "h": nh, "unit": "percent"}
+
+    @staticmethod
+    def _normalize_confirmed_names(names) -> list[str]:
+        """Validate per-game speaker names crossing worker IPC."""
+        if not isinstance(names, (list, tuple)):
+            return []
+        cleaned, seen = [], set()
+        for raw in names:
+            if not isinstance(raw, str):
+                continue
+            name = raw.strip(" \t\r\n・◆◇【】[]()（）「」『』")
+            if name and len(name) <= 20 and name not in seen:
+                seen.add(name)
+                cleaned.append(name)
+                if len(cleaned) >= 32:
+                    break
+        return cleaned
+
+    def _get_session_confirmed_names(self, app_id: str) -> list[str]:
+        if not app_id:
+            return []
+        roster = getattr(self, "_session_confirmed_names", None) or {}
+        return list(roster.get(str(app_id)) or [])
+
+    def _record_session_confirmed_name(self, app_id: str, name: str) -> list[str]:
+        if not app_id or not isinstance(name, str):
+            return []
+        cleaned = DialogueROICache._clean_confirmed_name(name)
+        if not cleaned:
+            return self._get_session_confirmed_names(app_id)
+        roster = getattr(self, "_session_confirmed_names", None)
+        if roster is None:
+            roster = {}
+            self._session_confirmed_names = roster
+        key = str(app_id)
+        names = [n for n in roster.get(key, []) if n != cleaned]
+        names.append(cleaned)
+        roster[key] = names[-32:]
+        return list(roster[key])
+
+    @classmethod
+    def _detector_subband(cls, rgb, original_rows: list, results: list, cached_spk: Optional[dict], img_w: int, img_h: int):
+        """Slice a compact vertical dialogue strip for full-frame Auto/Fullscreen detector passes."""
+        if img_h < 480 or img_w <= 0 or img_h <= 0.52 * img_w:
+            return rgb, original_rows, cached_spk, 0
+        boxes = [b for item in results if (b := cls._result_box_bounds(item))]
+        if not boxes:
+            boxes = [b for item in original_rows if (b := cls._result_box_bounds(item))]
+        if boxes:
+            ys0 = min(b[1] for b in boxes)
+            ys1 = max(b[3] for b in boxes)
+            if ys1 - ys0 > 0.50 * img_h:
+                reg = select_dialogue_region([{"bbox": b} for b in boxes], img_w, img_h)
+                if reg:
+                    ry1, ry2 = img_h * (reg["y"] / 100.0), img_h * ((reg["y"] + reg["h"]) / 100.0)
+                    clustered = [b for b in boxes if ry1 <= (b[1] + b[3]) * 0.5 <= ry2]
+                    if clustered:
+                        ys0 = min(b[1] for b in clustered)
+                        ys1 = max(b[3] for b in clustered)
+            band_h = min(int(round(0.55 * img_h)), max(int(round(0.40 * img_h)), (ys1 - ys0) + int(round(0.16 * img_h))))
+            by0 = max(0, ys0 - int(round(0.22 * img_h)))
+            by1 = min(img_h, max(by0 + band_h, ys1 + int(round(0.06 * img_h))))
+            if by1 == img_h:
+                by0 = max(0, img_h - band_h)
+        else:
+            by0 = max(0, int(round(0.60 * img_h)))
+            by1 = img_h
+        if by0 == 0 and by1 >= img_h - 4:
+            return rgb, original_rows, cached_spk, 0
+        sub_h = by1 - by0
+        if sub_h <= 64:
+            return rgb, original_rows, cached_spk, 0
+        sub_rows = []
+        for row in original_rows:
+            rb = cls._result_box_bounds(row)
+            if not rb or rb[3] <= by0 or rb[1] >= by1:
+                continue
+            chars = [
+                dict(c, bbox=[c["bbox"][0], max(0, c["bbox"][1] - by0), c["bbox"][2], min(sub_h, c["bbox"][3] - by0)])
+                for c in (row.get("chars") or [])
+            ]
+            sub_rows.append(dict(row, chars=chars))
+        if not sub_rows:
+            return rgb, original_rows, cached_spk, 0
+        sub_spk = None
+        if isinstance(cached_spk, dict):
+            cy1 = cached_spk["y"] * img_h / 100.0 - by0
+            cy2 = (cached_spk["y"] + cached_spk["h"]) * img_h / 100.0 - by0
+            sub_spk = cls._normalize_speaker_roi({
+                "x": cached_spk["x"],
+                "y": cy1 * 100.0 / sub_h,
+                "w": cached_spk["w"],
+                "h": (cy2 - cy1) * 100.0 / sub_h,
+            })
+        return rgb[by0:by1, :], sub_rows, sub_spk, by0
+
+    def _run_meiki_detailed(self, image_path: str, with_layout=False, speaker_roi: Optional[dict] = None,
+                            confirmed_names: Optional[list[str]] = None) -> dict:
         """Run MeikiOCR synchronously and return text + confidence/box metrics."""
         import numpy as np
         from PIL import Image
@@ -1972,15 +2125,56 @@ class Plugin:
         img_h, img_w = rgb.shape[:2]
         bgr = rgb[:, :, ::-1].copy()
 
-        results = run_meiki_with_topk(meiki_ocr_engine, bgr)
-        results = self._filter_background_noise(results)
+        original_rows = run_meiki_with_topk(meiki_ocr_engine, bgr)
+        results = self._filter_background_noise(original_rows)
         if self.config.get("enable_hud_filter", True):
             results = filter_hud_and_ui_boxes(results, img_w=img_w, img_h=img_h)
         if self.config.get("enable_native_2x_dakuten", False):
             results = recover_dakuten_2x(meiki_ocr_engine, bgr, results)
 
+        mode = self.config.get("ocr_mode")
+        allow_advanced = bool(with_layout) and (
+            (with_layout == "crop" and mode in ("bottom_40", "auto"))
+            or (with_layout is True and mode in ("auto", "fullscreen", "full"))
+        )
+        hybrid = (allow_advanced
+                  and self.config.get("enable_textspot_names", False)
+                  and self.config.get("enable_hybrid_speakers", False))
+        yolox = allow_advanced and self.config.get("enable_yolox_speakers", False)
+
+        speaker = ""
+        speaker_box = None
+        speaker_original, pure_ui, yolox_dets = "", False, None
+        suggestion, retry = "", "off"
+        candidate, candidate_box, detector, detector_ms = "", None, "off", 0
+        cached_spk = self._normalize_speaker_roi(speaker_roi)
+        sub_rgb, sub_rows, sub_spk, sub_y0, sub_dets = rgb, original_rows, cached_spk, 0, []
+        sub_proposals = None
+        if yolox and results and not is_vertical_layout(results):
+            started = time.perf_counter()
+            if with_layout != "crop":
+                sub_rgb, sub_rows, sub_spk, sub_y0 = self._detector_subband(
+                    rgb, original_rows, results, cached_spk, img_w, img_h
+                )
+            try:
+                from backend.speaker_workflow import filter_yolox_ui_rows, shift_dets
+                from backend.speaker_yolox import detect_regions, detector_path
+                # Keep weak anchors from the same pass for fallback scoring.
+                quoted = [box for row in sub_rows
+                          if (row.get("text") or "").lstrip().startswith(("「", "『"))
+                          and (box := self._result_box_bounds(row))]
+                sub_proposals = []
+                sub_dets = detect_regions(sub_rgb[:, :, ::-1], detector_path(self.data_dir),
+                                          proposals_out=sub_proposals, quoted_boxes=quoted)
+                yolox_dets = shift_dets(sub_dets, sub_y0) if sub_dets else []
+                if self.config.get("enable_hud_filter", True) and yolox_dets:
+                    results, pure_ui = filter_yolox_ui_rows(results, self._result_box_bounds, yolox_dets)
+            except (FileNotFoundError, OSError, RuntimeError, ValueError):
+                sub_dets, yolox_dets, sub_proposals = [], [], None
+            detector_ms = round(1000 * (time.perf_counter() - started), 2)
+
         # In auto-detect mode on fullscreen captures, focus on the clustered dialogue region
-        if self.config.get("ocr_mode") == "auto" and len(results) > 1:
+        if with_layout != "crop" and self.config.get("ocr_mode") == "auto" and len(results) > 1:
             box_entries = []
             for idx, item in enumerate(results):
                 bounds = self._result_box_bounds(item)
@@ -2005,8 +2199,7 @@ class Plugin:
 
         results = self._filter_furigana_boxes(results)
         results = self._order_vertical_boxes(results)
-        speaker = ""
-        if with_layout and self.config.get("ocr_mode") == "auto":
+        if with_layout is True and self.config.get("ocr_mode") == "auto":
             results = recover_next_reply(
                 results, self._result_box_bounds, bgr,
                 lambda row: run_meiki_with_topk(meiki_ocr_engine, row),
@@ -2017,7 +2210,111 @@ class Plugin:
             results = recover_clipped_rows(
                 meiki_ocr_engine, bgr, results, self.config.get("enable_mecab_dakuten_fix", True)
             )
-            speaker, results = split_nameplate(results, self._result_box_bounds, img_h)
+        if with_layout:
+            speaker, body = split_nameplate(results, self._result_box_bounds, img_h,
+                                            cropped=with_layout == "crop")
+            if speaker:
+                chars = results[0].get("chars") or []
+                # An inline label owns only the prefix before the opening quote.
+                if len(body) == len(results):
+                    chars = chars[:len(speaker)]
+                speaker_box = self._result_box_bounds({"chars": chars})
+                if self.config.get("enable_vocr6_retry") and speaker_box:
+                    # A wide margin can still hide a low absolute confidence.
+                    if hybrid and not (yolox and any(float(c.get("conf", 1)) < .5 for c in chars)):
+                        suggestion, retry = retry_name(rgb, speaker_box, chars, speaker, self.data_dir,
+                                                       use_margin=True)
+                    else:
+                        suggestion, retry = retry_name(rgb, speaker_box, chars, speaker, self.data_dir)
+                    if yolox and len(body) < len(results) and retry in ("confident", "suggested", "rejected"):
+                        corrected = verify_split_correction(
+                            rgb, speaker_box, chars, speaker, suggestion, self.data_dir, dets=yolox_dets or (),
+                        )
+                        if corrected:
+                            speaker, suggestion, retry = corrected, speaker, "refined"
+                results = body
+            elif (results and (self.config.get("enable_textspot_names") or yolox)
+                  and not is_vertical_layout(results)):
+                started = time.perf_counter()
+                cboxes = []
+                clean_names = self._normalize_confirmed_names(confirmed_names)
+                if not yolox and with_layout != "crop":
+                    sub_rgb, sub_rows, sub_spk, sub_y0 = self._detector_subband(
+                        rgb, original_rows, results, cached_spk, img_w, img_h
+                    )
+                if yolox:
+                    if self.config.get("enable_textspot_names"):
+                        candidate, detector = suggest_name(
+                            sub_rgb, sub_rows, self._result_box_bounds,
+                            self.data_dir, hybrid=hybrid, yolox=True,
+                            cached_speaker_roi=sub_spk,
+                            confirmed_names=clean_names or None,
+                            box_out=cboxes, dets_out=sub_dets, proposals=sub_proposals,
+                        )
+                    elif sub_dets:
+                        from backend.speaker_yolox import detect_speaker
+                        candidate, detector = detect_speaker(
+                            sub_rgb, sub_rows, self._result_box_bounds,
+                            self.data_dir,
+                            cached_speaker_roi=sub_spk,
+                            confirmed_names=clean_names or None,
+                            box_out=cboxes, dets_out=sub_dets, proposals=sub_proposals,
+                        )
+                else:
+                    candidate, detector = suggest_name(
+                        sub_rgb, sub_rows, self._result_box_bounds,
+                        self.data_dir, hybrid=hybrid, yolox=False,
+                        cached_speaker_roi=sub_spk,
+                        confirmed_names=clean_names or None,
+                        box_out=cboxes,
+                    )
+                if yolox and sub_dets and detector not in ("missing", "unavailable"):
+                    from backend.speaker_labels import review_label
+                    candidate, detector, cboxes = review_label(
+                        sub_rgb, sub_rows, self._result_box_bounds, sub_dets, self.data_dir,
+                        candidate, detector, cboxes,
+                    )
+                if candidate and cboxes:
+                    bx0, by0, bx1, by1 = cboxes[0]
+                    candidate_box = [bx0, by0 + sub_y0, bx1, by1 + sub_y0]
+                if yolox:
+                    from backend.speaker_workflow import apply_yolox_post_ocr, shift_dets
+                    if not yolox_dets and sub_dets:
+                        yolox_dets = shift_dets(sub_dets, sub_y0)
+                    wf = apply_yolox_post_ocr(
+                        results,
+                        self._result_box_bounds,
+                        speaker=speaker,
+                        candidate=candidate if candidate_box else "",
+                        candidate_box=candidate_box,
+                        dets=yolox_dets or [],
+                        enable_hud_filter=self.config.get("enable_hud_filter", True),
+                        clean_unsplit_speaker=True,
+                    )
+                    results = wf["results"]
+                    pure_ui = pure_ui or wf["pure_ui"]
+                    if wf["speaker"]:
+                        speaker = wf["speaker"]
+                        speaker_box = wf["speaker_box"]
+                        speaker_original = wf["speaker_original"]
+                        candidate = wf["speaker_candidate"]
+                detector_ms = round(detector_ms + 1000 * (time.perf_counter() - started), 2)
+        if self.config.get("enable_vocr6_retry") and results and not is_vertical_layout(results):
+            from backend.speaker_ocr import retry_line
+            updated_rows = []
+            for row in results:
+                row_chars = row.get("chars") or []
+                row_bounds = self._result_box_bounds(row)
+                row_text = row.get("text") or ""
+                if row_bounds and row_chars:
+                    retried, rstatus = retry_line(
+                        rgb, row_bounds, row_chars, row_text, self.data_dir,
+                        use_margin=bool(with_layout and self.config.get("enable_hybrid_speakers", False)),
+                    )
+                    if rstatus == "retried" and retried:
+                        row = dict(row, text=retried, chars=[])
+                updated_rows.append(row)
+            results = updated_rows
         results = strip_trailing_cursor_artifact(results)
         joined_text, all_chars = join_ocr_lines_with_chars(results)
         confs = [float(ch["conf"]) for ch in all_chars if "conf" in ch and ch.get("char") != " "]
@@ -2026,6 +2323,16 @@ class Plugin:
         return {
             "text": joined_text,
             "speaker": speaker,
+            "speaker_box": speaker_box,
+            "speaker_original": speaker_original,
+            "speaker_candidate_box": candidate_box,
+            "speaker_suggestion": suggestion,
+            "speaker_retry": retry,
+            "speaker_candidate": candidate,
+            "detector_status": detector,
+            "detector_ms": detector_ms,
+            "pure_ui": pure_ui,
+            "yolox_dets": yolox_dets,
             "mean_conf": round(mean_conf, 3),
             "min_conf": round(min_conf, 3),
             "box_count": len(results),
@@ -2040,7 +2347,8 @@ class Plugin:
         """Run MeikiOCR synchronously on an image file and return joined text."""
         return self._run_meiki_detailed(image_path)["text"]
 
-    def _run_meiki_clahe_retry(self, image_path: str, with_layout=False) -> Optional[dict]:
+    def _run_meiki_clahe_retry(self, image_path: str, with_layout=False, speaker_roi: Optional[dict] = None,
+                               confirmed_names: Optional[list[str]] = None) -> Optional[dict]:
         """Retry MeikiOCR on a CLAHE luminance-enhanced copy for faint/low-contrast lines."""
         import tempfile
         import numpy as np
@@ -2055,12 +2363,62 @@ class Plugin:
             os.close(fd)
             try:
                 Image.fromarray(enhanced_rgb).save(tmp_path)
-                return self._run_meiki_detailed(tmp_path, with_layout)
+                if confirmed_names:
+                    return self._run_meiki_detailed(tmp_path, with_layout, speaker_roi=speaker_roi,
+                                                    confirmed_names=confirmed_names)
+                return self._run_meiki_detailed(tmp_path, with_layout, speaker_roi=speaker_roi)
             finally:
                 self._cleanup_file(tmp_path)
         except Exception as e:
             decky.logger.warning(f"CLAHE retry skipped: {e}")
             return None
+
+    @traced
+    async def install_vocr6(self, include_spotter: bool = False) -> dict:
+        from backend.speaker_ocr import SPOTTER, clear_caches, install_reader
+        try:
+            await asyncio.to_thread(install_reader, self.data_dir)
+            if include_spotter:
+                await asyncio.to_thread(install_reader, self.data_dir, SPOTTER)
+        except (OSError, ValueError):
+            return {"error": "VOCR6 download or verification failed. MeikiOCR remains available."}
+        clear_caches()
+        if getattr(self, "engine_process", None) is not None:
+            await self.unload_ai_models()
+        return {"ok": True}
+
+    async def get_yolox_status(self) -> dict:
+        from backend.speaker_yolox import yolox_model_status
+        status = yolox_model_status(self.data_dir)
+        state = getattr(self, "_yolox_install_state", None) or {}
+        return {**status, "installing": bool(state.get("installing")), "percent": int(state.get("percent", 100 if status["verified"] else 0)), "install_error": state.get("error", "")}
+
+    @traced
+    async def install_yolox(self) -> dict:
+        from backend.speaker_yolox import install_detector, yolox_model_status
+        self._yolox_install_state = {"installing": True, "percent": 0, "error": ""}
+
+        def on_progress(pct, _done, _total):
+            self._yolox_install_state = {"installing": True, "percent": pct, "error": ""}
+
+        try:
+            url = (os.environ.get("DECKY_YOMI_YOLOX_URL") or "").strip() or None
+            result = await asyncio.to_thread(install_detector, self.data_dir, url, on_progress)
+            self._yolox_install_state = {"installing": False, "percent": 100, "error": ""}
+            if getattr(self, "engine_process", None) is not None:
+                await self.unload_ai_models()
+            return {"ok": True, **result, "installing": False, "percent": 100, "install_error": ""}
+        except (OSError, ValueError) as exc:
+            status = yolox_model_status(self.data_dir)
+            fallback = (
+                f"Verified {status['version']} remains active offline."
+                if status["verified"]
+                else "Earlier speaker fallbacks remain available."
+            )
+            msg = f"YOLOX download or verification failed ({exc}). {fallback}"
+            pct = 100 if status["verified"] else 0
+            self._yolox_install_state = {"installing": False, "percent": pct, "error": msg}
+            return {"error": msg, **status, "installing": False, "percent": pct, "install_error": msg}
 
     def _get_roi_cache(self) -> DialogueROICache:
         cache = getattr(self, "_roi_cache", None)
@@ -2171,7 +2529,8 @@ class Plugin:
         text, _ = await self._read_frame(image_path)
         return text
 
-    async def _read_frame(self, image_path: str, with_layout=False):
+    async def _read_frame(self, image_path: str, with_layout=False, speaker_roi: Optional[dict] = None,
+                          confirmed_names: Optional[list[str]] = None):
         """Keep character scores and boxes paired with the selected OCR result."""
         if meiki_ocr_engine is None and manga_ocr_engine is None and not manga_ocr_deferred:
             return "ERROR: OCR engine not loaded", {}
@@ -2181,7 +2540,12 @@ class Plugin:
 
         if preferred == "meikiocr" and meiki_ocr_engine is not None:
             try:
-                details = await loop.run_in_executor(None, self._run_meiki_detailed, image_path, with_layout)
+                if confirmed_names:
+                    details = await loop.run_in_executor(None, self._run_meiki_detailed, image_path, with_layout, speaker_roi, confirmed_names)
+                elif speaker_roi is not None:
+                    details = await loop.run_in_executor(None, self._run_meiki_detailed, image_path, with_layout, speaker_roi)
+                else:
+                    details = await loop.run_in_executor(None, self._run_meiki_detailed, image_path, with_layout)
                 text = details["text"]
 
                 # Track 5 (E7a): CLAHE contrast boost for faint/low-confidence lines before escalating
@@ -2190,7 +2554,12 @@ class Plugin:
                     and details["box_count"] > 0
                     and details["mean_conf"] < 0.75
                 ):
-                    clahe_details = await loop.run_in_executor(None, self._run_meiki_clahe_retry, image_path, with_layout)
+                    if confirmed_names:
+                        clahe_details = await loop.run_in_executor(None, self._run_meiki_clahe_retry, image_path, with_layout, speaker_roi, confirmed_names)
+                    elif speaker_roi is not None:
+                        clahe_details = await loop.run_in_executor(None, self._run_meiki_clahe_retry, image_path, with_layout, speaker_roi)
+                    else:
+                        clahe_details = await loop.run_in_executor(None, self._run_meiki_clahe_retry, image_path, with_layout)
                     if clahe_details and clahe_details["text"] and clahe_details["mean_conf"] > details["mean_conf"] + 0.03:
                         details = clahe_details
                         text = details["text"]
@@ -2202,6 +2571,23 @@ class Plugin:
                 )
                 has_replacement = "\ufffd" in text
                 low_conf = details["box_count"] > 0 and (not text or details["mean_conf"] < 0.55)
+                if (
+                    (low_conf or has_replacement)
+                    and not vertical_escalate
+                    and with_layout
+                    and self.config.get("auto_ocr_fallback", True)
+                    and self.config.get("enable_yolox_speakers", False)
+                ):
+                    from backend.speaker_workflow import should_skip_manga_fallback
+                    if should_skip_manga_fallback(
+                        image_path,
+                        self.data_dir,
+                        dets=details.get("yolox_dets"),
+                        crop_subband=(with_layout != "crop"),
+                        is_vertical=details.get("is_vertical", False),
+                    ):
+                        low_conf = False
+                        has_replacement = False
                 if (low_conf or vertical_escalate or has_replacement) and self.config.get("auto_ocr_fallback", True):
                     fallback_engine = await loop.run_in_executor(None, self._load_manga_ocr_sync)
                     if fallback_engine is not None:
@@ -2219,7 +2605,8 @@ class Plugin:
                                 f"Low MeikiOCR confidence ({details['mean_conf']}); escalated to manga-ocr ({fb_regions} regions)"
                             )
                             text = fb_text
-                            details = {"speaker": details.get("speaker", "")}
+                            # The fallback reads the original image and can include the name.
+                            details = {}
                 if self.config.get("auto_copy_clipboard", False) and text:
                     try:
                         subprocess.run(["wl-copy", text], check=False)
@@ -2353,44 +2740,124 @@ class Plugin:
         The main entry point called from the frontend.
         Captures screen → OCR → segments → looks up every word.
         """
-        auto = region is None and self.config.get("ocr_mode") == "auto"
-        cache = self._get_roi_cache() if auto and app_id and self.config.get("enable_roi_cache") else None
-        cached = cache.get_roi(app_id) if cache else None
+        mode = self.config.get("ocr_mode", "bottom_30")
+        auto = region is None and mode == "auto"
+        layout = region is None and mode in ("auto", "fullscreen", "full", "bottom_30", "bottom_40")
+        use_cache = bool(app_id and self.config.get("enable_roi_cache") and (auto or (region is None and mode == "bottom_40")))
+        cache = self._get_roi_cache() if use_cache else None
+        cached = cache.capture_roi(app_id) if (cache and auto) else None
+        manual = bool(cached and cache.is_manual(app_id))
+        spk_reg = self._normalize_speaker_roi(cache.get_speaker_region(app_id)) if cache else None
+        confirmed_names = (
+            self._normalize_confirmed_names(
+                (cache.get_confirmed_names(app_id) if cache else []) + self._get_session_confirmed_names(app_id)
+            )
+            if self.config.get("enable_textspot_names", False)
+            else []
+        )
         if region is None:
             region = self.get_configured_region()
         # Retry an empty cached crop once on the full screen. Manual crops are independent.
-        for crop in ([cached, region] if cached else [region]):
+        for crop in ([cached] if manual else [cached, region] if cached else [region]):
             image_path = await self._capture_stable_frame(crop)
             if image_path.startswith("ERROR"):
                 return {"error": image_path}
             try:
                 using_cache = cached is not None and crop is cached
-                result, boxes, width, height = await self._analyze_frame(image_path, auto and not using_cache)
-                if using_cache and not result.get("raw_text") and not result.get("error", "").startswith("ERROR"):
-                    cache.reset_automatic_roi(app_id)
-                    continue
-                if cache and not using_cache and boxes:
-                    cache.update_from_capture(app_id, boxes, width, height)
+                policy = layout
+                if layout and crop:
+                    policy = "crop"
+                rel_spk = spk_reg
+                if spk_reg and crop:
+                    rel_spk = self._normalize_speaker_roi({
+                        "x": (spk_reg["x"] - crop["x"]) * 100 / crop["w"],
+                        "y": (spk_reg["y"] - crop["y"]) * 100 / crop["h"],
+                        "w": spk_reg["w"] * 100 / crop["w"],
+                        "h": spk_reg["h"] * 100 / crop["h"],
+                    }) if crop.get("w", 0) > 0 and crop.get("h", 0) > 0 else None
+                if confirmed_names:
+                    result, boxes, width, height = await self._analyze_frame(image_path, policy, rel_spk, confirmed_names)
+                elif rel_spk is not None:
+                    result, boxes, width, height = await self._analyze_frame(image_path, policy, rel_spk)
+                else:
+                    result, boxes, width, height = await self._analyze_frame(image_path, policy)
+                pure_ui = bool(result.pop("_pure_ui", False))
+                self._diagnostic("ocr.capture", "capture_and_analyze", mode=mode, cached=using_cache,
+                                 roi_enabled=use_cache, speaker_roi=rel_spk is not None,
+                                 width=width, height=height, boxes=len(boxes),
+                                 split=bool(result.get("ocr_speaker")),
+                                 retry=result.pop("_speaker_retry", "off"),
+                                 detector=result.pop("_detector_status", "off"),
+                                 detector_ms=result.pop("_detector_ms", 0))
+                if using_cache and not manual and not result.get("error", "").startswith("ERROR"):
+                    readable = bool(result.get("raw_text"))
+                    cache.cached_result(app_id, readable=readable, width=width, height=height)
+                    if not readable:
+                        continue
+                if app_id and result.get("ocr_speaker"):
+                    self._record_session_confirmed_name(app_id, result["ocr_speaker"])
+                    if cache:
+                        cache.record_confirmed_name(app_id, result["ocr_speaker"])
+                if cache and not using_cache and boxes and not pure_ui and (not auto or not cache.capture_roi(app_id)):
+                    # Map bottom_40 crop boxes back into full-screen coordinates when learning cache regions.
+                    full_boxes = boxes
+                    full_w, full_h = width, height
+                    if isinstance(crop, dict) and crop.get("h", 0) > 0 and crop.get("w", 0) > 0 and width > 0 and height > 0:
+                        full_w = round(width / (crop["w"] / 100.0))
+                        full_h = round(height / (crop["h"] / 100.0))
+                        ox, oy = round(full_w * crop["x"] / 100.0), round(full_h * crop["y"] / 100.0)
+                        full_boxes = [dict(b, bbox=[b["bbox"][0] + ox, b["bbox"][1] + oy, b["bbox"][2] + ox, b["bbox"][3] + oy]) for b in boxes if b.get("bbox")]
+                    cache.update_from_capture(app_id, full_boxes, full_w, full_h)
                 published = self._publish_latest_capture(image_path)
                 if "image_path" in result:
                     result["image_path"] = published
+                if result.get("raw_text"):
+                    self._record_dialogue_history(result["raw_text"])
                 self.latest_result = result
                 return result
             finally:
                 self._cleanup_file(image_path)
 
-    async def _analyze_frame(self, image_path: str, with_layout: bool):
+    async def _analyze_frame(self, image_path: str, with_layout: bool | str, speaker_roi: Optional[dict] = None,
+                             confirmed_names: Optional[list[str]] = None):
         """Keep full OCR evidence in the worker. Only compact geometry crosses the pipe."""
+        clean_roi = self._normalize_speaker_roi(speaker_roi)
+        clean_names = self._normalize_confirmed_names(confirmed_names)
         if getattr(sys, "frozen", False):
+            if clean_names:
+                return await self._worker_call("_analyze_frame", image_path, with_layout, clean_roi, clean_names)
+            if clean_roi is not None:
+                return await self._worker_call("_analyze_frame", image_path, with_layout, clean_roi)
             return await self._worker_call("_analyze_frame", image_path, with_layout)
-        text, details = await self._read_frame(image_path, with_layout)
+        if clean_names:
+            text, details = await self._read_frame(image_path, with_layout, speaker_roi=clean_roi, confirmed_names=clean_names)
+        elif clean_roi is not None:
+            text, details = await self._read_frame(image_path, with_layout, speaker_roi=clean_roi)
+        else:
+            text, details = await self._read_frame(image_path, with_layout)
         if text.startswith("ERROR"):
             return {"error": text}, [], 0, 0
         result = await self.analyze_text(text, image_path, details.get("chars"))
         if details.get("speaker"):
             result["ocr_speaker"] = details["speaker"]
+        if details.get("speaker_suggestion"):
+            result["ocr_speaker_suggestion"] = details["speaker_suggestion"]
+            if details.get("speaker_retry") == "refined":
+                result["ocr_speaker_original"] = details["speaker_suggestion"]
+        if details.get("speaker_original"):
+            result["ocr_speaker_original"] = details["speaker_original"]
+        if details.get("speaker_candidate"):
+            result["ocr_speaker_candidate"] = details["speaker_candidate"]
+        if details.get("pure_ui"):
+            result["_pure_ui"] = True
+        result["_speaker_retry"] = details.get("speaker_retry", "off")
+        result["_detector_status"] = details.get("detector_status", "off")
+        result["_detector_ms"] = details.get("detector_ms", 0)
         boxes = []
         if with_layout:
+            cache_speaker_box = details.get("speaker_box") or details.get("speaker_candidate_box")
+            if cache_speaker_box:
+                boxes.append({"speaker": True, "bbox": list(map(int, cache_speaker_box))})
             for line in details.get("results", []):
                 bounds = self._result_box_bounds(line)
                 if bounds:
@@ -2414,13 +2881,29 @@ class Plugin:
         """Return the most recent analysis result."""
         return getattr(self, "latest_result", None) or {"raw_text": "", "words": []}
 
+    def _record_dialogue_history(self, raw_text: str):
+        text = (raw_text or "").strip()
+        if not text:
+            return
+        history = getattr(self, "dialogue_history", None)
+        if history is None:
+            history = []
+            self.dialogue_history = history
+        if not history or history[-1] != text:
+            history.append(text)
+            if len(history) > 5:
+                del history[:-5]
+
     @traced
     async def analyze_text(self, raw_text: str, image_path: str = "", chars=None, correct_ocr: bool = True) -> dict:
         raw_text = raw_text.strip()
         if not raw_text:
             return {"error": "No text detected. Try a smaller region or enter text manually."}
         if getattr(sys, "frozen", False):
-            return await self._worker_call("analyze_text", raw_text, image_path, None, correct_ocr)
+            payload = await self._worker_call("analyze_text", raw_text, image_path, None, correct_ocr)
+            if isinstance(payload, dict) and payload.get("raw_text"):
+                self._record_dialogue_history(payload["raw_text"])
+            return payload
 
         ocr_fixes = []
         soft_hints = []
@@ -2480,15 +2963,7 @@ class Plugin:
             results = engine.analyze(words, self.config.get("skip_particles", True))
 
         self._maybe_unload_idle_ai()
-
-        history = getattr(self, "dialogue_history", None)
-        if history is None:
-            history = []
-            self.dialogue_history = history
-        if not history or history[-1] != raw_text:
-            history.append(raw_text)
-            if len(history) > 5:
-                del history[:-5]
+        self._record_dialogue_history(raw_text)
 
         payload = {
             "raw_text": raw_text,

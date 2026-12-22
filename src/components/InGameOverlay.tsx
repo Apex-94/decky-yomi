@@ -628,7 +628,8 @@ const OverlayResultsCard: FC = () => {
             }}
           >
             <div style={{ flex: 1, minWidth: 0 }}>
-              {state.result.ocr_speaker && <small>Possible speaker · {state.result.ocr_speaker}</small>}
+              {state.result.ocr_speaker && <small>Possible speaker · {state.result.ocr_speaker}{state.result.ocr_speaker_suggestion && ` · Alternative · ${state.result.ocr_speaker_suggestion}`}</small>}
+              {state.result.ocr_speaker_candidate && <small>Suggested speaker · {state.result.ocr_speaker_candidate}</small>}
               <SentenceStrip
                 rawText={state.result.raw_text}
                 words={words}
