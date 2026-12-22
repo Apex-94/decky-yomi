@@ -40,17 +40,6 @@ const CompositionRequest: FC<{ level: UIComposition }> = ({ level }) => {
   return null;
 };
 
-const MODAL_BUTTON_MAP: Partial<Record<number, string>> = {
-  [GamepadButton.DIR_UP]: "DPAD_UP",
-  [GamepadButton.DIR_DOWN]: "DPAD_DOWN",
-  [GamepadButton.DIR_LEFT]: "DPAD_LEFT",
-  [GamepadButton.DIR_RIGHT]: "DPAD_RIGHT",
-  [GamepadButton.BUMPER_LEFT]: "L1",
-  [GamepadButton.BUMPER_RIGHT]: "R1",
-  [GamepadButton.OK]: "A",
-  [GamepadButton.SECONDARY]: "X",
-};
-
 const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
   useEffect(() => {
     shortcutManager.setModalMounted(true);
@@ -69,7 +58,16 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
         onCancelButton={handleCancel}
         onButtonDown={(evt) => {
           if (evt.detail.button === GamepadButton.CANCEL) cancelHeld.current = true;
-          const button = MODAL_BUTTON_MAP[evt.detail.button];
+          const button = {
+            [GamepadButton.DIR_UP]: "DPAD_UP",
+            [GamepadButton.DIR_DOWN]: "DPAD_DOWN",
+            [GamepadButton.DIR_LEFT]: "DPAD_LEFT",
+            [GamepadButton.DIR_RIGHT]: "DPAD_RIGHT",
+            [GamepadButton.BUMPER_LEFT]: "L1",
+            [GamepadButton.BUMPER_RIGHT]: "R1",
+            [GamepadButton.OK]: "A",
+            [GamepadButton.SECONDARY]: "X",
+          }[evt.detail.button];
           if (button) shortcutManager.handleModalButton(button, evt.detail.is_repeat);
           shortcutManager.resetAutoDismiss();
           evt.stopPropagation();
