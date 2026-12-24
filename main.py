@@ -16,6 +16,7 @@ import shutil
 import platform
 import urllib.request
 import hashlib
+import tarfile
 import zipfile
 import gc
 from typing import Optional
@@ -98,6 +99,18 @@ dakuten_micro_cnn = None
 
 GET_PIP_URL = "https://raw.githubusercontent.com/pypa/get-pip/8c427468071b5d15717839ffd76c53a96df8b703/public/get-pip.py"
 GET_PIP_SHA256 = "356e0d0de21cdc348c3394084d90939b85e4246c4d14c76aee6ca4f46646ea98"
+
+PORTABLE_PYTHON_MAX_BYTES = 160 * 1024 * 1024
+PORTABLE_PYTHON_ARCHIVES = {
+    ("3.14", "x86_64"): {
+        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.14.11%2B20261215-x86_64-unknown-linux-gnu-install_only.tar.gz",
+        "sha256": "a4077fcbc4043af06bde0e6739bacc660dcbacb52d39d0f69287031f6113d018",
+    },
+    ("3.14", "aarch64"): {
+        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.14.11%2B20261215-aarch64-unknown-linux-gnu-install_only.tar.gz",
+        "sha256": "5426f31ae33f3ace9fed4fea4a381ba8d2592792778933de9e44ca20e2a1805c",
+    },
+}
 
 YOMITAN_MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 YOMITAN_MAX_ZIP_ENTRIES = 1_000
@@ -762,11 +775,8 @@ class Plugin:
         asyncio.create_task(self._run_install_task(packages, component_id, selected_ids))
         return {"started": True, "component": component_id}
 
-    def _installer_runtime(self):
-        # sys.executable is PluginLoader in Decky's frozen runtime, NOT Python.
-        python = "/usr/bin/python3"
-        if not os.path.isfile(python):
-            raise RuntimeError("Standalone /usr/bin/python3 is required for dependency installation.")
+    @staticmethod
+    def _clean_subprocess_env() -> dict:
         env = os.environ.copy()
         for key in ("PYTHONHOME", "PYTHONPATH"):
             env.pop(key, None)
@@ -774,7 +784,135 @@ class Plugin:
         env.pop("LD_LIBRARY_PATH", None)
         if original:
             env["LD_LIBRARY_PATH"] = original
-        return python, env
+        return env
+
+    def _portable_python_dir(self) -> str:
+        return os.path.join(self.data_dir, "python") if getattr(self, "data_dir", "") else ""
+
+    def _portable_python_exe(self) -> str:
+        base = self._portable_python_dir()
+        return os.path.join(base, "bin", "python3") if base else ""
+
+    def _candidate_python_paths(self) -> list[str]:
+        candidates = [
+            self._portable_python_exe(),
+            getattr(self, "_standalone_python", ""),
+            "/usr/bin/python3",
+            "/usr/bin/python3.14",
+            "/usr/local/bin/python3.14",
+            shutil.which("python3.14") or "",
+        ]
+        seen = set()
+        out = []
+        for p in candidates:
+            if p and p not in seen and os.path.isfile(p):
+                seen.add(p)
+                out.append(p)
+        return out
+
+    def _installer_runtime(self):
+        # sys.executable is PluginLoader in Decky's frozen runtime, NOT Python.
+        candidates = self._candidate_python_paths()
+        if not candidates:
+            raise RuntimeError("Standalone Python 3.14 is required for dependency installation.")
+        return candidates[0], self._clean_subprocess_env()
+
+    async def _probe_python_version(self, python: str, env: dict) -> str:
+        """Return 'major.minor' for a standalone Python executable, or '' on failure."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                python, "-I", "-c", "import sys; print('%d.%d' % sys.version_info[:2])",
+                env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout, _ = await asyncio.wait_for(proc.communicate(), 15)
+            except BaseException:
+                if proc.returncode is None:
+                    proc.kill()
+                await proc.wait()
+                raise
+            if proc.returncode:
+                return ""
+            return stdout.decode(errors="replace").strip()
+        except Exception:
+            return ""
+
+    async def _find_compatible_python_314(self, env: dict) -> str:
+        """Return the first standalone Python executable matching our host minor version."""
+        expected = "%d.%d" % sys.version_info[:2]
+        for candidate in self._candidate_python_paths():
+            if await self._probe_python_version(candidate, env) == expected:
+                return candidate
+        return ""
+
+    @staticmethod
+    def _download_portable_python(dest_dir: str, arch: str | None = None, py_version: str = "3.14") -> str:
+        """Download, SHA-256 verify, and safely extract portable CPython into dest_dir."""
+        norm_arch = _normalize_arch(arch)
+        meta = PORTABLE_PYTHON_ARCHIVES.get((py_version, norm_arch))
+        if not meta:
+            raise RuntimeError(
+                f"No verified portable Python {py_version} archive available for architecture '{norm_arch}'."
+            )
+        parent = os.path.dirname(dest_dir)
+        os.makedirs(parent, exist_ok=True)
+        archive_path = os.path.join(parent, f"python-{py_version}-{norm_arch}.tar.gz.part")
+        staging_dir = os.path.join(parent, f".python-staging-{uuid.uuid4().hex}")
+        backup_dir = os.path.join(parent, f".python-backup-{uuid.uuid4().hex}")
+        try:
+            hasher = hashlib.sha256()
+            total = 0
+            with urllib.request.urlopen(meta["url"], timeout=120, context=build_ssl_context()) as resp, \
+                 open(archive_path, "wb") as out:
+                while chunk := resp.read(1024 * 1024):
+                    total += len(chunk)
+                    if total > PORTABLE_PYTHON_MAX_BYTES:
+                        raise ValueError("Portable Python archive exceeded size limit")
+                    hasher.update(chunk)
+                    out.write(chunk)
+            digest = hasher.hexdigest()
+            if digest != meta["sha256"]:
+                raise ValueError(
+                    f"Portable Python SHA-256 verification failed: expected {meta['sha256']}, got {digest}"
+                )
+            os.makedirs(staging_dir, exist_ok=True)
+            staging_real = os.path.realpath(staging_dir)
+            with tarfile.open(archive_path, "r:gz") as tf:
+                for member in tf.getmembers():
+                    if member.name.startswith("/") or ".." in member.name.split("/"):
+                        raise ValueError(f"Unsafe path in portable Python archive: {member.name}")
+                    target = os.path.realpath(os.path.join(staging_real, member.name))
+                    if os.path.commonpath([staging_real, target]) != staging_real:
+                        raise ValueError(f"Archive path escapes destination: {member.name}")
+                    if member.issym() or member.islnk():
+                        if os.path.isabs(member.linkname):
+                            raise ValueError(f"Unsafe absolute link in portable Python archive: {member.name}")
+                        link_parent = os.path.dirname(target) if member.issym() else staging_real
+                        link_target = os.path.realpath(os.path.join(link_parent, member.linkname))
+                        if os.path.commonpath([staging_real, link_target]) != staging_real:
+                            raise ValueError(f"Archive link escapes destination: {member.name}")
+                tf.extractall(staging_dir)
+            extracted_root = os.path.join(staging_dir, "python")
+            if not os.path.isfile(os.path.join(extracted_root, "bin", "python3")):
+                raise RuntimeError("Portable Python archive did not contain python/bin/python3")
+            if os.path.exists(dest_dir):
+                os.replace(dest_dir, backup_dir)
+            try:
+                os.replace(extracted_root, dest_dir)
+            except BaseException:
+                if os.path.exists(backup_dir) and not os.path.exists(dest_dir):
+                    os.replace(backup_dir, dest_dir)
+                raise
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            return os.path.join(dest_dir, "bin", "python3")
+        finally:
+            try:
+                if os.path.exists(archive_path):
+                    os.remove(archive_path)
+            except OSError:
+                pass
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            shutil.rmtree(backup_dir, ignore_errors=True)
 
     async def _run_tracked_subprocess(self, cmd: list, env: dict, timeout: float):
         """Run a subprocess while tracking it for cancellation, returning (returncode, combined_output)."""
@@ -874,10 +1012,23 @@ class Plugin:
 
     @traced
     async def _prepare_installer_runtime(self):
-        python, env = self._installer_runtime()
+        env = self._clean_subprocess_env()
         temp_dir = os.path.join(self.data_dir, "installer-tmp")
         os.makedirs(temp_dir, exist_ok=True)
         env["TMPDIR"] = temp_dir
+
+        python = await self._find_compatible_python_314(env)
+        if not python:
+            expected = "%d.%d" % sys.version_info[:2]
+            self.install_state["current_step"] = f"Downloading portable Python {expected}..."
+            python = await asyncio.to_thread(
+                self._download_portable_python,
+                self._portable_python_dir(),
+                None,
+                expected,
+            )
+        self._standalone_python = python
+
         runtime_dir = os.path.join(self.data_dir, "installer-venv")
         venv_python = os.path.join(runtime_dir, "bin", "python")
 
@@ -1282,6 +1433,20 @@ class Plugin:
         except Exception as e:
             decky.logger.warning(f"Failed to crop region from screenshot: {e}")
 
+    async def _crop_image_worker(self, path: str, region: dict) -> dict:
+        """Worker-callable wrapper for _crop_image so Pillow runs in standalone Python."""
+        self._crop_image(path, region)
+        return {"ok": True}
+
+    async def _crop_image_async(self, path: str, region: dict):
+        """Crop image in-place, delegating to standalone Python worker when frozen."""
+        if not region or not all(k in region for k in ("x", "y", "w", "h")):
+            return
+        if getattr(sys, "frozen", False):
+            await self._worker_call("_crop_image_worker", path, region)
+            return
+        self._crop_image(path, region)
+
     def _session_cmd_and_env(self, cmd: list, display: str = None) -> tuple:
         """Build command/env for screen capture, dropping to user 'deck' only when it actually exists."""
         env = dict(os.environ)
@@ -1337,7 +1502,7 @@ class Plugin:
             _, stderr = await proc.communicate()
             if proc.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
                 if region and all(k in region for k in ("x", "y", "w", "h")):
-                    self._crop_image(output_path, region)
+                    await self._crop_image_async(output_path, region)
                 decky.logger.info(f"Screen captured via PipeWire → {output_path} ({os.path.getsize(output_path)} bytes)")
                 return True
             err_msg = stderr.decode(errors="replace")[-300:].strip()
@@ -1436,6 +1601,15 @@ class Plugin:
             b = np.asarray(ib.convert("L").resize((160, 90)), dtype=np.float32)
         return float(np.mean(np.abs(a - b)))
 
+    async def _frame_mad_worker(self, path_a: str, path_b: str) -> float:
+        """Worker-callable wrapper for _frame_mad so numpy/Pillow run in standalone Python."""
+        return self._frame_mad(path_a, path_b)
+
+    async def _frame_mad_async(self, path_a: str, path_b: str) -> float:
+        if getattr(sys, "frozen", False):
+            return float(await self._worker_call("_frame_mad_worker", path_a, path_b))
+        return self._frame_mad(path_a, path_b)
+
     async def _capture_stable_frame(self, region: dict = None) -> str:
         """Capture and wait briefly for typewriter dialogue animation to settle if enabled."""
         first = await self._capture_once(region)
@@ -1448,7 +1622,7 @@ class Plugin:
             if nxt.startswith("ERROR"):
                 return current
             try:
-                diff = self._frame_mad(current, nxt)
+                diff = await self._frame_mad_async(current, nxt)
             except Exception:
                 diff = 0.0
             self._cleanup_file(current)
@@ -1476,7 +1650,7 @@ class Plugin:
                 _, stderr = await proc.communicate()
                 if proc.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
                     if region and all(k in region for k in ("x", "y", "w", "h")):
-                        self._crop_image(output_path, region)
+                        await self._crop_image_async(output_path, region)
                     decky.logger.info(f"ffmpeg captured screen on display {display} → {output_path}")
                     return True
                 err_msg = stderr.decode(errors="replace")[-500:].strip()
@@ -1524,7 +1698,7 @@ class Plugin:
             await proc.communicate()
             if proc.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
                 if region and all(k in region for k in ("x", "y", "w", "h")):
-                    self._crop_image(output_path, region)
+                    await self._crop_image_async(output_path, region)
                 return True
         except Exception:
             pass
@@ -2573,6 +2747,9 @@ class Plugin:
         Listen to the trackpad/touchscreen for a drag gesture.
         Returns region coords mapped to screen space.
         """
+        if getattr(sys, "frozen", False):
+            return await self._worker_call("start_trackpad_selection")
+
         SCREEN_W = 1280
         SCREEN_H = 800
         TRACKPAD_MAX = 32767  # Default fallback range

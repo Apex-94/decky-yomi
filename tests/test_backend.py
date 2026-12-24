@@ -299,6 +299,87 @@ class TestDeckyYomiBackend(unittest.TestCase):
         self.assertIn("--hash=sha256:", txt)
         self.assertNotIn("--extra-index-url", txt)
 
+    def test_find_compatible_python_314_and_portable_download(self):
+        import io
+        import tarfile
+        from unittest.mock import AsyncMock, patch
+        import main
+
+        async def run():
+            with patch.object(self.plugin, "_candidate_python_paths", return_value=["/usr/bin/python3", "/opt/py314/bin/python3.14"]):
+                async def fake_probe(path, env):
+                    return "3.11" if path == "/usr/bin/python3" else "3.14"
+
+                with patch.object(self.plugin, "_probe_python_version", side_effect=fake_probe):
+                    found = await self.plugin._find_compatible_python_314({})
+                self.assertEqual(found, "/opt/py314/bin/python3.14")
+
+        asyncio.run(run())
+
+        dest = os.path.join(self.test_dir, "portable-python")
+        with self.assertRaises(RuntimeError):
+            self.plugin._download_portable_python(dest, arch="x86_64", py_version="3.11")
+
+        # Tampered archive must be rejected and leave no destination dir
+        with patch("main.urllib.request.urlopen", return_value=io.BytesIO(b"tampered")):
+            with self.assertRaises(ValueError):
+                self.plugin._download_portable_python(dest, arch="x86_64", py_version="3.14")
+        self.assertFalse(os.path.exists(dest))
+
+        # Valid archive extracts python/bin/python3
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            payload = b"#!/bin/sh\n"
+            info = tarfile.TarInfo("python/bin/python3")
+            info.size = len(payload)
+            info.mode = 0o755
+            tf.addfile(info, io.BytesIO(payload))
+        archive_bytes = buf.getvalue()
+        digest = main.hashlib.sha256(archive_bytes).hexdigest()
+        fake_meta = {("3.14", "x86_64"): {"url": "https://example.test/py.tar.gz", "sha256": digest}}
+        with patch.dict(main.PORTABLE_PYTHON_ARCHIVES, fake_meta, clear=True), \
+             patch("main.urllib.request.urlopen", return_value=io.BytesIO(archive_bytes)):
+            exe = self.plugin._download_portable_python(dest, arch="x86_64", py_version="3.14")
+        self.assertEqual(exe, os.path.join(dest, "bin", "python3"))
+        self.assertTrue(os.path.isfile(exe))
+
+    def test_frozen_native_helpers_delegate_to_worker(self):
+        import sys
+        from unittest.mock import patch
+
+        async def run():
+            worker_calls = []
+
+            async def fake_worker(method, *args):
+                worker_calls.append((method, args))
+                if method == "_frame_mad_worker":
+                    return 2.5
+                return {"ok": True}
+
+            region = {"x": 0, "y": 70, "w": 100, "h": 30, "unit": "percent"}
+            with patch.object(sys, "frozen", True, create=True), \
+                 patch.object(self.plugin, "_worker_call", side_effect=fake_worker):
+                await self.plugin._crop_image_async("/tmp/frame.png", region)
+                mad = await self.plugin._frame_mad_async("/tmp/a.png", "/tmp/b.png")
+                tp = await self.plugin.start_trackpad_selection()
+
+            self.assertEqual(mad, 2.5)
+            self.assertEqual(tp, {"ok": True})
+            self.assertEqual(
+                [c[0] for c in worker_calls],
+                ["_crop_image_worker", "_frame_mad_worker", "start_trackpad_selection"],
+            )
+
+        asyncio.run(run())
+
+        worker_path = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)), "backend", "engine_worker.py"
+        )
+        with open(worker_path, "r", encoding="utf-8") as wf:
+            worker_src = wf.read()
+        for name in ("_crop_image_worker", "_frame_mad_worker", "start_trackpad_selection"):
+            self.assertIn(f"'{name}'", worker_src)
+
     def test_yomitan_import_rejects_oversized_glossary_and_zip_limits(self):
         from unittest.mock import patch
         async def run():
