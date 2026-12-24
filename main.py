@@ -17,6 +17,8 @@ import platform
 import urllib.request
 import hashlib
 import tarfile
+import tempfile
+import threading
 import zipfile
 import gc
 from typing import Optional
@@ -240,6 +242,10 @@ def traced(method):
     return wrapper
 
 
+class _StandalonePythonMissing(RuntimeError):
+    """Setup must provision Python before the worker can start."""
+
+
 class Plugin:
     """Decky Yomi — Japanese Learning Plugin Backend"""
 
@@ -251,6 +257,8 @@ class Plugin:
     py_modules_dir: str = ""
     trackpad_task = None
     install_process = None
+    _python_download_cancel: threading.Event | None = None
+    _python_download_task: asyncio.Task | None = None
     install_state: dict = {
         "status": "idle",
         "component": None,
@@ -330,6 +338,8 @@ class Plugin:
             await proc.wait()
         if self.trackpad_task and not self.trackpad_task.done():
             self.trackpad_task.cancel()
+        if self._python_download_cancel is not None:
+            self._python_download_cancel.set()
         if self.install_process:
             try:
                 self.install_process.terminate()
@@ -377,7 +387,7 @@ class Plugin:
             proc = getattr(self, "engine_process", None)
             if proc is None or proc.returncode is not None:
                 self._clear_worker_state()
-                python, env = self._installer_runtime()
+                python, env = await self._installer_runtime()
                 env["HF_HOME"] = os.path.join(self.data_dir, "models")
                 proc = await asyncio.create_subprocess_exec(
                     python, "-I", os.path.join(PLUGIN_DIR, "backend", "engine_worker.py"),
@@ -452,7 +462,11 @@ class Plugin:
                     proc.kill()
                     await proc.wait()
                 self._clear_worker_state()
-            self.worker_status = await self._worker_call("_init_engines")
+            try:
+                self.worker_status = await self._worker_call("_init_engines")
+            except _StandalonePythonMissing as exc:
+                # Startup must stay offline. Setup will provision Python and retry.
+                decky.logger.info(str(exc))
             return
         global manga_ocr_engine, meiki_ocr_engine, morphological_tagger, dictionary_engine
         global manga_ocr_deferred, last_manga_ocr_used
@@ -735,7 +749,13 @@ class Plugin:
                     continue
                 selected_ids.append(c_id)
                 packages.extend(c["packages"])
-            if not packages:
+            # Package directories can survive an OS upgrade that removed Python.
+            # In frozen mode only a working engine process proves setup is complete.
+            runtime_ready = True
+            if not packages and getattr(sys, "frozen", False):
+                readiness = await self.get_engine_status()
+                runtime_ready = all(readiness.get(key) for key in ("ocr", "segmentation", "dictionary"))
+            if not packages and runtime_ready:
                 if not post_status["ready"] and post_status["can_build"]:
                     self.install_state = {
                         "status": "installing",
@@ -762,11 +782,11 @@ class Plugin:
         self.install_state = {
             "status": "installing",
             "component": component_id,
-            "current_step": "Starting package download...",
+            "current_step": "Starting package download..." if packages else "Checking Python for installed components...",
             "percent": 5,
             "logs": [
                 f"Target: {self.py_modules_dir}",
-                f"Packages: {', '.join(packages)}",
+                f"Packages: {', '.join(packages)}" if packages else "Reusing installed packages.",
                 *skipped_notes,
             ],
             "error": None,
@@ -810,12 +830,38 @@ class Plugin:
                 out.append(p)
         return out
 
-    def _installer_runtime(self):
-        # sys.executable is PluginLoader in Decky's frozen runtime, NOT Python.
-        candidates = self._candidate_python_paths()
-        if not candidates:
-            raise RuntimeError("Standalone Python 3.14 is required for dependency installation.")
-        return candidates[0], self._clean_subprocess_env()
+    async def _installer_runtime(self, *, allow_download: bool = False):
+        """Resolve a compatible interpreter for every new worker, builder and installer."""
+        env = self._clean_subprocess_env()
+        python = await self._find_compatible_python_314(env)
+        if not python:
+            expected = "%d.%d" % sys.version_info[:2]
+            if not allow_download:
+                raise _StandalonePythonMissing(
+                    f"Standalone Python {expected} is missing. Run Download & Set Up in Decky Yomi."
+                )
+            self.install_state["current_step"] = f"Downloading portable Python {expected}..."
+            cancel = self._python_download_cancel = threading.Event()
+            self._python_download_task = asyncio.create_task(asyncio.to_thread(
+                self._download_portable_python, self._portable_python_dir(),
+                py_version=expected, cancel=cancel,
+            ))
+            try:
+                python = await self._python_download_task
+            except asyncio.CancelledError:
+                if cancel.is_set():
+                    raise RuntimeError("Cancelled by user") from None
+                cancel.set()
+                raise
+            finally:
+                self._python_download_cancel = None
+                self._python_download_task = None
+            if cancel.is_set():
+                raise RuntimeError("Cancelled by user")
+            if await self._probe_python_version(python, env) != expected:
+                raise RuntimeError(f"Downloaded Python {expected} could not be started.")
+        self._standalone_python = python
+        return python, env
 
     async def _probe_python_version(self, python: str, env: dict) -> str:
         """Return 'major.minor' for a standalone Python executable, or '' on failure."""
@@ -846,8 +892,19 @@ class Plugin:
         return ""
 
     @staticmethod
-    def _download_portable_python(dest_dir: str, arch: str | None = None, py_version: str = "3.14") -> str:
+    def _download_portable_python(
+        dest_dir: str, arch: str | None = None, py_version: str = "3.14",
+        cancel: threading.Event | None = None,
+    ) -> str:
         """Download, SHA-256 verify, and safely extract portable CPython into dest_dir."""
+        def check_cancelled():
+            if cancel is not None and cancel.is_set():
+                raise RuntimeError("Cancelled by user")
+
+        def extraction_filter(member, path):
+            check_cancelled()
+            return tarfile.data_filter(member, path)
+
         norm_arch = _normalize_arch(arch)
         meta = PORTABLE_PYTHON_ARCHIVES.get((py_version, norm_arch))
         if not meta:
@@ -856,20 +913,25 @@ class Plugin:
             )
         parent = os.path.dirname(dest_dir)
         os.makedirs(parent, exist_ok=True)
-        archive_path = os.path.join(parent, f"python-{py_version}-{norm_arch}.tar.gz.part")
         staging_dir = os.path.join(parent, f".python-staging-{uuid.uuid4().hex}")
         backup_dir = os.path.join(parent, f".python-backup-{uuid.uuid4().hex}")
+        # A cancelled socket read can finish after a retry has already started.
+        # Keep the verified bytes private to this attempt until extraction.
+        archive = tempfile.TemporaryFile(dir=parent)
         try:
+            check_cancelled()
             hasher = hashlib.sha256()
             total = 0
-            with urllib.request.urlopen(meta["url"], timeout=120, context=build_ssl_context()) as resp, \
-                 open(archive_path, "wb") as out:
-                while chunk := resp.read(1024 * 1024):
+            with urllib.request.urlopen(meta["url"], timeout=20, context=build_ssl_context()) as resp:
+                check_cancelled()
+                while chunk := resp.read1(1024 * 1024):
+                    check_cancelled()
                     total += len(chunk)
                     if total > PORTABLE_PYTHON_MAX_BYTES:
                         raise ValueError("Portable Python archive exceeded size limit")
                     hasher.update(chunk)
-                    out.write(chunk)
+                    archive.write(chunk)
+            check_cancelled()
             digest = hasher.hexdigest()
             if digest != meta["sha256"]:
                 raise ValueError(
@@ -877,8 +939,10 @@ class Plugin:
                 )
             os.makedirs(staging_dir, exist_ok=True)
             staging_real = os.path.realpath(staging_dir)
-            with tarfile.open(archive_path, "r:gz") as tf:
-                for member in tf.getmembers():
+            archive.seek(0)
+            with tarfile.open(fileobj=archive, mode="r:gz") as tf:
+                for member in tf:
+                    check_cancelled()
                     if member.name.startswith("/") or ".." in member.name.split("/"):
                         raise ValueError(f"Unsafe path in portable Python archive: {member.name}")
                     target = os.path.realpath(os.path.join(staging_real, member.name))
@@ -891,7 +955,8 @@ class Plugin:
                         link_target = os.path.realpath(os.path.join(link_parent, member.linkname))
                         if os.path.commonpath([staging_real, link_target]) != staging_real:
                             raise ValueError(f"Archive link escapes destination: {member.name}")
-                tf.extractall(staging_dir)
+                tf.extractall(staging_dir, filter=extraction_filter)
+            check_cancelled()
             extracted_root = os.path.join(staging_dir, "python")
             if not os.path.isfile(os.path.join(extracted_root, "bin", "python3")):
                 raise RuntimeError("Portable Python archive did not contain python/bin/python3")
@@ -906,11 +971,7 @@ class Plugin:
             shutil.rmtree(backup_dir, ignore_errors=True)
             return os.path.join(dest_dir, "bin", "python3")
         finally:
-            try:
-                if os.path.exists(archive_path):
-                    os.remove(archive_path)
-            except OSError:
-                pass
+            archive.close()
             shutil.rmtree(staging_dir, ignore_errors=True)
             shutil.rmtree(backup_dir, ignore_errors=True)
 
@@ -1012,22 +1073,10 @@ class Plugin:
 
     @traced
     async def _prepare_installer_runtime(self):
-        env = self._clean_subprocess_env()
+        python, env = await self._installer_runtime(allow_download=True)
         temp_dir = os.path.join(self.data_dir, "installer-tmp")
         os.makedirs(temp_dir, exist_ok=True)
         env["TMPDIR"] = temp_dir
-
-        python = await self._find_compatible_python_314(env)
-        if not python:
-            expected = "%d.%d" % sys.version_info[:2]
-            self.install_state["current_step"] = f"Downloading portable Python {expected}..."
-            python = await asyncio.to_thread(
-                self._download_portable_python,
-                self._portable_python_dir(),
-                None,
-                expected,
-            )
-        self._standalone_python = python
 
         runtime_dir = os.path.join(self.data_dir, "installer-venv")
         venv_python = os.path.join(runtime_dir, "bin", "python")
@@ -1082,9 +1131,8 @@ class Plugin:
             raise RuntimeError("Dependency setup requires standalone Python " + expected + " with pip. " + detail)
         self._diagnostic("installer.runtime", "pip", executable=python, python=expected)
 
-    @traced
-    async def _run_install_task(self, packages: list, component_id: str, selected_ids: list | None = None):
-        """Background worker that runs pip install --target --require-hashes and streams progress."""
+    async def _install_packages(self, packages: list, component_id: str, selected_ids: list) -> int:
+        """Run pip against the selected lockfile entries and stream progress."""
         try:
             decky.logger.info(f"Decky Yomi: Starting in-UI download for: {packages}")
             os.makedirs(self.py_modules_dir, exist_ok=True)
@@ -1092,9 +1140,8 @@ class Plugin:
             python, env = await self._prepare_installer_runtime()
             temp_dir = os.path.join(self.data_dir, "installer-tmp")
             os.makedirs(temp_dir, exist_ok=True)
-            ids = selected_ids or ([c for c in COMPONENTS if c != "input" or self._can_build_evdev()] if component_id == "all" else [component_id])
             req_path = os.path.join(temp_dir, f"locked-{component_id}.txt")
-            self._write_locked_requirements(ids, req_path)
+            self._write_locked_requirements(selected_ids, req_path)
             cmd = [
                 python,
                 "-I",
@@ -1154,13 +1201,24 @@ class Plugin:
                         self.install_state["percent"] = 94
                         self.install_state["current_step"] = "Installation successful!"
 
-            await proc.wait()
+            return await proc.wait()
+        finally:
             self.install_process = None
 
-            if proc.returncode == 0:
+    @traced
+    async def _run_install_task(self, packages: list, component_id: str, selected_ids: list):
+        """Provision Python even when all package directories already exist."""
+        try:
+            if selected_ids:
+                rc = await self._install_packages(packages, component_id, selected_ids)
+            else:
+                await self._installer_runtime(allow_download=True)
+                rc = 0
+
+            if rc == 0:
                 self.install_state["percent"] = 82 if component_id == "all" else 96
                 self.install_state["current_step"] = "Reloading engines into memory..."
-                decky.logger.info("Decky Yomi: Pip completed. Reloading engines...")
+                decky.logger.info("Decky Yomi: Reloading engines...")
 
                 # Invalidate import caches and reload engines
                 if self.py_modules_dir not in sys.path:
@@ -1198,9 +1256,9 @@ class Plugin:
             else:
                 if self.install_state.get("error") != "Cancelled by user":
                     self.install_state["status"] = "error"
-                    self.install_state["error"] = f"pip exited with code {proc.returncode}"
+                    self.install_state["error"] = f"pip exited with code {rc}"
                     self.install_state["current_step"] = "Installation failed. Check logs."
-                    decky.logger.error(f"Decky Yomi: pip failed with rc={proc.returncode}")
+                    decky.logger.error(f"Decky Yomi: pip failed with rc={rc}")
 
         except Exception as e:
             if self.install_state.get("error") != "Cancelled by user":
@@ -1216,7 +1274,7 @@ class Plugin:
         max_pct: int = 96,
     ) -> tuple[bool, str]:
         """Run backend/model_builder.py in isolated system Python and stream progress."""
-        python, env = self._installer_runtime()
+        python, env = await self._installer_runtime(allow_download=True)
         builder_script = os.path.join(BACKEND_DIR, "model_builder.py")
         threads = clamp_threads(self.config.get("ai_cpu_threads", 2))
         cmd = [
@@ -1318,6 +1376,12 @@ class Plugin:
     @traced
     async def cancel_install(self) -> dict:
         """Cancel an ongoing download / install process."""
+        if self._python_download_task is not None:
+            # Stop waiting even if the thread is blocked connecting to the server.
+            self._python_download_cancel.set()
+            self._python_download_task.cancel()
+            self.install_state["current_step"] = "Cancelling Python download..."
+            return {"cancelled": True}
         if self.install_process:
             try:
                 self.install_process.terminate()

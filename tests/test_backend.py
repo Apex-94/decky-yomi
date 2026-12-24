@@ -58,7 +58,7 @@ class TestDeckyYomiBackend(unittest.TestCase):
     def test_installer_never_reexecutes_frozen_loader(self):
         from unittest.mock import patch
         with patch("main.sys.executable", "/home/deck/homebrew/services/PluginLoader"), patch.dict(os.environ, {"PYTHONHOME": "/tmp/frozen", "LD_LIBRARY_PATH": "/tmp/frozen", "LD_LIBRARY_PATH_ORIG": "/usr/lib"}):
-            python, env = self.plugin._installer_runtime()
+            python, env = asyncio.run(self.plugin._installer_runtime())
         self.assertEqual(python, "/usr/bin/python3")
         self.assertNotIn("PYTHONHOME", env)
         self.assertEqual(env["LD_LIBRARY_PATH"], "/usr/lib")
@@ -342,6 +342,100 @@ class TestDeckyYomiBackend(unittest.TestCase):
             exe = self.plugin._download_portable_python(dest, arch="x86_64", py_version="3.14")
         self.assertEqual(exe, os.path.join(dest, "bin", "python3"))
         self.assertTrue(os.path.isfile(exe))
+
+    def test_runtime_rechecks_default_python_after_restart(self):
+        from unittest.mock import patch, AsyncMock
+        import sys
+
+        async def run():
+            old, compatible = "/usr/bin/python3", "/usr/bin/python3.14"
+            for plugin in (self.plugin, Plugin()):
+                with patch.object(plugin, "_candidate_python_paths", return_value=[old, compatible]), \
+                     patch.object(plugin, "_probe_python_version", side_effect=["3.11", "3.14"]), \
+                     patch.object(plugin, "_download_portable_python") as download:
+                    python, _ = await plugin._installer_runtime()
+                    self.assertEqual(python, compatible)
+                    self.assertEqual(plugin._standalone_python, compatible)
+                    download.assert_not_called()
+
+            # With no compatible runtime, startup must wait for explicit setup.
+            with patch.object(sys, "frozen", True, create=True), \
+                 patch.object(self.plugin, "_probe_python_version", new=AsyncMock(return_value="3.11")), \
+                 patch.object(self.plugin, "_download_portable_python") as download, \
+                 patch("main.asyncio.create_subprocess_exec") as spawn:
+                await self.plugin._init_engines()
+                download.assert_not_called()
+                spawn.assert_not_called()
+                self.assertFalse((await self.plugin.get_engine_status())["ocr"])
+
+        asyncio.run(run())
+
+    def test_setup_with_preinstalled_packages_repairs_missing_runtime_without_pip(self):
+        from unittest.mock import patch
+        import sys
+        plugin = self.plugin
+        ready = {"ocr": True, "segmentation": True, "dictionary": True}
+
+        async def run():
+            # Capture only the setup coroutine so the test can await it directly.
+            with patch.object(sys, "frozen", True, create=True), \
+                 patch.object(plugin, "_is_module_available", return_value=True), \
+                 patch.object(plugin, "_post_ocr_models_status", return_value={"ready": True}), \
+                 patch.object(plugin, "get_engine_status", side_effect=[{}, ready, ready]), \
+                 patch.object(plugin, "_candidate_python_paths", return_value=["/old"]), \
+                 patch.object(plugin, "_probe_python_version", side_effect=["3.11", "3.14"]), \
+                 patch.object(plugin, "_download_portable_python", return_value="/private/python3") as download, \
+                 patch.object(plugin, "_install_packages") as pip, \
+                 patch.object(plugin, "_init_engines") as reload_engines:
+                with patch("main.asyncio.create_task") as schedule:
+                    self.assertTrue((await plugin.start_install("all"))["started"])
+                await schedule.call_args.args[0]
+                download.assert_called_once()
+                self.assertEqual(plugin._standalone_python, "/private/python3")
+                pip.assert_not_awaited()
+                reload_engines.assert_awaited_once()
+                self.assertEqual(plugin.install_state["status"], "completed")
+                self.assertFalse((await plugin.start_install("all"))["started"])
+
+        asyncio.run(run())
+
+    def test_cancel_portable_download_while_socket_is_blocked(self):
+        import io
+        import threading
+        from pathlib import Path
+        from unittest.mock import patch
+
+        plugin = self.plugin
+        plugin.py_modules_dir = os.path.join(self.test_dir, "py_modules")
+        plugin.install_state = {"status": "installing", "logs": []}
+        reading, release = threading.Event(), threading.Event()
+
+        class SlowResponse(io.BytesIO):
+            def read1(self, size):
+                reading.set()
+                release.wait(5)
+                return super().read1(size)
+
+        async def run():
+            with patch.object(plugin, "_find_compatible_python_314", return_value=""), \
+                 patch("main.urllib.request.urlopen", return_value=SlowResponse(b"partial")), \
+                 patch.object(plugin, "_run_tracked_subprocess") as venv:
+                task = asyncio.create_task(plugin._run_install_task(["fugashi"], "segmentation", ["segmentation"]))
+                try:
+                    self.assertTrue(await asyncio.to_thread(reading.wait, 5))
+                    self.assertTrue((await plugin.cancel_install())["cancelled"])
+                    self.assertFalse((await plugin.start_install("all"))["started"])
+                    await asyncio.wait_for(task, timeout=1)
+                finally:
+                    release.set()
+                self.assertEqual(plugin.install_state["error"], "Cancelled by user")
+                self.assertEqual(plugin.install_state["status"], "error")
+                self.assertIsNone(plugin._python_download_cancel)
+                self.assertFalse(list(Path(self.test_dir).glob("*.part")))
+                self.assertFalse(Path(plugin._portable_python_dir()).exists())
+                venv.assert_not_awaited()
+
+        asyncio.run(run())
 
     def test_frozen_native_helpers_delegate_to_worker(self):
         import sys
