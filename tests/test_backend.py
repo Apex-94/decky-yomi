@@ -58,7 +58,7 @@ class TestDeckyYomiBackend(unittest.TestCase):
     def test_installer_never_reexecutes_frozen_loader(self):
         from unittest.mock import patch
         with patch("main.sys.executable", "/home/deck/homebrew/services/PluginLoader"), patch.dict(os.environ, {"PYTHONHOME": "/tmp/frozen", "LD_LIBRARY_PATH": "/tmp/frozen", "LD_LIBRARY_PATH_ORIG": "/usr/lib"}):
-            python, env = self.plugin._installer_runtime()
+            python, env = asyncio.run(self.plugin._installer_runtime())
         self.assertEqual(python, "/usr/bin/python3")
         self.assertNotIn("PYTHONHOME", env)
         self.assertEqual(env["LD_LIBRARY_PATH"], "/usr/lib")
@@ -298,6 +298,181 @@ class TestDeckyYomiBackend(unittest.TestCase):
         self.assertIn("jamdict==0.1a11.post2", txt)
         self.assertIn("--hash=sha256:", txt)
         self.assertNotIn("--extra-index-url", txt)
+
+    def test_find_compatible_python_314_and_portable_download(self):
+        import io
+        import tarfile
+        from unittest.mock import AsyncMock, patch
+        import main
+
+        async def run():
+            with patch.object(self.plugin, "_candidate_python_paths", return_value=["/usr/bin/python3", "/opt/py314/bin/python3.14"]):
+                async def fake_probe(path, env):
+                    return "3.11" if path == "/usr/bin/python3" else "3.14"
+
+                with patch.object(self.plugin, "_probe_python_version", side_effect=fake_probe):
+                    found = await self.plugin._find_compatible_python_314({})
+                self.assertEqual(found, "/opt/py314/bin/python3.14")
+
+        asyncio.run(run())
+
+        dest = os.path.join(self.test_dir, "portable-python")
+        with self.assertRaises(RuntimeError):
+            self.plugin._download_portable_python(dest, arch="x86_64", py_version="3.11")
+
+        # Tampered archive must be rejected and leave no destination dir
+        with patch("main.urllib.request.urlopen", return_value=io.BytesIO(b"tampered")):
+            with self.assertRaises(ValueError):
+                self.plugin._download_portable_python(dest, arch="x86_64", py_version="3.14")
+        self.assertFalse(os.path.exists(dest))
+
+        # Valid archive extracts python/bin/python3
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            payload = b"#!/bin/sh\n"
+            info = tarfile.TarInfo("python/bin/python3")
+            info.size = len(payload)
+            info.mode = 0o755
+            tf.addfile(info, io.BytesIO(payload))
+        archive_bytes = buf.getvalue()
+        digest = main.hashlib.sha256(archive_bytes).hexdigest()
+        fake_meta = {("3.14", "x86_64"): {"url": "https://example.test/py.tar.gz", "sha256": digest}}
+        with patch.dict(main.PORTABLE_PYTHON_ARCHIVES, fake_meta, clear=True), \
+             patch("main.urllib.request.urlopen", return_value=io.BytesIO(archive_bytes)):
+            exe = self.plugin._download_portable_python(dest, arch="x86_64", py_version="3.14")
+        self.assertEqual(exe, os.path.join(dest, "bin", "python3"))
+        self.assertTrue(os.path.isfile(exe))
+
+    def test_runtime_rechecks_default_python_after_restart(self):
+        from unittest.mock import patch, AsyncMock
+        import sys
+
+        async def run():
+            old, compatible = "/usr/bin/python3", "/usr/bin/python3.14"
+            for plugin in (self.plugin, Plugin()):
+                with patch.object(plugin, "_candidate_python_paths", return_value=[old, compatible]), \
+                     patch.object(plugin, "_probe_python_version", side_effect=["3.11", "3.14"]), \
+                     patch.object(plugin, "_download_portable_python") as download:
+                    python, _ = await plugin._installer_runtime()
+                    self.assertEqual(python, compatible)
+                    self.assertEqual(plugin._standalone_python, compatible)
+                    download.assert_not_called()
+
+            # With no compatible runtime, startup must wait for explicit setup.
+            with patch.object(sys, "frozen", True, create=True), \
+                 patch.object(self.plugin, "_probe_python_version", new=AsyncMock(return_value="3.11")), \
+                 patch.object(self.plugin, "_download_portable_python") as download, \
+                 patch("main.asyncio.create_subprocess_exec") as spawn:
+                await self.plugin._init_engines()
+                download.assert_not_called()
+                spawn.assert_not_called()
+                self.assertFalse((await self.plugin.get_engine_status())["ocr"])
+
+        asyncio.run(run())
+
+    def test_setup_with_preinstalled_packages_repairs_missing_runtime_without_pip(self):
+        from unittest.mock import patch
+        import sys
+        plugin = self.plugin
+        ready = {"ocr": True, "segmentation": True, "dictionary": True}
+
+        async def run():
+            # Capture only the setup coroutine so the test can await it directly.
+            with patch.object(sys, "frozen", True, create=True), \
+                 patch.object(plugin, "_is_module_available", return_value=True), \
+                 patch.object(plugin, "_post_ocr_models_status", return_value={"ready": True}), \
+                 patch.object(plugin, "get_engine_status", side_effect=[{}, ready, ready]), \
+                 patch.object(plugin, "_candidate_python_paths", return_value=["/old"]), \
+                 patch.object(plugin, "_probe_python_version", side_effect=["3.11", "3.14"]), \
+                 patch.object(plugin, "_download_portable_python", return_value="/private/python3") as download, \
+                 patch.object(plugin, "_install_packages") as pip, \
+                 patch.object(plugin, "_init_engines") as reload_engines:
+                with patch("main.asyncio.create_task") as schedule:
+                    self.assertTrue((await plugin.start_install("all"))["started"])
+                await schedule.call_args.args[0]
+                download.assert_called_once()
+                self.assertEqual(plugin._standalone_python, "/private/python3")
+                pip.assert_not_awaited()
+                reload_engines.assert_awaited_once()
+                self.assertEqual(plugin.install_state["status"], "completed")
+                self.assertFalse((await plugin.start_install("all"))["started"])
+
+        asyncio.run(run())
+
+    def test_cancel_portable_download_while_socket_is_blocked(self):
+        import io
+        import threading
+        from pathlib import Path
+        from unittest.mock import patch
+
+        plugin = self.plugin
+        plugin.py_modules_dir = os.path.join(self.test_dir, "py_modules")
+        plugin.install_state = {"status": "installing", "logs": []}
+        reading, release = threading.Event(), threading.Event()
+
+        class SlowResponse(io.BytesIO):
+            def read1(self, size):
+                reading.set()
+                release.wait(5)
+                return super().read1(size)
+
+        async def run():
+            with patch.object(plugin, "_find_compatible_python_314", return_value=""), \
+                 patch("main.urllib.request.urlopen", return_value=SlowResponse(b"partial")), \
+                 patch.object(plugin, "_run_tracked_subprocess") as venv:
+                task = asyncio.create_task(plugin._run_install_task(["fugashi"], "segmentation", ["segmentation"]))
+                try:
+                    self.assertTrue(await asyncio.to_thread(reading.wait, 5))
+                    self.assertTrue((await plugin.cancel_install())["cancelled"])
+                    self.assertFalse((await plugin.start_install("all"))["started"])
+                    await asyncio.wait_for(task, timeout=1)
+                finally:
+                    release.set()
+                self.assertEqual(plugin.install_state["error"], "Cancelled by user")
+                self.assertEqual(plugin.install_state["status"], "error")
+                self.assertIsNone(plugin._python_download_cancel)
+                self.assertFalse(list(Path(self.test_dir).glob("*.part")))
+                self.assertFalse(Path(plugin._portable_python_dir()).exists())
+                venv.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_frozen_native_helpers_delegate_to_worker(self):
+        import sys
+        from unittest.mock import patch
+
+        async def run():
+            worker_calls = []
+
+            async def fake_worker(method, *args):
+                worker_calls.append((method, args))
+                if method == "_frame_mad_worker":
+                    return 2.5
+                return {"ok": True}
+
+            region = {"x": 0, "y": 70, "w": 100, "h": 30, "unit": "percent"}
+            with patch.object(sys, "frozen", True, create=True), \
+                 patch.object(self.plugin, "_worker_call", side_effect=fake_worker):
+                await self.plugin._crop_image_async("/tmp/frame.png", region)
+                mad = await self.plugin._frame_mad_async("/tmp/a.png", "/tmp/b.png")
+                tp = await self.plugin.start_trackpad_selection()
+
+            self.assertEqual(mad, 2.5)
+            self.assertEqual(tp, {"ok": True})
+            self.assertEqual(
+                [c[0] for c in worker_calls],
+                ["_crop_image_worker", "_frame_mad_worker", "start_trackpad_selection"],
+            )
+
+        asyncio.run(run())
+
+        worker_path = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)), "backend", "engine_worker.py"
+        )
+        with open(worker_path, "r", encoding="utf-8") as wf:
+            worker_src = wf.read()
+        for name in ("_crop_image_worker", "_frame_mad_worker", "start_trackpad_selection"):
+            self.assertIn(f"'{name}'", worker_src)
 
     def test_yomitan_import_rejects_oversized_glossary_and_zip_limits(self):
         from unittest.mock import patch

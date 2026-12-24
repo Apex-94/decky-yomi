@@ -18,6 +18,7 @@ plugin._load_config()
 allowed = {
     '_init_engines', 'get_engine_status', 'run_ocr', '_analyze_frame', 'segment_text',
     'analyze_text', 'lookup_word', 'detect_dialogue_region',
+    '_crop_image_worker', '_frame_mad_worker', 'start_trackpad_selection',
     'get_ai_status', 'download_ai_reranker', 'unload_ai_models',
 }
 loop = asyncio.new_event_loop()
