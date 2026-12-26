@@ -47,13 +47,6 @@ Hold `L4` (or another mapped button) while playing any Japanese visual novel, JR
 - **Optional AI dialogue breakdown**: Connect a local SLM (such as Ollama or LM Studio) or an OpenAI-compatible API endpoint to explain nuance, grammar, and slang in context. API keys are stored locally with `0600` permissions.
 - **Vocabulary mining & Anki export**: Save words with readings, parts of speech, definitions, and the original game sentence to a local SQLite database and export them as `.tsv` for Anki.
 
-<details>
-<summary>Automatic dialogue layout evaluation notes</summary>
-
-Character scores and image-based corrections use the same private frame, including in the packaged worker, and the evaluation script uses the same evidence as the capture pipeline. On the 20 local development screenshots with Auto mode, branch defaults, and installed models, mean normalized dialogue accuracy rose from 93.00% to 99.02% and normalized exact matches rose from 9 to 18. These screenshots informed the layout rules; performance on unseen games remains unmeasured.
-
-</details>
-
 ## Installation
 
 You can also browse Decky Yomi on [DeckyHub](https://deckyhub.com/plugins/decky-yomi.html).
