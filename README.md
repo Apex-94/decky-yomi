@@ -25,7 +25,7 @@ Hold `L4` (or another mapped button) while playing any Japanese visual novel, JR
 | --- | --- | --- | --- |
 | Hold `L4` (or `R4`/`L5`/`R5`/`Select`) in-game | Local OCR (`MeikiOCR` / `manga-ocr`) reads horizontal or vertical text | Browse furigana, JMDict, Yomitan dicts & optional AI notes with D-Pad | Press `A` to save word + sentence and export `.tsv` for Anki |
 
-## Real Steam Deck Screenshots
+## Steam Deck Screenshots
 
 | In-Game Overlay (Katawa Shoujo) | Dialogue Region Capture |
 | --- | --- |
