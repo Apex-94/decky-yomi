@@ -109,9 +109,9 @@ export const MainPanel: FC = () => {
         region ?? null,
         appId
       );
-      setAnalysisResult(result);
-      if (result.raw_text) setText(result.raw_text);
-      if (!result.error) {
+      if (result.error === undefined) {
+        setAnalysisResult(result);
+        if (result.raw_text) setText(result.raw_text);
         try {
           const settings = await call("get_settings");
           if (settings.toast_quick_result && result.words) {

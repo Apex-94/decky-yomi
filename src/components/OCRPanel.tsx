@@ -137,7 +137,9 @@ export const OCRPanel: FC<OCRPanelProps> = ({
             setAnalyzing(true);
             setError("");
             try {
-              onAnalyze(await call("analyze_text", text));
+              const result = await call("analyze_text", text);
+              if (result.error !== undefined) setError(result.error);
+              else onAnalyze(result);
             } catch (e) {
               setError(String(e));
             } finally {

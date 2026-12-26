@@ -1,7 +1,7 @@
 {
   "name": "decky-yomi",
   "version": "2.3.3",
-  "description": "Japanese learning plugin for Steam Deck \u2014 in-game OCR, pop-up dictionary, and Anki vocabulary miner",
+  "description": "Japanese learning plugin for Steam Deck — in-game OCR, pop-up dictionary, and Anki vocabulary miner",
   "license": "GPL-3.0-or-later",
   "homepage": "https://github.com/Apex-94/decky-yomi#readme",
   "repository": {
@@ -35,12 +35,13 @@
     "build": "shx rm -rf dist && rollup -c",
     "watch": "rollup -c -w",
     "typecheck": "tsc --noEmit",
-    "test:js": "node tests/diagnostics.cjs && node tests/errors.cjs && node tests/ocrHints.cjs && node tests/readings.cjs && node tests/shortcutManager.cjs",
+    "lint:js": "oxlint src",
+    "test:js": "node tests/diagnostics.cjs && node tests/errors.cjs && node tests/invariants.cjs && node tests/ocrHints.cjs && node tests/readings.cjs && node tests/shortcutManager.cjs",
     "test:py": "PYTHONPATH=\"tests:$HOME/homebrew/settings/decky-yomi/py_modules\" /usr/bin/python3 -m unittest discover -s tests -q",
     "test": "npm run test:js && npm run test:py",
     "check:invariants": "node scripts/check-invariants.mjs",
     "check:bundle": "node scripts/check-bundle.mjs",
-    "check": "npm run typecheck && npm run check:invariants && npm run test:js && npm run build && npm run check:bundle"
+    "check": "npm run typecheck && npm run lint:js && npm run check:invariants && npm run test:js && npm run build && npm run check:bundle"
   },
   "dependencies": {
     "@decky/api": "^1.1.2",
@@ -56,6 +57,7 @@
     "@rollup/plugin-typescript": "^12.1.0",
     "@types/react": "^18.2.0",
     "@types/react-dom": "^18.2.0",
+    "oxlint": "^1.99.0",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "rollup": "^4.24.0",

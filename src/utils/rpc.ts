@@ -34,6 +34,16 @@ export interface RegionDetectResult {
   error?: string;
 }
 
+export type AnalysisResponse =
+  | (AnalysisResult & { error?: undefined })
+  | {
+      error: string;
+      raw_text?: never;
+      words?: never;
+      image_path?: never;
+      timestamp?: never;
+    };
+
 export interface BackendRPC {
   log_frontend: { args: [lines: string[]]; returns: void };
   unload_ai_models: { args: []; returns: { unloaded: boolean } };
@@ -44,7 +54,7 @@ export interface BackendRPC {
   detect_dialogue_region: { args: [imagePath?: string]; returns: RegionDetectResult };
   capture_and_analyze: {
     args: [region?: Region | null, appId?: string];
-    returns: AnalysisResult;
+    returns: AnalysisResponse;
   };
   get_hidraw_button_state: {
     args: [];
@@ -52,7 +62,7 @@ export interface BackendRPC {
   };
   analyze_text: {
     args: [rawText: string, imagePath?: string, chars?: unknown, correctOcr?: boolean];
-    returns: AnalysisResult;
+    returns: AnalysisResponse;
   };
   get_ai_status: { args: []; returns: AIStatus };
   explain_grammar_ai: {

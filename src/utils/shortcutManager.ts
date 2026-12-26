@@ -430,7 +430,7 @@ class ShortcutManager {
       clearTimeout(loadingRevealTimer);
       if (captureId !== this.captureId) return;
 
-      if (result.error) {
+      if (result.error !== undefined) {
         this.updateState({
           visible: true,
           loading: false,
