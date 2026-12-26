@@ -4,6 +4,9 @@ const session = () => screen.contentWindow.session;
 const scenes = [
   { name: "Katawa Shoujo · dialogue", url: "/sample.png", strip: true },
   { name: "Blank frame", url: null },
+  { name: "Synthetic · Dialogue box", url: "/fixtures/dialogue-box.png" },
+  { name: "Synthetic · Nameplate + HUD", url: "/fixtures/nameplate-hud.png" },
+  { name: "Synthetic · Dakuten & outline", url: "/fixtures/dakuten-outline.png" },
 ];
 let selected = 0;
 const lines = [];
