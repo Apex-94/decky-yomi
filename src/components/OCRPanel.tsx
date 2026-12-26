@@ -1,4 +1,4 @@
-import { useState, useEffect, FC } from "react";
+import { useState, useEffect, useRef, FC } from "react";
 import {
   PanelSection,
   PanelSectionRow,
@@ -33,10 +33,13 @@ export const OCRPanel: FC<OCRPanelProps> = ({
   const [analyzing, setAnalyzing] = useState(false);
   const [ocrMode, setOcrMode] = useState<string>("bottom_30");
   const [settingsCache, setSettingsCache] = useState<Settings | null>(null);
+  const modeEditedRef = useRef(false);
 
   useEffect(() => {
+    let active = true;
     call("get_settings")
       .then((s) => {
+        if (!active || modeEditedRef.current) return;
         setSettingsCache(s);
         if (s.ocr_mode === "region") {
           setOcrMode("bottom_30");
@@ -44,10 +47,16 @@ export const OCRPanel: FC<OCRPanelProps> = ({
           setOcrMode(s.ocr_mode || "bottom_30");
         }
       })
-      .catch((e) => setError(String(e)));
+      .catch((e) => {
+        if (active) setError(String(e));
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleModeChange = async (newMode: Settings["ocr_mode"]) => {
+    modeEditedRef.current = true;
     setOcrMode(newMode);
     try {
       const updated = await call("update_settings", { ocr_mode: newMode });
