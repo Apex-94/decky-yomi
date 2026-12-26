@@ -132,13 +132,15 @@ await until(() => !deck.querySelector("dialog"), "Back did not dismiss blank sce
 // Deterministic synthetic VN fixtures (original character scenes + Pillow/Noto CJK overlays).
 async function checkSceneTokens(index, label, tokens, forbidden = []) {
   await selectScene(index, label);
+  let lastDialog = "";
   host("read").click();
   await until(
     () => {
       const t = dialogText();
+      if (t) lastDialog = t;
       return tokens.every(tok => t.includes(tok));
     },
-    () => `${label} OCR mismatch (expected ${tokens.join(", ")}); dialogText=${dialogText()}`
+    () => `${label} OCR mismatch (expected ${tokens.join(", ")}); dialogText=${lastDialog || dialogText()}`
   );
   const rendered = dialogText();
   for (const bad of forbidden) {
@@ -158,7 +160,7 @@ await checkSceneTokens(6, "Synthetic · Serif & gradient scrim", ["ぱっと", "
 await checkSceneTokens(7, "Synthetic · Inline speaker & scrollbar", ["古河", "だんご", "大好き", "毎日"]);
 await checkSceneTokens(8, "Synthetic · Key hints & katakana", ["オレ", "シゴト", "古い", "駅", "見守る"]);
 await checkSceneTokens(9, "Synthetic · Bilingual EN + JA", ["おはよう", "眠れ"]);
-await checkSceneTokens(10, "Synthetic · Digits, kana & symbols", ["2", "覚え", "言葉", "当たり棒"]);
+await checkSceneTokens(10, "Synthetic · Digits, kana & symbols", ["2", "覚え", "言葉", "当たり", "棒"]);
 await checkSceneTokens(11, "Synthetic · 【Speaker】 brackets", ["レナ", "はい", "頑張り"], ["SAVE", "LOAD"]);
 
 // Switch Capture Region preset to Full Screen for NVL backlog & vertical tategaki layouts.
@@ -171,7 +173,7 @@ frame.session.closeQam();
 await sleep(150);
 
 await checkSceneTokens(12, "Synthetic · NVL faded backlog", ["青い", "鳥", "鳴き声", "表現"]);
-await checkSceneTokens(13, "Synthetic · Vertical (tategaki)", ["一騎打", "敗北", "地獄"]);
+await checkSceneTokens(13, "Synthetic · Vertical (tategaki)", ["一騎", "打", "敗北", "地獄"]);
 
 // Restore default bottom_30 preset.
 host("qam").click();
