@@ -13,9 +13,11 @@ Hold `L4` (or another mapped button) while playing any Japanese visual novel, JR
 
 ## Demo
 
-![Decky Yomi workflow demo](docs/demo.gif)
+| Visual Novel (*Katawa Shoujo*) | Frameless NVL (*428: Shibuya Scramble*) |
+| --- | --- |
+| ![Decky Yomi Katawa Shoujo demo](docs/demo.gif) | ![Decky Yomi 428 Shibuya Scramble demo](docs/demo-428.gif) |
 
-*Captured directly in Steam Deck Gaming Mode (*Katawa Shoujo*): triggering the overlay, browsing furigana and definitions, and opening Details.*
+*Both GIFs captured directly in Steam Deck Gaming Mode.*
 
 ### How it works
 
