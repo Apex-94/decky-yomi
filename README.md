@@ -1,6 +1,7 @@
 # Decky Yomi
 
 [![CI](https://github.com/Apex-94/decky-yomi/actions/workflows/ci.yml/badge.svg)](https://github.com/Apex-94/decky-yomi/actions/workflows/ci.yml)
+[![DeckyHub](https://img.shields.io/badge/DeckyHub-decky--yomi-4f46e5?style=flat-square)](https://deckyhub.com/plugins/decky-yomi.html)
 [![GitHub Release](https://img.shields.io/github/v/release/Apex-94/decky-yomi?style=flat-square)](https://github.com/Apex-94/decky-yomi/releases)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-SteamOS%20(x86__64)%20%7C%20Linux%20ARM64-informational?style=flat-square)](#requirements)
@@ -52,6 +53,8 @@ Character scores and image-based corrections use the same private frame, includi
 </details>
 
 ## Installation
+
+You can also browse Decky Yomi on [DeckyHub](https://deckyhub.com/plugins/decky-yomi.html).
 
 ### From a release ZIP (Recommended)
 
