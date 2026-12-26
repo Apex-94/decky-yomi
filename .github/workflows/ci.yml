@@ -65,7 +65,7 @@ jobs:
           python-version: '3.14'
 
       - name: Install minimal Python test dependencies
-        run: python3 -m pip install --upgrade pip numpy pillow
+        run: python3 -m pip install --upgrade pip numpy pillow opencv-python-headless fugashi unidic-lite
 
       - name: Run Python unit tests
         run: PYTHONPATH="tests" python3 -m unittest discover -s tests -q
