@@ -14,7 +14,7 @@ Hold `L4` (or another mapped button) while playing any Japanese visual novel, JR
 
 ![Decky Yomi workflow demo](docs/demo.gif)
 
-*Animated workflow preview (using original synthetic VN scenes). Replace `docs/demo.gif` with a Gaming Mode screen recording anytime.*
+*Captured directly in Steam Deck Gaming Mode (*Katawa Shoujo*): triggering the overlay, browsing furigana and definitions, and opening Details.*
 
 ### How it works
 
