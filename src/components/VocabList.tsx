@@ -23,8 +23,8 @@ export const VocabList: FC = () => {
     setError("");
     try {
       const [list, count] = await Promise.all([
-        call<[number, number], VocabEntry[]>("get_vocab_list", 50, page * 50),
-        call<[], number>("get_vocab_count"),
+        call("get_vocab_list", 50, page * 50),
+        call("get_vocab_count"),
       ]);
       setVocab(list);
       setTotalCount(count);
@@ -40,7 +40,7 @@ export const VocabList: FC = () => {
 
   const handleDelete = async (id: number) => {
     try {
-      await call<[number], any>("delete_word", id);
+      await call("delete_word", id);
       // Optimistic removal from UI
       setVocab((prev) => prev.filter((v) => v.id !== id));
       setTotalCount((prev) => prev - 1);
@@ -52,7 +52,7 @@ export const VocabList: FC = () => {
   const handleExport = async (spreadsheetSafe: boolean = false) => {
     setExporting(true);
     try {
-      const path = await call<[boolean], string>("export_vocab_csv", spreadsheetSafe);
+      const path = await call("export_vocab_csv", spreadsheetSafe);
       setExportPath(path);
       try {
         toaster.toast({

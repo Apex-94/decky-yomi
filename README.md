@@ -117,6 +117,11 @@ Standard browser gamepads support face buttons, D-pad and shoulders when the sim
 
 Run `npm run sim:test` for the automated desktop regression. It builds a separate bundle, starts a temporary backend and drives the panel and overlay in offscreen WebKit. It checks real OCR, modal input ownership, vocabulary persistence, a blank scene, screenshot import and reload. It requires the OCR/dictionary runtime, a Linux display (or Xvfb), PyGObject, GTK 3 and WebKitGTK 4.1. Interactive use works in a desktop browser.
 
+> **SteamOS note:** If `npm run sim:test` fails with `Namespace WebKit2 not available`, install `webkit2gtk-4.1` (note that SteamOS updates wipe rootfs changes):
+> ```bash
+> sudo steamos-readonly disable && sudo pacman -S --needed webkit2gtk-4.1 && sudo steamos-readonly enable
+> ```
+
 </details>
 
 ### Other development tools

@@ -40,9 +40,7 @@ const useUIComposition: ((composition: UIComposition) => void) | undefined =
     : undefined;
 
 const CompositionRequest: FC<{ level: UIComposition }> = ({ level }) => {
-  if (useUIComposition) {
-    useUIComposition(level);
-  }
+  useUIComposition!(level);
   return null;
 };
 
@@ -496,7 +494,7 @@ const OverlayResultsCard: FC = () => {
         const handleAdjustRegion = async () => {
           shortcutManager.dismiss();
           try {
-            const settings = await call<[], Settings>("get_settings");
+            const settings = await call("get_settings");
             shortcutManager.showRegionPreview(resolveRegionBox(settings || {}), false);
           } catch {
             shortcutManager.showRegionPreview(resolveRegionBox({}), false);
@@ -1176,7 +1174,7 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
         onCancelButton={handleCancel}
         onButtonDown={(evt) => {
           if (evt.detail.button === GamepadButton.CANCEL) cancelHeld.current = true;
-          const button = {
+          const buttonMap: Partial<Record<GamepadButton, string>> = {
             [GamepadButton.DIR_UP]: "DPAD_UP",
             [GamepadButton.DIR_DOWN]: "DPAD_DOWN",
             [GamepadButton.DIR_LEFT]: "DPAD_LEFT",
@@ -1185,7 +1183,8 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
             [GamepadButton.BUMPER_RIGHT]: "R1",
             [GamepadButton.OK]: "A",
             [GamepadButton.SECONDARY]: "X",
-          }[evt.detail.button];
+          };
+          const button = buttonMap[evt.detail.button];
           if (button) shortcutManager.handleModalButton(button, evt.detail.is_repeat);
           shortcutManager.resetAutoDismiss();
           evt.stopPropagation();
@@ -1218,7 +1217,7 @@ export const InGameOverlay: FC = () => {
 
   // Inline rendering cannot transfer controller focus away from the game.
   useEffect(() => {
-    if (!state.visible) return;
+    if (!state.visible) return undefined;
     let active = true;
     const closed = () => {
       if (!active) return;
@@ -1244,6 +1243,7 @@ export const InGameOverlay: FC = () => {
       console.warn("Decky Yomi could not open the Steam modal", error);
       closed();
       toaster.toast({ title: "Decky Yomi", body: "Could not open the overlay. Use the Read tab in Quick Access." });
+      return undefined;
     }
   }, [state.visible]);
 
@@ -1252,7 +1252,7 @@ export const InGameOverlay: FC = () => {
 
   return (
     <>
-      {isVisible && <CompositionRequest level={state.visible ? UIComposition.Overlay : UIComposition.Notification} />}
+      {useUIComposition && isVisible && <CompositionRequest level={state.visible ? UIComposition.Overlay : UIComposition.Notification} />}
 
       {/* Live OCR Region Helper Lines Overlay */}
       {preview.visible && (

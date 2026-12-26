@@ -9,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -208,8 +207,9 @@ class LocalAITests(unittest.TestCase):
         self.plugin.config["ai_idle_unload_seconds"] = 120
 
         with patch.object(main, "manga_ocr_engine", object()), \
-             patch.object(main, "last_manga_ocr_used", time.monotonic() - 300.0), \
-             patch.object(main, "manga_ocr_deferred", False):
+             patch.object(main, "last_manga_ocr_used", 100.0), \
+             patch.object(main, "manga_ocr_deferred", False), \
+             patch("main.time.monotonic", return_value=400.0):
             self.plugin._maybe_unload_idle_ai()
             self.assertIsNone(main.manga_ocr_engine)
             self.assertTrue(main.manga_ocr_deferred)

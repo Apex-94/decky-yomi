@@ -35,7 +35,7 @@ export const OCRPanel: FC<OCRPanelProps> = ({
   const [settingsCache, setSettingsCache] = useState<Settings | null>(null);
 
   useEffect(() => {
-    call<[], Settings>("get_settings")
+    call("get_settings")
       .then((s) => {
         setSettingsCache(s);
         if (s.ocr_mode === "region") {
@@ -47,10 +47,10 @@ export const OCRPanel: FC<OCRPanelProps> = ({
       .catch((e) => setError(String(e)));
   }, []);
 
-  const handleModeChange = async (newMode: string) => {
+  const handleModeChange = async (newMode: Settings["ocr_mode"]) => {
     setOcrMode(newMode);
     try {
-      const updated = await call<[Record<string, any>], Settings>("update_settings", { ocr_mode: newMode });
+      const updated = await call("update_settings", { ocr_mode: newMode });
       setSettingsCache(updated);
       shortcutManager.showRegionPreview(resolveRegionBox(updated), false);
     } catch (e) {
@@ -137,7 +137,9 @@ export const OCRPanel: FC<OCRPanelProps> = ({
             setAnalyzing(true);
             setError("");
             try {
-              onAnalyze(await call<[string], AnalysisResult>("analyze_text", text));
+              const result = await call("analyze_text", text);
+              if (result.error !== undefined) setError(result.error);
+              else onAnalyze(result);
             } catch (e) {
               setError(String(e));
             } finally {

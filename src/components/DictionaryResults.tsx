@@ -47,7 +47,7 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
   const [settings, setSettings] = useState<Settings | null>(null);
 
   useEffect(() => {
-    call<[], Settings>("get_settings").then(setSettings).catch(() => {});
+    call("get_settings").then(setSettings).catch(() => {});
   }, []);
 
   useEffect(() => {

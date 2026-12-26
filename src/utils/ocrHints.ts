@@ -9,7 +9,7 @@ export async function flipOcrHint(result: AnalysisResult, hint: OcrHint) {
   const delta = size - (hint.end - hint.start);
   chars.splice(hint.start, hint.end - hint.start, hint.replacement);
   const text = chars.join("");
-  const updated = await call<[string, string, null, boolean], AnalysisResult>(
+  const updated = await call(
     "analyze_text", text, result.image_path || "", null, false
   );
   if (!updated || updated.error || updated.raw_text !== text) return;

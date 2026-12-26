@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import math
-import os
 from pathlib import Path
 import sqlite3
 import threading

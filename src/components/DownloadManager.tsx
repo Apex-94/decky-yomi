@@ -32,7 +32,7 @@ export const DownloadManager: FC<DownloadManagerProps> = ({
 
   const refreshStatus = async () => {
     try {
-      const data = await call<[], ComponentsStatus>("get_components_status");
+      const data = await call("get_components_status");
       setStatus(data);
 
       if (data.installing) {
@@ -40,7 +40,7 @@ export const DownloadManager: FC<DownloadManagerProps> = ({
         if (!pollTimerRef.current) {
           pollTimerRef.current = setInterval(async () => {
             try {
-              const updated = await call<[], ComponentsStatus>("get_components_status");
+              const updated = await call("get_components_status");
               setStatus(updated);
               if (!updated.installing) {
                 clearInterval(pollTimerRef.current);
@@ -82,7 +82,7 @@ export const DownloadManager: FC<DownloadManagerProps> = ({
 
   const handleStartInstall = async (componentId: string = "all") => {
     try {
-      const res = await call<[string], { started: boolean; error?: string }>(
+      const res = await call(
         "start_install",
         componentId
       );
@@ -104,7 +104,7 @@ export const DownloadManager: FC<DownloadManagerProps> = ({
 
   const handleCancel = async () => {
     try {
-      await call<[], any>("cancel_install");
+      await call("cancel_install");
       refreshStatus();
     } catch (e) {
       console.error("Cancel error:", e);

@@ -41,7 +41,7 @@ export const MainPanel: FC = () => {
       clearTimeout(statusTimerRef.current);
       statusTimerRef.current = null;
     }
-    call<[], EngineStatus>("get_engine_status")
+    call("get_engine_status")
       .then((status) => {
         setEngineStatus(status);
         if (status.loading) {
@@ -92,7 +92,7 @@ export const MainPanel: FC = () => {
 
   const handlePreviewRegion = async () => {
     try {
-      const settings = await call<[], Settings>("get_settings");
+      const settings = await call("get_settings");
       shortcutManager.showRegionPreview(resolveRegionBox(settings || {}), false);
     } catch {
       shortcutManager.showRegionPreview(resolveRegionBox({}), false);
@@ -104,16 +104,16 @@ export const MainPanel: FC = () => {
     setActiveTab("read");
     try {
       const appId = String((Router as any)?.MainRunningApp?.appid ?? "");
-      const result = await call<[region: any, appId?: string], AnalysisResult>(
+      const result = await call(
         "capture_and_analyze",
         region ?? null,
         appId
       );
-      setAnalysisResult(result);
-      if (result.raw_text) setText(result.raw_text);
-      if (!result.error) {
+      if (result.error === undefined) {
+        setAnalysisResult(result);
+        if (result.raw_text) setText(result.raw_text);
         try {
-          const settings = await call<[], Settings>("get_settings");
+          const settings = await call("get_settings");
           if (settings.toast_quick_result && result.words) {
             const firstValid = result.words.find(
               (w) => !w.skipped && w.lookup?.entries && w.lookup.entries.length > 0

@@ -125,7 +125,6 @@ class TestDeckyYomiBackend(unittest.TestCase):
             game_name="Dragon Quest XI"
         ))
         self.assertTrue(res2.get("saved"))
-        word2_id = res2["id"]
 
         # Check count is 2
         count2 = loop.run_until_complete(self.plugin.get_vocab_count())
@@ -302,7 +301,7 @@ class TestDeckyYomiBackend(unittest.TestCase):
     def test_find_compatible_python_314_and_portable_download(self):
         import io
         import tarfile
-        from unittest.mock import AsyncMock, patch
+        from unittest.mock import patch
         import main
 
         async def run():

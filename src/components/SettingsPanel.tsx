@@ -53,13 +53,13 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
   }, [quickAccessVisible]);
 
   const refreshCustomDicts = () => {
-    call<[], CustomDictInfo[]>("get_custom_dicts")
+    call("get_custom_dicts")
       .then(setCustomDicts)
       .catch(() => {});
   };
 
   const refreshAiStatus = () => {
-    call<[], AIStatus>("get_ai_status")
+    call("get_ai_status")
       .then(setAiStatus)
       .catch(() => {});
     refreshCustomDicts();
@@ -72,7 +72,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
         setImportStatus("Backend is still starting or failed to respond. Check Decky logs or reopen Settings.");
       }
     }, 6000);
-    call<[], Settings>("get_settings")
+    call("get_settings")
       .then((loaded) => {
         settled = true;
         clearTimeout(stallTimer);
@@ -107,9 +107,9 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
     }
     setSaving(true);
     try {
-      const updated = await call<[dict: Record<string, any>], Settings>(
+      const updated = await call(
         "update_settings",
-        patch as Record<string, any>
+        patch
       );
       setSettings(updated);
       if ("hotkey_trigger" in patch) shortcutManager.setTrigger(updated.hotkey_trigger);
@@ -126,15 +126,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
     setDetectingRegion(true);
     setImportStatus(null);
     try {
-      const res = await call<
-        [],
-        {
-          success: boolean;
-          region?: { x: number; y: number; w: number; h: number };
-          box_count?: number;
-          error?: string;
-        }
-      >("detect_dialogue_region");
+      const res = await call("detect_dialogue_region");
       if (res.success && res.region) {
         const wPct = Math.max(5, Math.min(100, Math.round(res.region.w)));
         const hPct = Math.max(5, Math.min(100, Math.round(res.region.h)));
@@ -179,7 +171,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
       const targetPath = res.realpath || res.path;
       if (targetPath) {
         setImportStatus(`Importing ${targetPath.split("/").pop()}...`);
-        const result = await call<[string], { imported: boolean; title?: string; terms?: number; ignored_banks?: string[]; error?: string }>(
+        const result = await call(
           "import_yomitan_dict",
           targetPath
         );
@@ -211,7 +203,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
     setImportingDict(true);
     setImportStatus("Downloading & importing Pixiv Encyclopedia (Full)... This may take a few minutes.");
     try {
-      const result = await call<[string], { imported: boolean; title?: string; terms?: number; error?: string }>(
+      const result = await call(
         "download_pixiv_dict",
         "full"
       );
@@ -237,7 +229,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
 
   const handleDeleteCustomDict = async (table: string, name: string) => {
     try {
-      const res = await call<[string], { deleted: boolean; error?: string }>("delete_custom_dict", table);
+      const res = await call("delete_custom_dict", table);
       if (res.deleted) {
         setImportStatus(`Removed "${name}"`);
         if (settings?.dict_priority_order?.includes(table)) {
@@ -769,7 +761,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
             layout="below"
             onClick={async () => {
               try {
-                await call<[], { unloaded: boolean }>("unload_ai_models");
+                await call("unload_ai_models");
                 setAiActionStatus("Unloaded optional OCR models from RAM.");
                 refreshAiStatus();
               } catch (e) {
@@ -822,7 +814,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
               setFetchingModels(true);
               setAiActionStatus("Fetching models from endpoint...");
               try {
-                const res = await call<[string], { ok: boolean; models: string[]; error?: string }>(
+                const res = await call(
                   "list_ai_models",
                   slmEndpointDraft.trim() || settings.ai_slm_endpoint || ""
                 );
