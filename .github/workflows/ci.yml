@@ -7,7 +7,7 @@ on:
 
 jobs:
   frontend:
-    name: TypeScript, Invariants & Bundle
+    name: TypeScript, Lint, Invariants & Bundle
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -27,16 +27,19 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.14'
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Invariants & RPC contract check
+      - name: Invariants & RPC signature contract check
         run: node scripts/check-invariants.mjs
 
       - name: TypeScript typecheck
         run: npx tsc --noEmit
+
+      - name: Lint frontend with Oxlint
+        run: pnpm run lint:js
 
       - name: Frontend unit tests (.cjs)
         run: npm run test:js
@@ -54,28 +57,74 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
       - name: Setup Node.js (for vocabulary.cjs bridge test)
         uses: actions/setup-node@v4
         with:
           node-version: '20'
+          cache: 'pnpm'
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.14'
 
+      - name: Install frontend dev dependencies (for vocabulary.cjs integration test)
+        run: pnpm install --frozen-lockfile
+
       - name: Install Japanese fonts for Dakuten CNN test
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk
 
-      - name: Install minimal Python test dependencies
+      - name: Install Python test dependencies
         run: |
-          python3 -m pip install --upgrade pip numpy pillow opencv-python-headless fugashi unidic-lite
+          python3 -m pip install --upgrade pip numpy pillow opencv-python-headless fugashi unidic-lite jamdict jamdict-data
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
 
-      - name: Run Python unit tests
-        run: PYTHONPATH="tests" python3 -m unittest discover -s tests -q
+      - name: Run Python unit tests (fail on skips)
+        run: PYTHONPATH="tests" python3 scripts/run-py-tests.py
 
       - name: Lint Python with Ruff (errors & bugs)
         uses: astral-sh/ruff-action@v3
         with:
           args: "check main.py backend tests"
+
+  simulator:
+    name: Gaming Mode Simulator (WebKitGTK + Xvfb)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install WebKitGTK 4.1, Xvfb, PyGObject & Japanese fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb dbus-x11 python3-pip python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 fonts-noto-cjk
+
+      - name: Install OCR & dictionary runtime dependencies for simulator
+        run: |
+          /usr/bin/python3 -m pip install --break-system-packages \
+            numpy pillow opencv-python-headless onnxruntime huggingface-hub meikiocr fugashi unidic-lite jamdict jamdict-data
+
+      - name: Run offscreen Gaming Mode simulator smoke test
+        env:
+          DECKY_SIM_PYTHON: /usr/bin/python3
+        run: xvfb-run -a npm run sim:test
