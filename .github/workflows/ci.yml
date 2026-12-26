@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/**, chore/**, fix/**]
+    branches: [main]
   pull_request:
 
 jobs:
@@ -62,7 +62,10 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.14'
+
+      - name: Install minimal Python test dependencies
+        run: python3 -m pip install --upgrade pip numpy pillow
 
       - name: Run Python unit tests
         run: PYTHONPATH="tests" python3 -m unittest discover -s tests -q
