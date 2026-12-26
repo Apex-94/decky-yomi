@@ -184,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
             source = self.server.bundle.with_suffix(".js.map")
         elif path == "/capture.png":
             source = self.server.host.data_dir / "capture.png"
-        if path == "/sample.png":
+        elif path == "/sample.png":
             source = self.server.sample
         elif path.startswith("/fixtures/") and path.endswith(".png"):
             scene_id = path[len("/fixtures/"):-len(".png")]
