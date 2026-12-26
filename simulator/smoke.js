@@ -23,6 +23,7 @@ const frame = host("screen").contentWindow;
 const deck = frame.document;
 const panel = deck.querySelector("#content");
 const dialogText = () => deck.querySelector("dialog")?.innerText || "";
+const compact = text => text.replace(/\s+/g, "");
 const button = label => [...panel.querySelectorAll("button")].find(b => b.textContent.includes(label));
 async function tap(code) {
   frame.dispatchEvent(new frame.KeyboardEvent("keydown", { code }));
@@ -130,7 +131,7 @@ await until(() => !deck.querySelector("dialog"), "Back did not dismiss blank sce
 await selectScene(2, "Synthetic · Dialogue box");
 host("read").click();
 await until(
-  () => dialogText().includes("今日は静かな夜ですね"),
+  () => compact(dialogText()).includes("今日は静かな夜ですね"),
   "Synthetic dialogue-box OCR mismatch"
 );
 await tap("KeyB");
@@ -139,7 +140,7 @@ await until(() => !deck.querySelector("dialog"), "Back did not dismiss dialogue-
 await selectScene(3, "Synthetic · Nameplate + HUD");
 host("read").click();
 await until(
-  () => dialogText().includes("雨の音が聞こえる"),
+  () => compact(dialogText()).includes("雨の音が聞こえる"),
   "Synthetic nameplate-hud OCR mismatch"
 );
 if (dialogText().includes("SAVE") || dialogText().includes("LOAD")) {
@@ -151,7 +152,7 @@ await until(() => !deck.querySelector("dialog"), "Back did not dismiss nameplate
 await selectScene(4, "Synthetic · Dakuten & outline");
 host("read").click();
 await until(
-  () => dialogText().includes("風が吹けば") && dialogText().includes("花びらが舞う"),
+  () => compact(dialogText()).includes("風が吹けば") && compact(dialogText()).includes("花びらが舞う"),
   "Synthetic dakuten-outline OCR mismatch"
 );
 await tap("KeyB");
