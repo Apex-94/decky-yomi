@@ -21,7 +21,7 @@ let selected = 0;
 const lines = [];
 window.simTrace = message => {
   lines.push(new Date().toLocaleTimeString() + "  " + message);
-  if (lines.length > 150) lines.shift();
+  if (lines.length > 1000) lines.shift();
   byId("trace").textContent = lines.join("\n");
   byId("trace").scrollTop = byId("trace").scrollHeight;
 };
