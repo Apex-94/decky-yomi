@@ -129,72 +129,56 @@ await until(() => dialogText().includes("No text detected"), "Expected an empty 
 await tap("KeyB");
 await until(() => !deck.querySelector("dialog"), "Back did not dismiss blank scene overlay");
 
-// Deterministic synthetic VN fixtures (generated server-side with Pillow + Noto CJK).
-await selectScene(2, "Synthetic · Dialogue box");
-host("read").click();
-await until(
-  () => {
-    const t = dialogText();
-    return t.includes("今日") && t.includes("静か") && t.includes("夜");
-  },
-  () => "Synthetic dialogue-box OCR mismatch; dialogText=" + dialogText()
-);
-await tap("KeyB");
-await until(() => !deck.querySelector("dialog"), "Back did not dismiss dialogue-box overlay");
-
-await selectScene(3, "Synthetic · Nameplate + HUD");
-host("read").click();
-await until(
-  () => {
-    const t = dialogText();
-    return t.includes("雨") && t.includes("音") && t.includes("聞こえる");
-  },
-  () => "Synthetic nameplate-hud OCR mismatch; dialogText=" + dialogText()
-);
-if (dialogText().includes("SAVE") || dialogText().includes("LOAD")) {
-  throw new Error("HUD clutter leaked into dialogue OCR: " + dialogText());
+// Deterministic synthetic VN fixtures (original character scenes + Pillow/Noto CJK overlays).
+async function checkSceneTokens(index, label, tokens, forbidden = []) {
+  await selectScene(index, label);
+  host("read").click();
+  await until(
+    () => {
+      const t = dialogText();
+      return tokens.every(tok => t.includes(tok));
+    },
+    () => `${label} OCR mismatch (expected ${tokens.join(", ")}); dialogText=${dialogText()}`
+  );
+  const rendered = dialogText();
+  for (const bad of forbidden) {
+    if (rendered.includes(bad)) {
+      throw new Error(`Unexpected clutter "${bad}" in ${label}: ${rendered}`);
+    }
+  }
+  await tap("KeyB");
+  await until(() => !deck.querySelector("dialog"), `Back did not dismiss ${label} overlay`);
 }
-await tap("KeyB");
-await until(() => !deck.querySelector("dialog"), "Back did not dismiss nameplate-hud overlay");
 
-await selectScene(4, "Synthetic · Dakuten & outline");
-host("read").click();
-await until(
-  () => {
-    const t = dialogText();
-    return t.includes("風") && t.includes("吹け") && t.includes("花びら") && t.includes("舞う");
-  },
-  () => "Synthetic dakuten-outline OCR mismatch; dialogText=" + dialogText()
-);
-await tap("KeyB");
-await until(() => !deck.querySelector("dialog"), "Back did not dismiss dakuten-outline overlay");
+await checkSceneTokens(2, "Synthetic · Dialogue box", ["今日", "静か", "夜"]);
+await checkSceneTokens(3, "Synthetic · Nameplate + HUD", ["雨", "音", "聞こえる"], ["SAVE", "LOAD"]);
+await checkSceneTokens(4, "Synthetic · Dakuten & outline", ["風", "吹け", "花びら", "舞う"]);
+await checkSceneTokens(5, "Synthetic · Multi-line wrap", ["明日", "放課後", "図書館", "勉強"], ["SAVE", "LOAD"]);
+await checkSceneTokens(6, "Synthetic · Serif & gradient scrim", ["ぱっと", "灯り", "不思議", "夜"]);
+await checkSceneTokens(7, "Synthetic · Inline speaker & scrollbar", ["古河", "だんご", "大好き", "毎日"]);
+await checkSceneTokens(8, "Synthetic · Key hints & katakana", ["オレ", "シゴト", "古い", "駅", "見守る"]);
+await checkSceneTokens(9, "Synthetic · Bilingual EN + JA", ["おはよう", "眠れ"]);
+await checkSceneTokens(10, "Synthetic · Digits, kana & symbols", ["2", "覚え", "言葉", "当たり棒"]);
+await checkSceneTokens(11, "Synthetic · 【Speaker】 brackets", ["レナ", "はい", "頑張り"], ["SAVE", "LOAD"]);
 
-await selectScene(5, "Synthetic · Multi-line wrap");
-host("read").click();
-await until(
-  () => {
-    const t = dialogText();
-    return t.includes("明日") && t.includes("放課後") && t.includes("図書館") && t.includes("勉強");
-  },
-  () => "Synthetic multiline-wrap OCR mismatch; dialogText=" + dialogText()
-);
-if (dialogText().includes("SAVE") || dialogText().includes("LOAD")) {
-  throw new Error("HUD clutter leaked into multiline-wrap OCR: " + dialogText());
-}
-await tap("KeyB");
-await until(() => !deck.querySelector("dialog"), "Back did not dismiss multiline-wrap overlay");
+// Switch Capture Region preset to Full Screen for NVL backlog & vertical tategaki layouts.
+host("qam").click();
+await until(() => button("Read"), "Read tab button missing before NVL/vertical");
+button("Read").click();
+await until(regionSelect, "Capture Region preset picker missing before NVL/vertical");
+await setRegionPreset("fullscreen", "Full Screen");
+frame.session.closeQam();
+await sleep(150);
 
-await selectScene(6, "Synthetic · Serif & gradient scrim");
-host("read").click();
-await until(
-  () => {
-    const t = dialogText();
-    return t.includes("ぱっと") && t.includes("灯り") && t.includes("不思議") && t.includes("夜");
-  },
-  () => "Synthetic serif-scrim OCR mismatch; dialogText=" + dialogText()
-);
-await tap("KeyB");
-await until(() => !deck.querySelector("dialog"), "Back did not dismiss serif-scrim overlay");
+await checkSceneTokens(12, "Synthetic · NVL faded backlog", ["青い", "鳥", "鳴き声", "表現"]);
+await checkSceneTokens(13, "Synthetic · Vertical (tategaki)", ["一騎打", "敗北", "地獄"]);
+
+// Restore default bottom_30 preset.
+host("qam").click();
+await until(regionSelect, "Capture Region preset picker missing after NVL/vertical");
+await setRegionPreset("bottom_30", "Bottom 30%");
+frame.session.closeQam();
+await sleep(150);
 
 assertNoRuntimeErrors("synthetic scenes");
 

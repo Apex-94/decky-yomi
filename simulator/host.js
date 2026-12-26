@@ -9,6 +9,13 @@ const scenes = [
   { name: "Synthetic · Dakuten & outline", url: "/fixtures/dakuten-outline.png" },
   { name: "Synthetic · Multi-line wrap", url: "/fixtures/multiline-wrap.png" },
   { name: "Synthetic · Serif & gradient scrim", url: "/fixtures/serif-scrim.png" },
+  { name: "Synthetic · Inline speaker & scrollbar", url: "/fixtures/bracket-speaker.png" },
+  { name: "Synthetic · Key hints & katakana", url: "/fixtures/keyhints-katakana.png" },
+  { name: "Synthetic · Bilingual EN + JA", url: "/fixtures/bilingual-sub.png" },
+  { name: "Synthetic · Digits, kana & symbols", url: "/fixtures/digits-symbol.png" },
+  { name: "Synthetic · 【Speaker】 brackets", url: "/fixtures/lenticular-speaker.png" },
+  { name: "Synthetic · NVL faded backlog", url: "/fixtures/nvl-backlog.png" },
+  { name: "Synthetic · Vertical (tategaki)", url: "/fixtures/vertical-tategaki.png" },
 ];
 let selected = 0;
 const lines = [];
