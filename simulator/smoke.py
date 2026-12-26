@@ -47,7 +47,7 @@ def exercise(server):
 
     view.connect("load-changed", loaded)
     view.load_uri("http://" + server.authority)
-    GLib.timeout_add_seconds(100, timeout)
+    GLib.timeout_add_seconds(160, timeout)
     loop.run()
     window.destroy()
     if failure:

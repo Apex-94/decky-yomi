@@ -20,6 +20,10 @@ from urllib.parse import urlsplit
 SIM_DIR = Path(__file__).resolve().parent
 SIM_BIN = SIM_DIR / "bin"
 DEFAULT_ROOT = SIM_DIR.parent
+if str(SIM_DIR) not in sys.path:
+    sys.path.insert(0, str(SIM_DIR))
+
+from fixtures import render_fixture_png
 
 
 def _load_json(path):
@@ -182,6 +186,12 @@ class Handler(BaseHTTPRequestHandler):
             source = self.server.host.data_dir / "capture.png"
         elif path == "/sample.png":
             source = self.server.sample
+        elif path.startswith("/fixtures/") and path.endswith(".png"):
+            scene_id = path[len("/fixtures/"):-len(".png")]
+            data = render_fixture_png(scene_id)
+            if data is None:
+                return self.reply(404, b"{}")
+            return self.reply(200, data, "image/png")
         elif path == "/react.js":
             source = self.server.plugin_dir / "node_modules/react/umd/react.development.js"
         elif path == "/react-dom.js":
