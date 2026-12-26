@@ -7,6 +7,8 @@ const scenes = [
   { name: "Synthetic · Dialogue box", url: "/fixtures/dialogue-box.png" },
   { name: "Synthetic · Nameplate + HUD", url: "/fixtures/nameplate-hud.png" },
   { name: "Synthetic · Dakuten & outline", url: "/fixtures/dakuten-outline.png" },
+  { name: "Synthetic · Multi-line wrap", url: "/fixtures/multiline-wrap.png" },
+  { name: "Synthetic · Serif & gradient scrim", url: "/fixtures/serif-scrim.png" },
 ];
 let selected = 0;
 const lines = [];

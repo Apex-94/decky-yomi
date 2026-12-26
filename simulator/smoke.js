@@ -169,6 +169,33 @@ await until(
 await tap("KeyB");
 await until(() => !deck.querySelector("dialog"), "Back did not dismiss dakuten-outline overlay");
 
+await selectScene(5, "Synthetic · Multi-line wrap");
+host("read").click();
+await until(
+  () => {
+    const t = dialogText();
+    return t.includes("明日") && t.includes("放課後") && t.includes("図書館") && t.includes("勉強");
+  },
+  () => "Synthetic multiline-wrap OCR mismatch; dialogText=" + dialogText()
+);
+if (dialogText().includes("SAVE") || dialogText().includes("LOAD")) {
+  throw new Error("HUD clutter leaked into multiline-wrap OCR: " + dialogText());
+}
+await tap("KeyB");
+await until(() => !deck.querySelector("dialog"), "Back did not dismiss multiline-wrap overlay");
+
+await selectScene(6, "Synthetic · Serif & gradient scrim");
+host("read").click();
+await until(
+  () => {
+    const t = dialogText();
+    return t.includes("ぱっと") && t.includes("灯り") && t.includes("不思議") && t.includes("夜");
+  },
+  () => "Synthetic serif-scrim OCR mismatch; dialogText=" + dialogText()
+);
+await tap("KeyB");
+await until(() => !deck.querySelector("dialog"), "Back did not dismiss serif-scrim overlay");
+
 assertNoRuntimeErrors("synthetic scenes");
 
 const file = new File([await (await fetch("/sample.png")).blob()], "uploaded.png", { type: "image/png" });
