@@ -65,7 +65,9 @@ jobs:
           python-version: '3.14'
 
       - name: Install minimal Python test dependencies
-        run: python3 -m pip install --upgrade pip numpy pillow opencv-python-headless fugashi unidic-lite
+        run: |
+          python3 -m pip install --upgrade pip numpy pillow opencv-python-headless fugashi unidic-lite
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
 
       - name: Run Python unit tests
         run: PYTHONPATH="tests" python3 -m unittest discover -s tests -q
