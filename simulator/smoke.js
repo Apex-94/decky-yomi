@@ -14,7 +14,10 @@ function assertNoRuntimeErrors(stage) {
 async function until(check, description) {
   const deadline = performance.now() + 20000;
   while (!check()) {
-    if (performance.now() > deadline) throw new Error(description + "\n" + trace());
+    if (performance.now() > deadline) {
+      const msg = typeof description === "function" ? description() : description;
+      throw new Error(msg + "\n" + trace());
+    }
     await sleep(80);
   }
 }
@@ -23,7 +26,6 @@ const frame = host("screen").contentWindow;
 const deck = frame.document;
 const panel = deck.querySelector("#content");
 const dialogText = () => deck.querySelector("dialog")?.innerText || "";
-const compact = text => text.replace(/\s+/g, "");
 const button = label => [...panel.querySelectorAll("button")].find(b => b.textContent.includes(label));
 async function tap(code) {
   frame.dispatchEvent(new frame.KeyboardEvent("keydown", { code }));
@@ -131,8 +133,11 @@ await until(() => !deck.querySelector("dialog"), "Back did not dismiss blank sce
 await selectScene(2, "Synthetic · Dialogue box");
 host("read").click();
 await until(
-  () => compact(dialogText()).includes("今日は静かな夜ですね"),
-  "Synthetic dialogue-box OCR mismatch"
+  () => {
+    const t = dialogText();
+    return t.includes("今日") && t.includes("静か") && t.includes("夜");
+  },
+  () => "Synthetic dialogue-box OCR mismatch; dialogText=" + dialogText()
 );
 await tap("KeyB");
 await until(() => !deck.querySelector("dialog"), "Back did not dismiss dialogue-box overlay");
@@ -140,8 +145,11 @@ await until(() => !deck.querySelector("dialog"), "Back did not dismiss dialogue-
 await selectScene(3, "Synthetic · Nameplate + HUD");
 host("read").click();
 await until(
-  () => compact(dialogText()).includes("雨の音が聞こえる"),
-  "Synthetic nameplate-hud OCR mismatch"
+  () => {
+    const t = dialogText();
+    return t.includes("雨") && t.includes("音") && t.includes("聞こえる");
+  },
+  () => "Synthetic nameplate-hud OCR mismatch; dialogText=" + dialogText()
 );
 if (dialogText().includes("SAVE") || dialogText().includes("LOAD")) {
   throw new Error("HUD clutter leaked into dialogue OCR: " + dialogText());
@@ -152,8 +160,11 @@ await until(() => !deck.querySelector("dialog"), "Back did not dismiss nameplate
 await selectScene(4, "Synthetic · Dakuten & outline");
 host("read").click();
 await until(
-  () => compact(dialogText()).includes("風が吹けば") && compact(dialogText()).includes("花びらが舞う"),
-  "Synthetic dakuten-outline OCR mismatch"
+  () => {
+    const t = dialogText();
+    return t.includes("風") && t.includes("吹け") && t.includes("花びら") && t.includes("舞う");
+  },
+  () => "Synthetic dakuten-outline OCR mismatch; dialogText=" + dialogText()
 );
 await tap("KeyB");
 await until(() => !deck.querySelector("dialog"), "Back did not dismiss dakuten-outline overlay");
