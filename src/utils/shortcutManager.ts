@@ -1,5 +1,12 @@
 import { Router } from "@decky/ui";
-import { call } from "@decky/api";
+import { call as deckyCall } from "@decky/api";
+import type { BackendRPC, BackendRoute } from "./rpc";
+
+const call = <K extends BackendRoute>(
+  route: K,
+  ...args: BackendRPC[K]["args"]
+): Promise<BackendRPC[K]["returns"]> =>
+  deckyCall<BackendRPC[K]["args"], BackendRPC[K]["returns"]>(route, ...args);
 import type { AnalysisResult, Settings } from "./types";
 
 export interface RegionPreview {
@@ -153,7 +160,7 @@ class ShortcutManager {
   public async refreshSettings(): Promise<void> {
     const revision = this.inputRevision;
     try {
-      const settings = await call<[], Settings>("get_settings");
+      const settings = await call("get_settings");
       if (revision !== this.inputRevision) return;
       if (settings && settings.hotkey_trigger) {
         this.setTrigger(settings.hotkey_trigger);
@@ -337,7 +344,7 @@ class ShortcutManager {
       return;
     }
     try {
-      const res = await call<[], { success: boolean; buttons: string[] }>("get_hidraw_button_state");
+      const res = await call("get_hidraw_button_state");
       if (captureId !== this.captureId) return;
       if (res?.success && Array.isArray(res.buttons) && res.buttons.includes("B")) {
         this.pendingBRelease = true;
@@ -415,7 +422,7 @@ class ShortcutManager {
     }, 450);
 
     try {
-      const result = await call<[region: any, appId?: string], AnalysisResult>(
+      const result = await call(
         "capture_and_analyze",
         region ?? null,
         String((Router as any)?.MainRunningApp?.appid ?? "")
@@ -551,7 +558,7 @@ class ShortcutManager {
 
     try {
       const revision = this.inputRevision;
-      const res = await call<[], { success: boolean; buttons: string[]; evdev_fallback?: boolean }>(
+      const res = await call(
         "get_hidraw_button_state"
       );
       // Discard samples taken before opening Settings or changing the shortcut.

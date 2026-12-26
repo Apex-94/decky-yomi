@@ -1,4 +1,5 @@
 import { call as deckyCall } from "@decky/api";
+import type { BackendRPC, BackendRoute } from "./rpc";
 
 const session = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 let sequence = 0;
@@ -27,14 +28,17 @@ async function flush() {
   } catch { /* Keep bounded breadcrumbs locally until the backend reconnects. */ }
   finally { sending = false; }
 }
-export const call = async <Args extends any[] = [], Return = void>(route: string, ...args: Args): Promise<Return> => {
+export const call = async <K extends BackendRoute>(
+  route: K,
+  ...args: BackendRPC[K]["args"]
+): Promise<BackendRPC[K]["returns"]> => {
   const id = ++sequence;
   const start = performance.now();
   trace("rpc.start", `${id} ${route}`);
   try {
-    const result = await deckyCall<Args, Return>(route, ...args);
-    const error = (result as any)?.error;
-    trace(error ? "rpc.error_response" : "rpc.end", `${id} ${route} ${Math.round(performance.now() - start)}ms${error ? ` ${error}` : ""}`);
+    const result = await deckyCall<BackendRPC[K]["args"], BackendRPC[K]["returns"]>(route, ...args);
+    const error = (result as { error?: unknown } | null | undefined)?.error;
+    trace(error ? "rpc.error_response" : "rpc.end", `${id} ${route} ${Math.round(performance.now() - start)}ms${error ? ` ${String(error)}` : ""}`);
     return result;
   } catch (error) {
     trace("rpc.throw", `${id} ${route} ${String(error)}`);

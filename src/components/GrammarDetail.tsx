@@ -68,10 +68,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
     setExplainingMode(mode);
     setExplanationMode(mode);
     try {
-      const res = await call<
-        [string, string, string, string, string[], Record<string, any> | undefined, "word" | "sentence"],
-        ExplainResponse
-      >(
+      const res = await call(
         "explain_grammar_ai",
         sentence,
         word.surface,

@@ -74,13 +74,13 @@ export function senseCardFields(
 
 export async function saveChoice(choice: EntryChoice, sentence: string) {
   const fields = cardFields(choice, sentence);
-  const result = await call<typeof fields, { saved: boolean; error?: string }>("save_word", ...fields);
+  const result = await call("save_word", ...fields);
   if (!result.saved) throw new Error(result.error || "Could not save vocabulary");
 }
 
 export async function saveSenseChoice(choice: SenseChoice, sentence: string) {
   const fields = senseCardFields(choice, sentence);
-  const result = await call<typeof fields, { saved: boolean; error?: string }>("save_word", ...fields);
+  const result = await call("save_word", ...fields);
   if (!result.saved) throw new Error(result.error || "Could not save vocabulary");
 }
 
@@ -93,6 +93,6 @@ export async function saveUnknownWord(word: WordInfo, sentence: string) {
     sentence,
     "",
   ];
-  const result = await call<typeof fields, { saved: boolean; error?: string }>("save_word", ...fields);
+  const result = await call("save_word", ...fields);
   if (!result.saved) throw new Error(result.error || "Could not save vocabulary");
 }
