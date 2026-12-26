@@ -33,7 +33,14 @@
     "sim": "node simulator/run.mjs",
     "sim:test": "node simulator/run.mjs --test",
     "build": "shx rm -rf dist && rollup -c",
-    "watch": "rollup -c -w"
+    "watch": "rollup -c -w",
+    "typecheck": "tsc --noEmit",
+    "test:js": "node tests/diagnostics.cjs && node tests/errors.cjs && node tests/ocrHints.cjs && node tests/readings.cjs && node tests/shortcutManager.cjs",
+    "test:py": "PYTHONPATH=\"tests:$HOME/homebrew/settings/decky-yomi/py_modules\" /usr/bin/python3 -m unittest discover -s tests -q",
+    "test": "npm run test:js && npm run test:py",
+    "check:invariants": "node scripts/check-invariants.mjs",
+    "check:bundle": "node scripts/check-bundle.mjs",
+    "check": "npm run typecheck && npm run check:invariants && npm run test:js && npm run build && npm run check:bundle"
   },
   "dependencies": {
     "@decky/api": "^1.1.2",

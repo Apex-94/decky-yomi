@@ -1886,8 +1886,6 @@ class Plugin:
 
             arr = np.array(img.convert("L"), dtype=np.int16)
             gx = np.abs(np.diff(arr, axis=1, prepend=arr[:, :1]))
-            gy = np.abs(np.diff(arr, axis=0, prepend=arr[:1, :]))
-            grad = np.maximum(gx, gy)
 
             strokes = gx >= 38
             row_trans = np.abs(np.diff(strokes.astype(np.int8), axis=1, prepend=0)).sum(axis=1)

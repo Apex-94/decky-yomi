@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main, feat/**, chore/**, fix/**]
+  pull_request:
+
+jobs:
+  frontend:
+    name: TypeScript, Invariants & Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Invariants & RPC contract check
+        run: node scripts/check-invariants.mjs
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Frontend unit tests (.cjs)
+        run: npm run test:js
+
+      - name: Build frontend bundle
+        run: pnpm run build
+
+      - name: Smoke-test built bundle
+        run: node scripts/check-bundle.mjs
+
+  python:
+    name: Python Unit Tests & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (for vocabulary.cjs bridge test)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Python unit tests
+        run: PYTHONPATH="tests" python3 -m unittest discover -s tests -q
+
+      - name: Lint Python with Ruff (errors & bugs)
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: "check main.py backend tests"
