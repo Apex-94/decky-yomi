@@ -13,7 +13,7 @@ Hold `L4` (or another mapped button) while playing any Japanese visual novel, JR
 
 ## Demo
 
-| Visual Novel (*Katawa Shoujo*) | Frameless NVL (*428: Shibuya Scramble*) |
+| *Katawa Shoujo* | *428: Shibuya Scramble* |
 | --- | --- |
 | ![Decky Yomi Katawa Shoujo demo](docs/demo.gif) | ![Decky Yomi 428 Shibuya Scramble demo](docs/demo-428.gif) |
 
