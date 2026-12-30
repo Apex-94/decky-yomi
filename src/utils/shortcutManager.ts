@@ -186,7 +186,7 @@ class ShortcutManager {
       const appId = String((Router as { MainRunningApp?: { appid?: unknown } })?.MainRunningApp?.appid ?? "");
       const session = createCaptureSession(++this.captureId, appId, result);
       this.history = pushCaptureSession(this.history, session);
-      this.updateState({ error: null, session });
+      this.updateState({ error: null, session: activeCaptureSession(this.history) });
     }
     this.resetAutoDismiss(30000);
   }
@@ -508,7 +508,7 @@ class ShortcutManager {
         const appId = String((Router as { MainRunningApp?: { appid?: unknown } })?.MainRunningApp?.appid ?? "");
         const session = createCaptureSession(++this.captureId, appId, partial.result);
         this.history = pushCaptureSession(this.history, session);
-        next.session = session;
+        next.session = activeCaptureSession(this.history);
       } else {
         next.session = null;
       }
@@ -812,7 +812,7 @@ class ShortcutManager {
           loading: false,
           result,
           error: null,
-          session,
+          session: activeCaptureSession(this.history),
         });
       }
       this.resetAutoDismiss();

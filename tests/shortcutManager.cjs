@@ -728,6 +728,19 @@ async function main() {
   await capOtherGame;
   assert.equal(sm.getState().historyCount, 1);
 
+  // A new capture must expose its prior dialogue before any navigation.
+  const previousLine = sm.getState().session.result.raw_text;
+  captureOverride = () => ({ raw_text: "次の行", words: [], image_path: "", timestamp: "next" });
+  const nextCapture = sm.triggerCapture();
+  runCaptureDelay();
+  await nextCapture;
+  captureOverride = null;
+  assert.deepEqual(sm.getState().session.priorDialogue, [previousLine]);
+  sm.stepHistory(-1);
+  assert.deepEqual(sm.getState().session.priorDialogue, []);
+  sm.stepHistory(1);
+  assert.deepEqual(sm.getState().session.priorDialogue, [previousLine]);
+
   unsub();
   sm.stop();
   console.log("ShortcutManager controller tests passed.");
