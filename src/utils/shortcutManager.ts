@@ -8,6 +8,21 @@ const call = <K extends BackendRoute>(
 ): Promise<BackendRPC[K]["returns"]> =>
   deckyCall<BackendRPC[K]["args"], BackendRPC[K]["returns"]>(route, ...args);
 import type { AnalysisResult, Settings } from "./types";
+import type { ExplainResponse } from "./rpc";
+import {
+  addSessionSavedKey,
+  createCaptureSession,
+  replaceSessionResult,
+  resolveBPressTarget,
+  setSessionExplanation,
+  setSessionScrollTop,
+  setSessionSense,
+  setSessionWord,
+  type BPressTarget,
+  type CaptureSession,
+  type ExplainMode,
+  type OverlayView,
+} from "./overlayNav";
 
 export interface RegionPreview {
   visible: boolean;
@@ -28,6 +43,7 @@ export interface OverlayState {
   triggerButton: string;
   detailsOpen: boolean;
   regionPreview: RegionPreview;
+  session: CaptureSession | null;
 }
 
 export function resolveRegionBox(
@@ -94,9 +110,8 @@ class ShortcutManager {
   private previewTimer: ReturnType<typeof setTimeout> | null = null;
   private prevButtons: Set<string> = new Set();
   private navRepeatState: { button: string; nextAt: number } | null = null;
-  private pendingBRelease = false;
+  private bPressTarget: BPressTarget = null;
   private pendingYRelease = false;
-  private ignoreCancelUntil = 0;
   private hidrawActive = false;
   private releaseFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private settingsLoaded = false;
@@ -118,14 +133,69 @@ class ShortcutManager {
     triggerButton: "L4",
     detailsOpen: false,
     regionPreview: { visible: false, x: 0, y: 70, w: 100, h: 30, pinned: false },
+    session: null,
   };
 
   private currentTrigger: string = "L4";
   private isRunning = false;
 
   public updateResult(result: AnalysisResult): void {
-    this.updateState({ result, error: null });
+    const nextSession = this.state.session
+      ? replaceSessionResult(this.state.session, result)
+      : createCaptureSession(++this.captureId, String((Router as { MainRunningApp?: { appid?: unknown } })?.MainRunningApp?.appid ?? ""), result);
+    this.updateState({ result, error: null, session: nextSession });
     this.resetAutoDismiss(30000);
+  }
+
+  public selectWord(wordIdx: number): void {
+    if (!this.state.session) return;
+    const next = setSessionWord(this.state.session, wordIdx);
+    if (next !== this.state.session) {
+      this.updateState({ session: next });
+    }
+  }
+
+  public selectSense(wordIdx: number, senseIdx: number): void {
+    if (!this.state.session) return;
+    const next = setSessionSense(this.state.session, wordIdx, senseIdx);
+    if (next !== this.state.session) {
+      this.updateState({ session: next });
+    }
+  }
+
+  public markSaved(sessionId: number, resultRev: number, key: string): boolean {
+    const s = this.state.session;
+    if (!s || s.id !== sessionId || s.resultRev !== resultRev) return false;
+    const next = addSessionSavedKey(s, key);
+    if (next !== s) {
+      this.updateState({ session: next });
+    }
+    return true;
+  }
+
+  public cacheExplanation(
+    sessionId: number,
+    resultRev: number,
+    wordIdx: number,
+    mode: ExplainMode,
+    response: ExplainResponse
+  ): boolean {
+    const s = this.state.session;
+    if (!s || s.id !== sessionId || s.resultRev !== resultRev) return false;
+    const next = setSessionExplanation(s, wordIdx, mode, response);
+    if (next !== s) {
+      this.updateState({ session: next });
+    }
+    return next !== s;
+  }
+
+  /** Record scroll offset quietly without triggering a React re-render per frame. */
+  public recordScrollTop(view: OverlayView, scrollTop: number): void {
+    if (!this.state.session) return;
+    const next = setSessionScrollTop(this.state.session, view, scrollTop);
+    if (next !== this.state.session) {
+      this.state = { ...this.state, session: next };
+    }
   }
 
   constructor() {
@@ -235,7 +305,19 @@ class ShortcutManager {
   }
 
   private updateState(partial: Partial<OverlayState>): void {
-    this.state = { ...this.state, ...partial };
+    let next: OverlayState = { ...this.state, ...partial };
+    // Keep session and result aligned as a single source of truth even if tests patch result directly.
+    if (partial.session !== undefined) {
+      next.result = partial.session ? partial.session.result : null;
+    } else if (partial.result !== undefined) {
+      next.session = partial.result
+        ? createCaptureSession(++this.captureId, String((Router as { MainRunningApp?: { appid?: unknown } })?.MainRunningApp?.appid ?? ""), partial.result)
+        : null;
+    }
+    if (next.detailsOpen && !next.session) {
+      next = { ...next, detailsOpen: false };
+    }
+    this.state = next;
     const current = this.getState();
     this.listeners.forEach((fn) => fn(current));
   }
@@ -316,49 +398,88 @@ class ShortcutManager {
     this.resetAutoDismiss();
   }
 
-  public closeDetails(): void {
+  public closeDetails(bStillHeld = this.prevButtons.has("B")): void {
+    // If B is physically still held when Details closes (e.g. clicking Back),
+    // mark this hold consumed so releasing B cannot dismiss the compact overlay.
+    this.bPressTarget = bStillHeld ? "consumed" : null;
+    if (this.releaseFallbackTimer) {
+      clearTimeout(this.releaseFallbackTimer);
+      this.releaseFallbackTimer = null;
+    }
     if (this.state.detailsOpen) {
-      this.ignoreCancelUntil = Date.now() + 300;
       this.setDetailsOpen(false);
       this.emitAction("back");
     }
-  }
-
-  public shouldIgnoreModalCancel(): boolean {
-    return Date.now() < this.ignoreCancelUntil;
   }
 
   public isHidrawButtonPressed(button: string): boolean {
     return this.prevButtons.has(button);
   }
 
-  public async requestDismissAfterRelease(): Promise<void> {
-    if (!this.state.visible || this.shouldIgnoreModalCancel()) return;
-    const captureId = this.captureId;
-    if (this.state.detailsOpen) {
-      this.closeDetails();
+  public handleModalCancelDown(): void {
+    if (!this.state.visible) return;
+    if (this.bPressTarget === null) {
+      this.bPressTarget = resolveBPressTarget(this.state.detailsOpen, this.state.session !== null);
+    }
+  }
+
+  public handleModalCancelUp(): void {
+    if (!this.state.visible) {
+      this.bPressTarget = null;
       return;
     }
-    if (!this.hidrawActive) {
+    const target = this.bPressTarget;
+    this.bPressTarget = null;
+    if (this.releaseFallbackTimer) {
+      clearTimeout(this.releaseFallbackTimer);
+      this.releaseFallbackTimer = null;
+    }
+    // Only act on a press that this unified state machine still owns.
+    if (target === "details") {
+      if (this.state.detailsOpen) this.closeDetails(false);
+    } else if (target === "overlay") {
       this.dismiss();
+    }
+  }
+
+  private isBConsumed(): boolean {
+    return this.bPressTarget === "consumed";
+  }
+
+  public async requestDismissAfterRelease(): Promise<void> {
+    if (!this.state.visible || this.isBConsumed()) return;
+    const captureId = this.captureId;
+    if (!this.hidrawActive) {
+      const target = this.bPressTarget;
+      this.bPressTarget = null;
+      if (target === "details" || (target === null && this.state.detailsOpen)) this.closeDetails(false);
+      else this.dismiss();
       return;
     }
     try {
       const res = await call("get_hidraw_button_state");
-      if (captureId !== this.captureId) return;
+      if (captureId !== this.captureId || this.isBConsumed()) return;
       if (res?.success && Array.isArray(res.buttons) && res.buttons.includes("B")) {
-        this.pendingBRelease = true;
+        if (this.bPressTarget === null) {
+          this.bPressTarget = resolveBPressTarget(this.state.detailsOpen, this.state.session !== null);
+        }
         if (this.releaseFallbackTimer) clearTimeout(this.releaseFallbackTimer);
         this.releaseFallbackTimer = setTimeout(() => {
           this.releaseFallbackTimer = null;
-          if (this.pendingBRelease) void this.requestDismissAfterRelease();
+          if (this.bPressTarget !== null && !this.isBConsumed()) {
+            void this.requestDismissAfterRelease();
+          }
         }, 350);
         return;
       }
     } catch {
-      // Fallback to immediate dismiss if hidraw query fails
+      // Fallback to immediate action if hidraw query fails
     }
-    if (captureId === this.captureId) this.dismiss();
+    if (captureId !== this.captureId || this.isBConsumed()) return;
+    const target = this.bPressTarget;
+    this.bPressTarget = null;
+    if (target === "details" || (target === null && this.state.detailsOpen)) this.closeDetails(false);
+    else this.dismiss();
   }
 
   public dismiss(): void {
@@ -373,13 +494,16 @@ class ShortcutManager {
       this.releaseFallbackTimer = null;
     }
     this.autoDismissPaused = false;
-    this.pendingBRelease = false;
+    this.bPressTarget = null;
     this.pendingYRelease = false;
+    this.navRepeatState = null;
     this.updateState({
       visible: false,
       loading: false,
       error: null,
       detailsOpen: false,
+      session: null,
+      result: null,
     });
   }
 
@@ -395,8 +519,10 @@ class ShortcutManager {
 
     // Ensure holding badge & region guide are hidden before taking screenshot
     this.hideRegionPreview();
-    this.pendingBRelease = false;
+    this.bPressTarget = null;
     this.pendingYRelease = false;
+    this.navRepeatState = null;
+    const appId = String((Router as { MainRunningApp?: { appid?: unknown } })?.MainRunningApp?.appid ?? "");
     this.updateState({
       visible: false,
       holding: false,
@@ -405,6 +531,7 @@ class ShortcutManager {
       error: null,
       result: null,
       detailsOpen: false,
+      session: null,
     });
 
     // Give Gamescope/CEF a frame (~90ms) to paint without any overlay before PipeWire captures
@@ -425,7 +552,7 @@ class ShortcutManager {
       const result = await call(
         "capture_and_analyze",
         region ?? null,
-        String((Router as any)?.MainRunningApp?.appid ?? "")
+        appId
       );
       clearTimeout(loadingRevealTimer);
       if (captureId !== this.captureId) return;
@@ -436,13 +563,16 @@ class ShortcutManager {
           loading: false,
           error: result.error,
           result: null,
+          session: null,
         });
       } else {
+        const session = createCaptureSession(captureId, appId, result);
         this.updateState({
           visible: true,
           loading: false,
           result,
           error: null,
+          session,
         });
       }
       this.resetAutoDismiss();
@@ -454,6 +584,7 @@ class ShortcutManager {
         loading: false,
         error: String(e),
         result: null,
+        session: null,
       });
       this.resetAutoDismiss();
     }
@@ -465,12 +596,42 @@ class ShortcutManager {
 
   public handleModalButton(button: string, repeat = false): void {
     if (!this.modalMounted || !this.evdevFallback || !this.state.visible || this.state.loading) return;
-    if (this.pendingBRelease || (repeat && !button.startsWith("DPAD_"))) return;
+    if (this.bPressTarget !== null || (repeat && !button.startsWith("DPAD_"))) return;
     if (button === "Y") {
       this.emitAction("recapture");
       return;
     }
     this.handleOverlayNavigation(new Set([button]), new Set());
+  }
+
+  private handleBButton(buttons: Set<string>, previous: Set<string>): boolean {
+    if (!previous.has("B") && buttons.has("B")) {
+      this.navRepeatState = null;
+      if (this.bPressTarget === null) {
+        this.bPressTarget = resolveBPressTarget(this.state.detailsOpen, this.state.session !== null);
+      }
+      return true;
+    }
+    if (this.bPressTarget !== null) {
+      if (buttons.has("B")) {
+        this.navRepeatState = null;
+        return true;
+      }
+      const target = this.bPressTarget;
+      this.bPressTarget = null;
+      this.navRepeatState = null;
+      if (this.releaseFallbackTimer) {
+        clearTimeout(this.releaseFallbackTimer);
+        this.releaseFallbackTimer = null;
+      }
+      if (target === "details") {
+        if (this.state.detailsOpen) this.closeDetails(false);
+      } else if (target === "overlay") {
+        this.dismiss();
+      }
+      return true;
+    }
+    return false;
   }
 
   private handleOverlayNavigation(buttons: Set<string>, previous = this.prevButtons): void {
@@ -480,26 +641,7 @@ class ShortcutManager {
       if (!previous.has(b)) newlyPressed.add(b);
     });
 
-    if (newlyPressed.has("B")) {
-      this.pendingBRelease = true;
-      return;
-    }
-    if (this.pendingBRelease) {
-      if (buttons.has("B")) {
-        return;
-      }
-      this.pendingBRelease = false;
-      if (this.releaseFallbackTimer) {
-        clearTimeout(this.releaseFallbackTimer);
-        this.releaseFallbackTimer = null;
-      }
-      if (this.state.detailsOpen) {
-        this.closeDetails();
-      } else {
-        this.dismiss();
-      }
-      return;
-    }
+    if (this.handleBButton(buttons, previous)) return;
     if (newlyPressed.size > 0) this.resetAutoDismiss();
     // Re-capture hides the modal to get a clean frame. Wait for Y to be up first.
     if (newlyPressed.has("Y")) this.pendingYRelease = true;
@@ -520,31 +662,30 @@ class ShortcutManager {
       this.emitAction("prev_defined");
     } else if (!this.state.detailsOpen && newlyPressed.has("R1")) {
       this.emitAction("next_defined");
-    } else if (newlyPressed.has("DPAD_UP")) {
-      this.emitAction("prev_entry");
-    } else if (newlyPressed.has("DPAD_DOWN")) {
-      this.emitAction("next_entry");
     }
 
-    if (this.state.detailsOpen) {
-      this.navRepeatState = null;
-      return;
-    }
+    // D-pad hold-to-repeat: Up/Down in both views; Left/Right on Compact only.
+    const repeatCandidates: Array<[string, OverlayAction]> = this.state.detailsOpen
+      ? [
+          ["DPAD_UP", "prev_entry"],
+          ["DPAD_DOWN", "next_entry"],
+        ]
+      : [
+          ["DPAD_UP", "prev_entry"],
+          ["DPAD_DOWN", "next_entry"],
+          ["DPAD_LEFT", "prev_word"],
+          ["DPAD_RIGHT", "next_word"],
+        ];
 
-    // D-pad Left/Right with hold-to-repeat
-    const dirBtn = buttons.has("DPAD_LEFT")
-      ? "DPAD_LEFT"
-      : buttons.has("DPAD_RIGHT")
-      ? "DPAD_RIGHT"
-      : null;
-
-    if (dirBtn) {
-      if (newlyPressed.has(dirBtn)) {
-        this.emitAction(dirBtn === "DPAD_LEFT" ? "prev_word" : "next_word");
-        this.navRepeatState = { button: dirBtn, nextAt: now + 340 };
-      } else if (this.navRepeatState && this.navRepeatState.button === dirBtn && now >= this.navRepeatState.nextAt) {
-        this.emitAction(dirBtn === "DPAD_LEFT" ? "prev_word" : "next_word");
-        this.navRepeatState = { button: dirBtn, nextAt: now + 120 };
+    const matched = repeatCandidates.find(([btn]) => buttons.has(btn));
+    if (matched) {
+      const [btn, action] = matched;
+      if (newlyPressed.has(btn)) {
+        this.emitAction(action);
+        this.navRepeatState = { button: btn, nextAt: now + 340 };
+      } else if (this.navRepeatState && this.navRepeatState.button === btn && now >= this.navRepeatState.nextAt) {
+        this.emitAction(action);
+        this.navRepeatState = { button: btn, nextAt: now + 120 };
       }
     } else {
       this.navRepeatState = null;
@@ -565,6 +706,12 @@ class ShortcutManager {
       if (revision !== this.inputRevision) return;
       if (!res || !res.success) {
         this.hidrawActive = false;
+        this.bPressTarget = null;
+        this.navRepeatState = null;
+        if (this.releaseFallbackTimer) {
+          clearTimeout(this.releaseFallbackTimer);
+          this.releaseFallbackTimer = null;
+        }
         return;
       }
       this.hidrawActive = true;
@@ -572,10 +719,13 @@ class ShortcutManager {
 
       const buttons = new Set(res.buttons || []);
 
-      if (this.modalMounted && this.state.visible && !this.state.loading) {
-        // Steam may stop sending game-facing events while its modal owns focus.
-        // Keep polling the shortcut and B release, but dispatch each action only once.
-        if (this.evdevFallback) {
+      if (this.modalMounted && this.state.visible) {
+        if (this.state.loading) {
+          this.handleBButton(buttons, this.prevButtons);
+          this.navRepeatState = null;
+        } else if (this.evdevFallback) {
+          // Steam may stop sending game-facing events while its modal owns focus.
+          // Keep polling the shortcut and B release, but dispatch each action only once.
           this.handleOverlayNavigation(buttons.has("B") ? new Set(["B"]) : new Set());
         } else {
           this.handleOverlayNavigation(buttons);

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, FC } from "react";
 import { call } from "../utils/diagnostics";
 import { surfaceReading } from "../utils/readings";
+import type { ExplainResponse } from "../utils/rpc";
 import type { WordResult } from "../utils/types";
 
 interface GrammarDetailProps {
@@ -9,15 +10,12 @@ interface GrammarDetailProps {
   headword?: string;
   glosses?: string[];
   variant?: "overlay" | "panel";
+  cacheScopeKey?: string;
+  cachedWord?: ExplainResponse;
+  cachedSentence?: ExplainResponse;
+  onCacheExplanation?: (mode: "word" | "sentence", response: ExplainResponse) => void;
   onInteraction?: () => void;
   onBusyChange?: (busy: boolean) => void;
-}
-
-interface ExplainResponse {
-  explained: boolean;
-  text: string;
-  source: "slm" | "deterministic" | "error";
-  error?: string;
 }
 
 export const GrammarDetail: FC<GrammarDetailProps> = ({
@@ -26,26 +24,67 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
   headword,
   glosses,
   variant = "overlay",
+  cacheScopeKey,
+  cachedWord,
+  cachedSentence,
+  onCacheExplanation,
   onInteraction,
   onBusyChange,
 }) => {
   const [explainingMode, setExplainingMode] = useState<"word" | "sentence" | null>(null);
-  const [explanationMode, setExplanationMode] = useState<"word" | "sentence">("word");
-  const [explanation, setExplanation] = useState<ExplainResponse | null>(null);
+  const [explanationMode, setExplanationMode] = useState<"word" | "sentence">(() =>
+    cachedWord ? "word" : cachedSentence ? "sentence" : "word"
+  );
+  const [localResult, setLocalResult] = useState<{
+    scope: string;
+    mode: "word" | "sentence";
+    response: ExplainResponse;
+  } | null>(null);
   const onBusyChangeRef = useRef(onBusyChange);
-  onBusyChangeRef.current = onBusyChange;
+  const mountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
+  const scopeKey =
+    cacheScopeKey ??
+    `${sentence}\u0000${wordResult.word.surface}\u0000${wordResult.grammar?.summary ?? ""}`;
+  const activeScopeRef = useRef(scopeKey);
+  const prevScopeRef = useRef(scopeKey);
+
+  useEffect(() => {
+    onBusyChangeRef.current = onBusyChange;
+  }, [onBusyChange]);
+
+  useEffect(() => {
+    activeScopeRef.current = scopeKey;
+    if (prevScopeRef.current !== scopeKey) {
+      prevScopeRef.current = scopeKey;
+      requestSeqRef.current++;
+      onBusyChangeRef.current?.(false);
+    }
+  }, [scopeKey]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestSeqRef.current++;
+      onBusyChangeRef.current?.(false);
+    };
+  }, []);
 
   const grammar = wordResult.grammar;
   const word = wordResult.word;
 
-  useEffect(() => {
-    setExplainingMode(null);
-    setExplanation(null);
-    onBusyChangeRef.current?.(false);
-    return () => {
-      onBusyChangeRef.current?.(false);
-    };
-  }, [word.surface, sentence, grammar?.summary]);
+  const activeCached = explanationMode === "sentence" ? cachedSentence : cachedWord;
+  const scopedLocal =
+    localResult && localResult.scope === scopeKey && localResult.mode === explanationMode
+      ? localResult.response
+      : null;
+  const explanation =
+    scopedLocal?.source === "error"
+      ? scopedLocal
+      : activeCached ?? scopedLocal;
+  const activeExplainingMode =
+    activeScopeRef.current === scopeKey ? explainingMode : null;
 
   if (!grammar && !sentence) return null;
 
@@ -63,10 +102,13 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
       : firstEntry?.senses?.[0]?.glosses ?? [];
 
   const handleExplain = async (mode: "word" | "sentence") => {
+    const seq = ++requestSeqRef.current;
+    const reqScope = scopeKey;
     onInteraction?.();
-    onBusyChange?.(true);
+    onBusyChangeRef.current?.(true);
     setExplainingMode(mode);
     setExplanationMode(mode);
+    setLocalResult(null);
     try {
       const res = await call(
         "explain_grammar_ai",
@@ -78,18 +120,46 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
         grammar,
         mode
       );
-      setExplanation(res);
+      if (
+        !mountedRef.current ||
+        seq !== requestSeqRef.current ||
+        activeScopeRef.current !== reqScope
+      ) {
+        return;
+      }
+      if (res.source !== "error" && onCacheExplanation) {
+        onCacheExplanation(mode, res);
+      } else {
+        setLocalResult({ scope: reqScope, mode, response: res });
+      }
     } catch (e) {
-      setExplanation({
-        explained: false,
-        text: "",
-        source: "error",
-        error: String(e),
+      if (
+        !mountedRef.current ||
+        seq !== requestSeqRef.current ||
+        activeScopeRef.current !== reqScope
+      ) {
+        return;
+      }
+      setLocalResult({
+        scope: reqScope,
+        mode,
+        response: {
+          explained: false,
+          text: "",
+          source: "error",
+          error: String(e),
+        },
       });
     } finally {
-      setExplainingMode(null);
-      onBusyChange?.(false);
-      onInteraction?.();
+      if (
+        mountedRef.current &&
+        seq === requestSeqRef.current &&
+        activeScopeRef.current === reqScope
+      ) {
+        setExplainingMode(null);
+        onBusyChangeRef.current?.(false);
+        onInteraction?.();
+      }
     }
   };
 
@@ -131,7 +201,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
         <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
           <button
             type="button"
-            disabled={explainingMode !== null}
+            disabled={activeExplainingMode !== null}
             onClick={() => {
               void handleExplain("word");
             }}
@@ -143,14 +213,14 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
               borderRadius: "5px",
               fontSize: "11px",
               fontWeight: "bold",
-              cursor: explainingMode !== null ? "default" : "pointer",
+              cursor: activeExplainingMode !== null ? "default" : "pointer",
             }}
           >
-            {explainingMode === "word" ? "⏳ Thinking..." : "✨ Explain Word"}
+            {activeExplainingMode === "word" ? "⏳ Thinking..." : "✨ Explain Word"}
           </button>
           <button
             type="button"
-            disabled={explainingMode !== null || !sentence}
+            disabled={activeExplainingMode !== null || !sentence}
             onClick={() => {
               void handleExplain("sentence");
             }}
@@ -162,10 +232,10 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
               borderRadius: "5px",
               fontSize: "11px",
               fontWeight: "bold",
-              cursor: explainingMode !== null || !sentence ? "default" : "pointer",
+              cursor: activeExplainingMode !== null || !sentence ? "default" : "pointer",
             }}
           >
-            {explainingMode === "sentence" ? "⏳ Thinking..." : "💬 Explain Dialogue"}
+            {activeExplainingMode === "sentence" ? "⏳ Thinking..." : "💬 Explain Dialogue"}
           </button>
         </div>
       </div>

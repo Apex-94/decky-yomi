@@ -1,7 +1,6 @@
 // Exercise ShortcutManager focus, button releases and shortcut changes.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const vm = require("node:vm");
 const ts = require("typescript");
 
 const source = fs.readFileSync(require.resolve("../src/utils/shortcutManager.ts"), "utf8");
@@ -11,12 +10,17 @@ const { outputText } = ts.transpileModule(source, {
 
 let pressed = [];
 let evdevFallback = false;
+let hidrawSuccess = true;
 const Router = {};
 const capturedApps = [];
 async function call(route, region, appId) {
   if (route === "capture_and_analyze") capturedApps.push(appId);
   if (route === "get_settings") return { hotkey_trigger: "L4" };
-  if (route === "get_hidraw_button_state") return { success: true, buttons: pressed, evdev_fallback: evdevFallback };
+  if (route === "get_hidraw_button_state") {
+    return hidrawSuccess
+      ? { success: true, buttons: pressed, evdev_fallback: evdevFallback }
+      : { success: false, buttons: [] };
+  }
   return {};
 }
 
@@ -40,19 +44,32 @@ function runCaptureDelay() {
 }
 
 const api = {};
-vm.runInNewContext(outputText, {
-  exports: api,
-  require: name => {
+const moduleCache = new Map();
+function loadRelativeTs(name) {
+  if (moduleCache.has(name)) return moduleCache.get(name);
+  const src = fs.readFileSync(require.resolve(`../src/utils/${name}.ts`), "utf8");
+  const { outputText: modText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  });
+  const mod = {};
+  moduleCache.set(name, mod);
+  new Function("exports", "require", modText)(mod, require);
+  return mod;
+}
+new Function("exports", "require", "setInterval", "clearInterval", "setTimeout", "clearTimeout", "Date", outputText)(
+  api,
+  name => {
     if (name === "@decky/ui") return { Router };
+    if (name === "./overlayNav") return loadRelativeTs("overlayNav");
     assert.equal(name, "@decky/api");
     return { call };
   },
   setInterval,
   clearInterval,
-  setTimeout: fakeSetTimeout,
-  clearTimeout: fakeClearTimeout,
-  Date,
-});
+  fakeSetTimeout,
+  fakeClearTimeout,
+  Date
+);
 
 async function main() {
   const sm = api.shortcutManager;
@@ -131,9 +148,121 @@ async function main() {
   await sm.pollButtons();
   assert.equal(sm.getState().detailsOpen, false);
   assert.equal(sm.getState().visible, true);
-  assert.equal(sm.shouldIgnoreModalCancel(), true);
   assert.deepEqual(actions.splice(0), ["back"]);
 
+  // Regression: B press started in Details that is closed via hidraw BEFORE
+  // Steam delivers onButtonUp(CANCEL) must NOT dismiss the overlay.
+  sm.setDetailsOpen(true);
+  sm.handleModalCancelDown();
+  pressed = ["B"];
+  await sm.pollButtons();
+  pressed = [];
+  await sm.pollButtons();
+  assert.equal(sm.getState().detailsOpen, false);
+  assert.equal(sm.getState().visible, true);
+  sm.handleModalCancelUp();
+  assert.equal(sm.getState().visible, true);
+  assert.deepEqual(actions.splice(0), ["back"]);
+
+  // Regression: clicking Back while physically holding B marks the hold consumed
+  // so lifting B cannot dismiss the compact overlay.
+  sm.setDetailsOpen(true);
+  pressed = ["B"];
+  await sm.pollButtons();
+  sm.closeDetails();
+  assert.equal(sm.getState().detailsOpen, false);
+  assert.equal(sm.getState().visible, true);
+  pressed = [];
+  await sm.pollButtons();
+  assert.equal(sm.getState().visible, true);
+  assert.deepEqual(actions.splice(0), ["back"]);
+
+  // Regression: immediate second cancel after exiting Details closes the overlay
+  // with no artificial 300 ms lockout window (fails on origin/main).
+  sm.setDetailsOpen(true);
+  pressed = ["B"];
+  await sm.pollButtons();
+  pressed = [];
+  await sm.pollButtons();
+  assert.equal(sm.getState().detailsOpen, false);
+  assert.equal(sm.getState().visible, true);
+  await sm.requestDismissAfterRelease();
+  assert.equal(sm.getState().visible, false);
+  actions.splice(0);
+
+  // Regression: hidraw dropping while B is held must not wedge controller input.
+  sm.updateState({
+    visible: true,
+    loading: false,
+    detailsOpen: true,
+    result: { raw_text: "学校に行った。", words: [], image_path: "", timestamp: "t" },
+    error: null,
+  });
+  pressed = ["B"];
+  await sm.pollButtons();
+  hidrawSuccess = false;
+  await sm.pollButtons();
+  hidrawSuccess = true;
+  evdevFallback = true;
+  pressed = [];
+  await sm.pollButtons();
+  sm.handleModalButton("DPAD_DOWN");
+  evdevFallback = false;
+  await sm.requestDismissAfterRelease();
+  assert.equal(sm.getState().detailsOpen, false);
+  assert.equal(sm.getState().visible, true);
+  assert.deepEqual(actions.splice(0), ["next_entry", "back"]);
+
+  // Regression: stale sessionId/resultRev writes are rejected (no cross-capture leak).
+  const activeSession = sm.getState().session;
+  assert.equal(sm.markSaved(activeSession.id - 1, 0, "0/-1/0/0"), false);
+  assert.equal(sm.markSaved(activeSession.id, activeSession.resultRev + 1, "0/-1/0/0"), false);
+  assert.equal(sm.cacheExplanation(activeSession.id, activeSession.resultRev + 1, 0, "word", { explained: true, text: "x", source: "slm" }), false);
+  assert.deepEqual(sm.getState().session.savedKeys, []);
+  assert.deepEqual(sm.getState().session.explanations, {});
+  assert.equal(sm.markSaved(activeSession.id, activeSession.resultRev, "0/-1/0/0"), true);
+  assert.deepEqual(sm.getState().session.savedKeys, ["0/-1/0/0"]);
+
+  // Regression: DPAD_DOWN holds repeat inside Details for long sense lists.
+  const realNow = Date.now;
+  let fakeNow = 10000;
+  Date.now = () => fakeNow;
+  sm.updateState({
+    visible: true,
+    loading: false,
+    detailsOpen: true,
+    result: { raw_text: "学校に行った。", words: [], image_path: "", timestamp: "t" },
+    error: null,
+  });
+  pressed = ["DPAD_DOWN"];
+  await sm.pollButtons();
+  fakeNow += 350;
+  await sm.pollButtons();
+  fakeNow += 130;
+  await sm.pollButtons();
+  pressed = [];
+  await sm.pollButtons();
+  Date.now = realNow;
+  assert.deepEqual(actions.splice(0), ["next_entry", "next_entry", "next_entry"]);
+
+  // Regression: hidraw B cancels while capture is still loading.
+  sm.updateState({ visible: true, loading: true, detailsOpen: false });
+  pressed = ["B"];
+  await sm.pollButtons();
+  assert.equal(sm.getState().visible, true);
+  pressed = [];
+  await sm.pollButtons();
+  assert.equal(sm.getState().visible, false);
+  assert.equal(sm.getState().loading, false);
+
+  // Bring overlay back to verify dismiss-after-release on compact overlay.
+  sm.updateState({
+    visible: true,
+    loading: false,
+    detailsOpen: false,
+    result: { raw_text: "学校に行った。", words: [], image_path: "", timestamp: "t" },
+    error: null,
+  });
   // B press-down on main overlay stays open while B is held, then dismisses on release
   pressed = ["B"];
   await sm.pollButtons();

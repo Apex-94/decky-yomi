@@ -1,12 +1,13 @@
 import { flipOcrHint } from "../utils/ocrHints";
 import { surfaceReading } from "../utils/readings";
-import { FC, useState, useEffect, useRef, useCallback } from "react";
+import { FC, useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { findModuleChild, showModal, ModalRoot, Focusable, GamepadButton, findSP } from "@decky/ui";
 import { toaster } from "@decky/api";
 import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { senseChoices, senseSaveKey, saveSenseChoice, type SenseChoice } from "../utils/vocabulary";
 import { shortcutManager, resolveRegionBox, OverlayState, OverlayAction } from "../utils/shortcutManager";
+import { explanationKey, stepWordIndex } from "../utils/overlayNav";
 import { KanjiDetail } from "./KanjiDetail";
 import { GrammarDetail } from "./GrammarDetail";
 import type { AnalysisResult, KanjiInfo, OcrHint, Settings, WordResult } from "../utils/types";
@@ -230,86 +231,124 @@ function formatHeadword(choice: SenseChoice | undefined, fallbackSurface: string
 
 const OverlayResultsCard: FC = () => {
   const [state, setState] = useState<OverlayState>(shortcutManager.getState());
-  const [selectedWordIdx, setSelectedWordIdx] = useState<number>(0);
-  const [selectedChoiceIdx, setSelectedChoiceIdx] = useState<number>(0);
   const [savingWord, setSavingWord] = useState<boolean>(false);
-  const [savedSet, setSavedSet] = useState<Set<string>>(new Set());
-  const [saveError, setSaveError] = useState("");
-  const lastResult = useRef<OverlayState["result"]>(null);
-  const prevDetailsOpen = useRef<boolean>(false);
-  const selectedWordIdxRef = useRef<number>(0);
-  selectedWordIdxRef.current = selectedWordIdx;
+  const [saveErrorState, setSaveErrorState] = useState<{ scope: string; message: string } | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
   const chipRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const detailSenseRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const restoringScrollRef = useRef(false);
+  const prevScrollKeyRef = useRef("");
+  const prevWordScrollRef = useRef<{ key: string; idx: number }>({ key: "", idx: -1 });
+  const prevSenseScrollRef = useRef<{ key: string; idx: number }>({ key: "", idx: -1 });
+  const scrollTargetRef = useRef<{ compact: number; details: number }>({ compact: 0, details: 0 });
+  const saveScopeRef = useRef("");
 
   useEffect(() => {
     return shortcutManager.subscribe((newState) => {
       setState(newState);
-      if (newState.result?.words.length && newState.result !== lastResult.current) {
-        lastResult.current = newState.result;
-        setSaveError("");
-        const firstDef = newState.result.words.findIndex(
-          (w) => !w.skipped && w.lookup?.entries && w.lookup.entries.length > 0
-        );
-        setSelectedWordIdx(firstDef >= 0 ? firstDef : 0);
-        setSelectedChoiceIdx(0);
-        setSavedSet(new Set());
-      }
-      if (prevDetailsOpen.current && !newState.detailsOpen) {
-        requestAnimationFrame(() => {
-          const el = chipRefs.current[selectedWordIdxRef.current];
-          if (el && typeof el.scrollIntoView === "function") {
-            el.scrollIntoView({ block: "nearest", inline: "nearest" });
-          }
-        });
-      }
-      prevDetailsOpen.current = newState.detailsOpen;
     });
   }, []);
 
-  useEffect(() => {
-    setSelectedChoiceIdx(0);
-    setSaveError("");
-    const el = chipRefs.current[selectedWordIdx];
-    if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ block: "nearest", inline: "nearest" });
-    }
-  }, [selectedWordIdx]);
-
+  const session = state.session;
+  const sessionId = session?.id ?? 0;
+  const resultRev = session?.resultRev ?? 0;
   const words = state.result?.words || [];
+  const selectedWordIdx = session ? Math.min(session.wordIdx, Math.max(0, words.length - 1)) : 0;
   const selectedWord = words[selectedWordIdx];
   const choices = senseChoices(selectedWord);
-  const safeChoiceIdx = Math.min(selectedChoiceIdx, Math.max(0, choices.length - 1));
+  const rawChoiceIdx = session?.senseByWord[selectedWordIdx] ?? 0;
+  const safeChoiceIdx = Math.min(rawChoiceIdx, Math.max(0, choices.length - 1));
   const selectedChoice = choices[safeChoiceIdx];
+  const savedSet = new Set(session?.savedKeys ?? []);
   const saveKey = selectedChoice ? senseSaveKey(selectedChoice, selectedWordIdx) : "";
   const isSaved = saveKey !== "" && savedSet.has(saveKey);
+  const saveScope = `${sessionId}:${resultRev}:${selectedWordIdx}:${safeChoiceIdx}`;
+  const saveError = saveErrorState?.scope === saveScope ? saveErrorState.message : "";
+  const setSaveError = useCallback(
+    (message: string) => setSaveErrorState(message ? { scope: saveScopeRef.current, message } : null),
+    []
+  );
+
+  saveScopeRef.current = saveScope;
+  scrollTargetRef.current = {
+    compact: session?.compactScrollTop ?? 0,
+    details: session?.detailsScrollTop ?? 0,
+  };
+
+  // Restore each view's independent scroll offset on Compact <-> Details or resultRev changes.
+  useLayoutEffect(() => {
+    const card = cardRef.current;
+    if (!card || sessionId === 0) return;
+    const viewKey = `${sessionId}:${resultRev}:${state.detailsOpen ? "d" : "c"}`;
+    if (prevScrollKeyRef.current === viewKey) return;
+    prevScrollKeyRef.current = viewKey;
+    const target = state.detailsOpen
+      ? scrollTargetRef.current.details
+      : scrollTargetRef.current.compact;
+    restoringScrollRef.current = true;
+    card.scrollTop = target;
+    requestAnimationFrame(() => {
+      restoringScrollRef.current = false;
+    });
+  }, [state.detailsOpen, sessionId, resultRev]);
+
+  // Only scroll word chip / sense row into view when selection actually changes within the same view.
+  useEffect(() => {
+    const viewKey = `${sessionId}:${resultRev}:${state.detailsOpen ? "d" : "c"}`;
+    if (!state.detailsOpen) {
+      const prev = prevWordScrollRef.current;
+      prevWordScrollRef.current = { key: viewKey, idx: selectedWordIdx };
+      if (prev.key !== viewKey && scrollTargetRef.current.compact > 0) return;
+      if (prev.key === viewKey && prev.idx === selectedWordIdx) return;
+      const el = chipRefs.current[selectedWordIdx];
+      if (el && typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    }
+  }, [sessionId, resultRev, selectedWordIdx, state.detailsOpen]);
 
   useEffect(() => {
+    const viewKey = `${sessionId}:${resultRev}:${state.detailsOpen ? "d" : "c"}`;
     if (state.detailsOpen) {
+      const prev = prevSenseScrollRef.current;
+      prevSenseScrollRef.current = { key: viewKey, idx: safeChoiceIdx };
+      if (prev.key !== viewKey && scrollTargetRef.current.details > 0) return;
+      if (prev.key === viewKey && prev.idx === safeChoiceIdx) return;
       const el = detailSenseRefs.current[safeChoiceIdx];
       if (el && typeof el.scrollIntoView === "function") {
         el.scrollIntoView({ block: "nearest", inline: "nearest" });
       }
     }
-  }, [state.detailsOpen, safeChoiceIdx]);
+  }, [sessionId, resultRev, state.detailsOpen, safeChoiceIdx]);
 
+  const rawText = state.result?.raw_text ?? "";
   const handleSaveCurrentChoice = useCallback(
     async (choice: SenseChoice | undefined, wordIdx: number) => {
-      if (!choice) return;
+      if (!choice || sessionId === 0) return;
+      const reqSessionId = sessionId;
+      const reqResultRev = resultRev;
+      const reqScope = saveScopeRef.current;
       shortcutManager.resetAutoDismiss();
       const key = senseSaveKey(choice, wordIdx);
       setSavingWord(true);
-      setSaveError("");
+      setSaveErrorState(null);
       try {
-        await saveSenseChoice(choice, state.result?.raw_text ?? "");
-        setSavedSet((prev) => new Set(prev).add(key));
+        await saveSenseChoice(choice, rawText);
+        shortcutManager.markSaved(reqSessionId, reqResultRev, key);
       } catch (error) {
-        setSaveError(String(error));
+        if (saveScopeRef.current === reqScope) {
+          setSaveErrorState({ scope: reqScope, message: String(error) });
+        }
       }
-      setSavingWord(false);
-      shortcutManager.resetAutoDismiss();
+      const latest = shortcutManager.getState().session;
+      if (latest && latest.id === reqSessionId && latest.resultRev === reqResultRev) {
+        setSavingWord(false);
+        shortcutManager.resetAutoDismiss();
+      } else if (!latest) {
+        setSavingWord(false);
+      }
     },
-    [state.result?.raw_text]
+    [rawText, sessionId, resultRev]
   );
 
   const handleFlipHint = useCallback(async (hint: OcrHint) => {
@@ -366,48 +405,37 @@ const OverlayResultsCard: FC = () => {
       }
       if (!len) return;
 
-      const stepMatching = (dir: 1 | -1, requireLookup: boolean) => {
-        for (let offset = 1; offset <= len; offset++) {
-          const candidate = (ctx.selectedWordIdx + dir * offset + len) % len;
-          const w = ctx.words[candidate];
-          const hasLookup = !w.skipped && (w.lookup?.entries?.length ?? 0) > 0;
-          if (requireLookup ? hasLookup : !w.skipped) {
-            setSelectedWordIdx(candidate);
-            return;
-          }
-        }
-        setSelectedWordIdx((ctx.selectedWordIdx + dir + len) % len);
-      };
-
       switch (action) {
         case "prev_word":
-          stepMatching(-1, false);
+          shortcutManager.selectWord(stepWordIndex(ctx.words, ctx.selectedWordIdx, -1, false));
           break;
         case "next_word":
-          stepMatching(1, false);
+          shortcutManager.selectWord(stepWordIndex(ctx.words, ctx.selectedWordIdx, 1, false));
           break;
         case "prev_defined":
-          stepMatching(-1, true);
+          shortcutManager.selectWord(stepWordIndex(ctx.words, ctx.selectedWordIdx, -1, true));
           break;
         case "next_defined":
-          stepMatching(1, true);
+          shortcutManager.selectWord(stepWordIndex(ctx.words, ctx.selectedWordIdx, 1, true));
           break;
         case "prev_entry":
           if (ctx.choicesLen > 1) {
             shortcutManager.resetAutoDismiss();
-            setSaveError("");
-            setSelectedChoiceIdx((ctx.safeChoiceIdx - 1 + ctx.choicesLen) % ctx.choicesLen);
+            setSaveErrorState(null);
+            shortcutManager.selectSense(ctx.selectedWordIdx, (ctx.safeChoiceIdx - 1 + ctx.choicesLen) % ctx.choicesLen);
           }
           break;
         case "next_entry":
           if (ctx.choicesLen > 1) {
             shortcutManager.resetAutoDismiss();
-            setSaveError("");
-            setSelectedChoiceIdx((ctx.safeChoiceIdx + 1) % ctx.choicesLen);
+            setSaveErrorState(null);
+            shortcutManager.selectSense(ctx.selectedWordIdx, (ctx.safeChoiceIdx + 1) % ctx.choicesLen);
           }
           break;
         case "save_word": {
-          if (ctx.selectedChoice && !ctx.savingWord) {
+          if (!ctx.selectedChoice) {
+            setSaveErrorState({ scope: saveScopeRef.current, message: "No dictionary entry to save for this word." });
+          } else if (!ctx.savingWord) {
             const key = senseSaveKey(ctx.selectedChoice, ctx.selectedWordIdx);
             if (!ctx.savedSet.has(key)) {
               void ctx.handleSaveCurrentChoice(ctx.selectedChoice, ctx.selectedWordIdx);
@@ -429,11 +457,17 @@ const OverlayResultsCard: FC = () => {
 
   return (
     <div
+      ref={cardRef}
       onPointerDown={() => shortcutManager.resetAutoDismiss()}
       onPointerMove={() => shortcutManager.notifyInteraction()}
       onTouchStart={() => shortcutManager.resetAutoDismiss()}
       onTouchMove={() => shortcutManager.notifyInteraction()}
       onWheel={() => shortcutManager.notifyInteraction()}
+      onScroll={(e) => {
+        if (!restoringScrollRef.current) {
+          shortcutManager.recordScrollTop(state.detailsOpen ? "details" : "compact", e.currentTarget.scrollTop);
+        }
+      }}
       onScrollCapture={() => shortcutManager.notifyInteraction()}
       onClickCapture={() => shortcutManager.resetAutoDismiss()}
       onKeyDownCapture={() => shortcutManager.resetAutoDismiss()}
@@ -443,6 +477,8 @@ const OverlayResultsCard: FC = () => {
         maxWidth: "92vw",
         maxHeight: "82vh",
         overflowY: "auto",
+        pointerEvents: "auto",
+        touchAction: "pan-y",
         backgroundColor: "rgba(16, 20, 28, 0.96)",
         color: "#FFFFFF",
         borderRadius: "14px",
@@ -634,7 +670,7 @@ const OverlayResultsCard: FC = () => {
                 selectedWordIdx={selectedWordIdx}
                 onSelectWord={(idx) => {
                   shortcutManager.resetAutoDismiss();
-                  setSelectedWordIdx(idx);
+                  shortcutManager.selectWord(idx);
                 }}
                 chipRefs={chipRefs}
                 interactive={!state.detailsOpen}
@@ -787,7 +823,7 @@ const OverlayResultsCard: FC = () => {
                       <button
                         onClick={() => {
                           setSaveError("");
-                          setSelectedChoiceIdx((safeChoiceIdx - 1 + choices.length) % choices.length);
+                          shortcutManager.selectSense(selectedWordIdx, (safeChoiceIdx - 1 + choices.length) % choices.length);
                         }}
                         style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "0 2px" }}
                       >
@@ -797,7 +833,7 @@ const OverlayResultsCard: FC = () => {
                       <button
                         onClick={() => {
                           setSaveError("");
-                          setSelectedChoiceIdx((safeChoiceIdx + 1) % choices.length);
+                          shortcutManager.selectSense(selectedWordIdx, (safeChoiceIdx + 1) % choices.length);
                         }}
                         style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "0 2px" }}
                       >
@@ -978,7 +1014,7 @@ const OverlayResultsCard: FC = () => {
                         onClick={() => {
                           shortcutManager.resetAutoDismiss();
                           setSaveError("");
-                          setSelectedChoiceIdx(cIdx);
+                          shortcutManager.selectSense(selectedWordIdx, cIdx);
                         }}
                         style={{
                           textAlign: "left",
@@ -1070,6 +1106,12 @@ const OverlayResultsCard: FC = () => {
                   headword={headword}
                   glosses={selectedChoice?.sense.glosses}
                   variant="overlay"
+                  cacheScopeKey={`${sessionId}:${resultRev}:${selectedWordIdx}`}
+                  cachedWord={session?.explanations[explanationKey(selectedWordIdx, "word")]}
+                  cachedSentence={session?.explanations[explanationKey(selectedWordIdx, "sentence")]}
+                  onCacheExplanation={(mode, response) =>
+                    shortcutManager.cacheExplanation(sessionId, resultRev, selectedWordIdx, mode, response)
+                  }
                   onInteraction={() => shortcutManager.resetAutoDismiss()}
                   onBusyChange={handleGrammarBusyChange}
                 />
@@ -1092,7 +1134,7 @@ const OverlayResultsCard: FC = () => {
                           aria-pressed={isActiveParticle}
                           onClick={() => {
                             shortcutManager.resetAutoDismiss();
-                            setSelectedWordIdx(pIdx);
+                            shortcutManager.selectWord(pIdx);
                           }}
                           style={{
                             background: isActiveParticle ? "rgba(88, 166, 255, 0.25)" : "rgba(255, 255, 255, 0.05)",
@@ -1162,9 +1204,8 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
     return () => shortcutManager.setModalMounted(false);
   }, []);
 
-  const cancelHeld = useRef(false);
   const handleCancel = () => {
-    if (!cancelHeld.current) void shortcutManager.requestDismissAfterRelease();
+    void shortcutManager.requestDismissAfterRelease();
   };
 
   return (
@@ -1173,7 +1214,12 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
         preferredFocus
         onCancelButton={handleCancel}
         onButtonDown={(evt) => {
-          if (evt.detail.button === GamepadButton.CANCEL) cancelHeld.current = true;
+          if (evt.detail.button === GamepadButton.CANCEL) {
+            shortcutManager.handleModalCancelDown();
+            shortcutManager.resetAutoDismiss();
+            evt.stopPropagation();
+            return;
+          }
           const buttonMap: Partial<Record<GamepadButton, string>> = {
             [GamepadButton.DIR_UP]: "DPAD_UP",
             [GamepadButton.DIR_DOWN]: "DPAD_DOWN",
@@ -1191,10 +1237,7 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
         }}
         onButtonUp={(evt) => {
           if (evt.detail.button === GamepadButton.OPTIONS) shortcutManager.handleModalButton("Y");
-          if (evt.detail.button === GamepadButton.CANCEL && cancelHeld.current) {
-            cancelHeld.current = false;
-            handleCancel();
-          }
+          if (evt.detail.button === GamepadButton.CANCEL) shortcutManager.handleModalCancelUp();
           shortcutManager.resetAutoDismiss();
           evt.stopPropagation();
         }}
