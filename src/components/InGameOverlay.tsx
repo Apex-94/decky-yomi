@@ -19,6 +19,13 @@ import {
   type SenseGroupKind,
 } from "../utils/senseDisplay";
 import { IconRefresh, IconSave, IconSearch } from "./OverlayIcons";
+import {
+  LONG_PRESS_DURATION_MS,
+  classifySwipeGesture,
+  exceedsTapThreshold,
+  isDuplicateSyntheticClick,
+  resolveWordTapAction,
+} from "../utils/touchInteraction";
 import { shortcutManager, resolveRegionBox, OverlayState, OverlayAction } from "../utils/shortcutManager";
 import {
   buildContextSentenceWindow,
@@ -76,12 +83,14 @@ interface SentenceStripProps {
   selectedWordIdx: number;
   previewWordIdx?: number | null;
   onSelectWord: (idx: number) => void;
+  onLongPressWord?: (idx: number) => void;
   chipRefs: React.MutableRefObject<(HTMLButtonElement | null)[]>;
   containerRef?: React.MutableRefObject<HTMLDivElement | null>;
   onScroll?: (scrollTop: number) => void;
   maxHeight?: string;
   interactive?: boolean;
   allowClickWhenInactive?: boolean;
+  touchMode?: boolean;
 }
 
 const SentenceStrip: FC<SentenceStripProps> = ({
@@ -91,14 +100,79 @@ const SentenceStrip: FC<SentenceStripProps> = ({
   selectedWordIdx,
   previewWordIdx = null,
   onSelectWord,
+  onLongPressWord,
   chipRefs,
   containerRef,
   onScroll,
   maxHeight = "230px",
   interactive = true,
   allowClickWhenInactive = false,
+  touchMode = false,
 }) => {
   const canClick = interactive || allowClickWhenInactive;
+  const tapStateRef = useRef<{ idx: number; x: number; y: number; moved: boolean; longFired: boolean } | null>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTouchTapRef = useRef(0);
+  const [pressedIdx, setPressedIdx] = useState<number | null>(null);
+
+  const clearLongPress = useCallback(() => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearLongPress(), [clearLongPress]);
+
+  const makeChipHandlers = (idx: number) => ({
+    onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (!canClick) return;
+      tapStateRef.current = { idx, x: e.clientX, y: e.clientY, moved: false, longFired: false };
+      setPressedIdx(idx);
+      clearLongPress();
+      if (onLongPressWord) {
+        longPressTimerRef.current = setTimeout(() => {
+          longPressTimerRef.current = null;
+          if (tapStateRef.current && tapStateRef.current.idx === idx && !tapStateRef.current.moved) {
+            tapStateRef.current.longFired = true;
+            lastTouchTapRef.current = Date.now();
+            setPressedIdx(null);
+            onLongPressWord(idx);
+          }
+        }, LONG_PRESS_DURATION_MS);
+      }
+    },
+    onPointerMove: (e: React.PointerEvent<HTMLButtonElement>) => {
+      const cur = tapStateRef.current;
+      if (!cur || cur.idx !== idx) return;
+      if (!cur.moved && exceedsTapThreshold(cur.x, cur.y, e.clientX, e.clientY)) {
+        cur.moved = true;
+        clearLongPress();
+        setPressedIdx(null);
+      }
+    },
+    onPointerUp: (e: React.PointerEvent<HTMLButtonElement>) => {
+      const cur = tapStateRef.current;
+      tapStateRef.current = null;
+      clearLongPress();
+      setPressedIdx(null);
+      if (!canClick || !cur || cur.idx !== idx || cur.moved || cur.longFired) return;
+      if (e.pointerType === "touch") {
+        lastTouchTapRef.current = Date.now();
+        onSelectWord(idx);
+      }
+    },
+    onPointerCancel: () => {
+      tapStateRef.current = null;
+      clearLongPress();
+      setPressedIdx(null);
+    },
+    onClick: () => {
+      if (!canClick) return;
+      if (isDuplicateSyntheticClick(lastTouchTapRef.current, Date.now())) return;
+      onSelectWord(idx);
+    },
+  });
   if (!words.length) {
     return (
       <div style={{ fontSize: "19px", fontWeight: 600, color: "#f0f6fc", lineHeight: 1.5, wordBreak: "break-word" }}>
@@ -136,7 +210,7 @@ const SentenceStrip: FC<SentenceStripProps> = ({
           if (w.grammar) {
             const pSelected = selectedWordIdx === idx;
             const pPreviewed = previewWordIdx === idx;
-            const pFocused = pPreviewed || (interactive && pSelected);
+            const pFocused = !touchMode && (pPreviewed || (interactive && pSelected));
             return (
               <button
                 key={idx}
@@ -146,25 +220,27 @@ const SentenceStrip: FC<SentenceStripProps> = ({
                 type="button"
                 disabled={!canClick}
                 aria-pressed={pSelected}
-                onClick={() => onSelectWord(idx)}
+                {...makeChipHandlers(idx)}
                 title={w.grammar.summary}
                 style={{
                   fontSize: "16px",
+                  minHeight: touchMode ? "40px" : undefined,
                   color: pFocused || pSelected ? "#ffffff" : "rgba(230, 237, 243, 0.78)",
                   background: pFocused
                     ? "rgba(88, 166, 255, 0.30)"
                     : pSelected
-                    ? "rgba(88, 166, 255, 0.18)"
+                    ? "rgba(88, 166, 255, 0.24)"
                     : "transparent",
                   border: pFocused
                     ? "2px solid #ffffff"
                     : pSelected
-                    ? "2px solid rgba(121, 192, 255, 0.65)"
+                    ? "2px solid rgba(121, 192, 255, 0.75)"
                     : "2px dashed rgba(255, 255, 255, 0.22)",
                   borderRadius: "6px",
-                  padding: "2px 6px",
+                  padding: touchMode ? "4px 10px" : "2px 6px",
                   marginLeft: hasSpaceBefore ? "6px" : undefined,
                   cursor: canClick ? "pointer" : "default",
+                  transform: pressedIdx === idx ? "scale(0.96)" : undefined,
                   boxSizing: "border-box",
                   WebkitTapHighlightColor: "transparent",
                 }}
@@ -190,7 +266,7 @@ const SentenceStrip: FC<SentenceStripProps> = ({
 
         const isSelected = selectedWordIdx === idx;
         const isPreviewed = previewWordIdx === idx;
-        const hasFocusRing = isPreviewed || (interactive && isSelected);
+        const hasFocusRing = !touchMode && (isPreviewed || (interactive && isSelected));
         const hasLookup = (w.lookup?.entries?.length ?? 0) > 0;
         const reading = surfaceReading(w.word);
         const hasSoftHint = softHints.some((h) => h.start < end && h.end > start);
@@ -204,38 +280,41 @@ const SentenceStrip: FC<SentenceStripProps> = ({
             type="button"
             disabled={!canClick}
             aria-pressed={isSelected}
-            onClick={() => onSelectWord(idx)}
+            {...makeChipHandlers(idx)}
             style={{
               display: "inline-flex",
               flexDirection: "column",
               alignItems: "center",
+              justifyContent: "center",
+              minHeight: touchMode ? "40px" : undefined,
               marginLeft: hasSpaceBefore ? "6px" : undefined,
               background: hasFocusRing
                 ? "rgba(88, 166, 255, 0.28)"
                 : isSelected
-                ? "rgba(88, 166, 255, 0.18)"
+                ? "rgba(88, 166, 255, 0.24)"
                 : hasLookup
                 ? "rgba(255, 255, 255, 0.08)"
                 : "rgba(255, 255, 255, 0.03)",
               border: hasFocusRing
                 ? "2px solid #ffffff"
                 : isSelected
-                ? "2px solid rgba(121, 192, 255, 0.6)"
+                ? "2px solid rgba(121, 192, 255, 0.8)"
                 : "2px solid rgba(255, 255, 255, 0.14)",
               borderBottom: hasFocusRing
                 ? "2px solid #79c0ff"
                 : isSelected
-                ? "2px solid rgba(121, 192, 255, 0.75)"
+                ? "2px solid rgba(121, 192, 255, 0.85)"
                 : hasSoftHint
                 ? "2px dotted #f0b429"
                 : hasLookup
                 ? "2px dotted rgba(255, 255, 255, 0.45)"
                 : "2px solid rgba(255, 255, 255, 0.14)",
               borderRadius: "8px",
-              padding: "2px 7px",
+              padding: touchMode ? "4px 10px" : "2px 7px",
               cursor: canClick ? "pointer" : "default",
               WebkitTapHighlightColor: "transparent",
               color: hasFocusRing || isSelected ? "#ffffff" : hasLookup ? "#e6edf3" : "#9ea7b3",
+              transform: pressedIdx === idx ? "scale(0.96)" : undefined,
               boxSizing: "border-box",
               maxWidth: "100%",
             }}
@@ -255,7 +334,7 @@ const SentenceStrip: FC<SentenceStripProps> = ({
                 wordBreak: "break-word",
               }}
             >
-              {interactive && (
+              {interactive && !touchMode && (
                 <span
                   aria-hidden="true"
                   style={{
@@ -334,7 +413,11 @@ const OverlayResultsCard: FC = () => {
   });
   const [detailsScrollCue, setDetailsScrollCue] = useState<{ above: boolean; below: boolean }>({ above: false, below: false });
   const [compactScrollCue, setCompactScrollCue] = useState<{ above: boolean; below: boolean }>({ above: false, below: false });
+  const [wordActionsState, setWordActionsState] = useState<{ scope: string; wordIdx: number } | null>(null);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
+  const historySwipeRef = useRef<{ x: number; y: number } | null>(null);
+  const touchPointersRef = useRef<Set<number>>(new Set());
+  const dragGuardRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const explainSeqRef = useRef(0);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const sentenceStripRef = useRef<HTMLDivElement | null>(null);
@@ -752,6 +835,36 @@ const OverlayResultsCard: FC = () => {
     });
   }, []);
 
+  const handleWordTap = useCallback(
+    (idx: number) => {
+      shortcutManager.resetAutoDismiss();
+      setWordActionsState(null);
+      const tapped = state.result?.words?.[idx];
+      const action = resolveWordTapAction({
+        tappedIdx: idx,
+        selectedIdx: selectedWordIdx,
+        detailsOpen: state.detailsOpen,
+        isParticle: Boolean(tapped?.skipped && tapped?.grammar),
+      });
+      if (action === "open_grammar") {
+        shortcutManager.openWordDetailsTab(idx, "grammar");
+      } else if (action === "open_details") {
+        shortcutManager.setDetailsOpen(true);
+      } else if (action === "select") {
+        shortcutManager.selectWord(idx);
+      }
+    },
+    [state.result, selectedWordIdx, state.detailsOpen]
+  );
+
+  useEffect(() => {
+    const activeTouchPointers = touchPointersRef.current;
+    return () => {
+      activeTouchPointers.clear();
+      shortcutManager.setTouchActive(false);
+    };
+  }, []);
+
   if (!state.visible) return null;
 
   const { headword, reading } = formatHeadword(selectedChoice, selectedWord?.word.surface || "");
@@ -763,12 +876,54 @@ const OverlayResultsCard: FC = () => {
     state.detailsOpen && activeTab === "grammar" && focusedGrammarItem?.kind === "particle"
       ? focusedGrammarItem.wordIdx
       : null;
-  const saveDemoted = state.detailsOpen && activeTab === "grammar" && focusedGrammarItem !== undefined;
+  const isTouchMode = state.inputMode === "touch";
+  const saveDemoted = !isTouchMode && state.detailsOpen && activeTab === "grammar" && focusedGrammarItem !== undefined;
+  const wordActionsOpen =
+    wordActionsState && wordActionsState.scope === detailsScope ? wordActionsState.wordIdx : null;
+
+  const dragGuardHandlers = {
+    onPointerDown: (e: React.PointerEvent) => {
+      dragGuardRef.current = { x: e.clientX, y: e.clientY, moved: false };
+    },
+    onPointerMove: (e: React.PointerEvent) => {
+      const g = dragGuardRef.current;
+      if (g && !g.moved && exceedsTapThreshold(g.x, g.y, e.clientX, e.clientY)) {
+        g.moved = true;
+      }
+    },
+    onPointerCancel: () => {
+      dragGuardRef.current = null;
+    },
+  };
+  const wasDragged = () => {
+    const moved = Boolean(dragGuardRef.current?.moved);
+    dragGuardRef.current = null;
+    return moved;
+  };
 
   return (
     <div
       ref={cardRef}
-      onPointerDown={() => shortcutManager.resetAutoDismiss()}
+      onPointerDown={(e) => {
+        shortcutManager.resetAutoDismiss();
+        if (e.pointerType === "touch") {
+          touchPointersRef.current.add(e.pointerId);
+          shortcutManager.setTouchActive(true);
+          shortcutManager.setInputMode("touch");
+        }
+      }}
+      onPointerUp={(e) => {
+        if (e.pointerType === "touch") {
+          touchPointersRef.current.delete(e.pointerId);
+          if (touchPointersRef.current.size === 0) shortcutManager.setTouchActive(false);
+        }
+      }}
+      onPointerCancel={(e) => {
+        if (e.pointerType === "touch") {
+          touchPointersRef.current.delete(e.pointerId);
+          if (touchPointersRef.current.size === 0) shortcutManager.setTouchActive(false);
+        }
+      }}
       onPointerMove={() => shortcutManager.notifyInteraction()}
       onTouchStart={() => shortcutManager.resetAutoDismiss()}
       onTouchMove={() => shortcutManager.notifyInteraction()}
@@ -983,13 +1138,29 @@ const OverlayResultsCard: FC = () => {
                 </div>
                 <div style={{ display: "flex", gap: "8px", flexShrink: 0, alignItems: "center" }}>
                   {state.historyCount > 1 && (
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: "3px", background: "rgba(255, 255, 255, 0.08)", borderRadius: "6px", padding: "2px 4px", fontSize: "11px", color: "#c9d1d9" }}>
+                    <div
+                      onPointerDown={(e) => {
+                        historySwipeRef.current = { x: e.clientX, y: e.clientY };
+                      }}
+                      onPointerUp={(e) => {
+                        const start = historySwipeRef.current;
+                        historySwipeRef.current = null;
+                        if (!start) return;
+                        const dir = classifySwipeGesture(e.clientX - start.x, e.clientY - start.y, 44);
+                        if (dir === "left") shortcutManager.stepHistory(1);
+                        else if (dir === "right") shortcutManager.stepHistory(-1);
+                      }}
+                      onPointerCancel={() => {
+                        historySwipeRef.current = null;
+                      }}
+                      style={{ display: "inline-flex", alignItems: "center", gap: "3px", background: "rgba(255, 255, 255, 0.08)", borderRadius: "6px", padding: "2px 4px", fontSize: "11px", color: "#c9d1d9", touchAction: "pan-y" }}
+                    >
                       <button
                         type="button"
                         disabled={state.historyIndex <= 0}
                         onClick={() => shortcutManager.stepHistory(-1)}
                         aria-label="Previous capture"
-                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex <= 0 ? 0.35 : 1, cursor: state.historyIndex <= 0 ? "default" : "pointer", padding: "4px 8px", minWidth: "30px", minHeight: "30px", WebkitTapHighlightColor: "transparent" }}
+                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex <= 0 ? 0.35 : 1, cursor: state.historyIndex <= 0 ? "default" : "pointer", padding: "4px 8px", minWidth: isTouchMode ? "44px" : "30px", minHeight: isTouchMode ? "44px" : "30px", WebkitTapHighlightColor: "transparent" }}
                       >
                         ◀
                       </button>
@@ -999,7 +1170,7 @@ const OverlayResultsCard: FC = () => {
                         disabled={state.historyIndex >= state.historyCount - 1}
                         onClick={() => shortcutManager.stepHistory(1)}
                         aria-label="Next capture"
-                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex >= state.historyCount - 1 ? 0.35 : 1, cursor: state.historyIndex >= state.historyCount - 1 ? "default" : "pointer", padding: "4px 8px", minWidth: "30px", minHeight: "30px", WebkitTapHighlightColor: "transparent" }}
+                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex >= state.historyCount - 1 ? 0.35 : 1, cursor: state.historyIndex >= state.historyCount - 1 ? "default" : "pointer", padding: "4px 8px", minWidth: isTouchMode ? "44px" : "30px", minHeight: isTouchMode ? "44px" : "30px", WebkitTapHighlightColor: "transparent" }}
                       >
                         ▶
                       </button>
@@ -1011,7 +1182,7 @@ const OverlayResultsCard: FC = () => {
                       display: "inline-flex",
                       alignItems: "center",
                       gap: "5px",
-                      minHeight: "32px",
+                      minHeight: isTouchMode ? "44px" : "32px",
                       background: "rgba(88, 166, 255, 0.18)",
                       border: "1px solid rgba(88, 166, 255, 0.45)",
                       color: "#79c0ff",
@@ -1020,6 +1191,7 @@ const OverlayResultsCard: FC = () => {
                       cursor: "pointer",
                       fontSize: "12px",
                       fontWeight: "bold",
+                      WebkitTapHighlightColor: "transparent",
                     }}
                   >
                     <IconRefresh size={12} />
@@ -1028,7 +1200,8 @@ const OverlayResultsCard: FC = () => {
                   <button
                     onClick={() => shortcutManager.dismiss()}
                     style={{
-                      minHeight: "32px",
+                      minHeight: isTouchMode ? "44px" : "32px",
+                      minWidth: isTouchMode ? "44px" : undefined,
                       background: "rgba(255, 255, 255, 0.12)",
                       border: "none",
                       color: "#FFFFFF",
@@ -1037,6 +1210,7 @@ const OverlayResultsCard: FC = () => {
                       cursor: "pointer",
                       fontSize: "12px",
                       fontWeight: "bold",
+                      WebkitTapHighlightColor: "transparent",
                     }}
                   >
                     ✕ Close
@@ -1048,10 +1222,8 @@ const OverlayResultsCard: FC = () => {
                 words={words}
                 softHints={state.result.soft_hints ?? []}
                 selectedWordIdx={selectedWordIdx}
-                onSelectWord={(idx) => {
-                  shortcutManager.resetAutoDismiss();
-                  shortcutManager.selectWord(idx);
-                }}
+                onSelectWord={handleWordTap}
+                onLongPressWord={(idx) => setWordActionsState({ scope: detailsScope, wordIdx: idx })}
                 chipRefs={chipRefs}
                 containerRef={sentenceStripRef}
                 onScroll={(scrollTop) => {
@@ -1062,7 +1234,69 @@ const OverlayResultsCard: FC = () => {
                 }}
                 maxHeight="230px"
                 interactive
+                touchMode={isTouchMode}
               />
+              {wordActionsOpen !== null && words[wordActionsOpen] && (
+                <div
+                  role="menu"
+                  aria-label="Word actions"
+                  style={{
+                    marginTop: "6px",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "6px",
+                    flexWrap: "wrap",
+                    background: "rgba(24, 32, 46, 0.96)",
+                    border: "1px solid rgba(121, 192, 255, 0.45)",
+                    borderRadius: "8px",
+                    padding: "6px 8px",
+                  }}
+                >
+                  <span style={{ fontSize: "12px", fontWeight: 700, color: "#79c0ff", marginRight: "4px" }}>
+                    {words[wordActionsOpen].word.surface}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWordActionsState(null);
+                      shortcutManager.openWordDetailsTab(wordActionsOpen, "senses");
+                    }}
+                    style={{ minHeight: isTouchMode ? "40px" : "30px", padding: "4px 10px", borderRadius: "6px", background: "rgba(88, 166, 255, 0.18)", border: "1px solid rgba(121, 192, 255, 0.4)", color: "#fff", fontSize: "12px", cursor: "pointer" }}
+                  >
+                    Details
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWordActionsState(null);
+                      shortcutManager.openWordDetailsTab(wordActionsOpen, "grammar");
+                    }}
+                    style={{ minHeight: isTouchMode ? "40px" : "30px", padding: "4px 10px", borderRadius: "6px", background: "rgba(163, 113, 247, 0.2)", border: "1px solid rgba(210, 168, 255, 0.4)", color: "#d2a8ff", fontSize: "12px", cursor: "pointer" }}
+                  >
+                    Grammar & AI
+                  </button>
+                  {collectKanji(words[wordActionsOpen]).length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWordActionsState(null);
+                        shortcutManager.openWordDetailsTab(wordActionsOpen, "kanji");
+                      }}
+                      style={{ minHeight: isTouchMode ? "40px" : "30px", padding: "4px 10px", borderRadius: "6px", background: "rgba(255, 255, 255, 0.1)", border: "1px solid rgba(255, 255, 255, 0.22)", color: "#fff", fontSize: "12px", cursor: "pointer" }}
+                    >
+                      Kanji
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setWordActionsState(null)}
+                    aria-label="Close word actions"
+                    style={{ marginLeft: "auto", minHeight: isTouchMode ? "40px" : "30px", minWidth: isTouchMode ? "40px" : "30px", borderRadius: "6px", background: "rgba(255, 255, 255, 0.08)", border: "none", color: "#fff", cursor: "pointer" }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
               {compactScrollCue.below && (
                 <div style={{ textAlign: "center", fontSize: "10px", color: "#79c0ff", opacity: 0.85, marginTop: "2px", lineHeight: 1 }}>
                   ▼ More words below
@@ -1094,35 +1328,52 @@ const OverlayResultsCard: FC = () => {
           ) : (
             /* Pinned Details top chrome: Back / History / Save + 1-line expandable context sentence */
             <div style={{ flexShrink: 0, display: "flex", flexDirection: "column", gap: "8px", marginBottom: "8px" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "nowrap", minHeight: "36px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "nowrap", minHeight: isTouchMode ? "44px" : "36px" }}>
                 <button
                   onClick={() => shortcutManager.closeDetails()}
                   style={{
                     flexShrink: 0,
-                    minHeight: "34px",
+                    minHeight: isTouchMode ? "44px" : "34px",
                     background: "rgba(88, 166, 255, 0.2)",
                     border: "1px solid rgba(88, 166, 255, 0.55)",
                     color: "#ffffff",
-                    padding: "5px 12px",
+                    padding: isTouchMode ? "6px 14px" : "5px 12px",
                     borderRadius: "6px",
                     cursor: "pointer",
                     fontSize: "12px",
                     fontWeight: "bold",
+                    WebkitTapHighlightColor: "transparent",
                   }}
                 >
-                  ◀ Back
+                  {isTouchMode ? "← Back" : "◀ Back"}
                 </button>
                 <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0, flex: "0 1 auto", justifyContent: "flex-end" }}>
                   {state.historyCount > 1 && (
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: "3px", background: "rgba(255, 255, 255, 0.08)", borderRadius: "6px", padding: "2px 6px", fontSize: "11px", color: "#c9d1d9" }}>
+                    <div
+                      onPointerDown={(e) => {
+                        historySwipeRef.current = { x: e.clientX, y: e.clientY };
+                      }}
+                      onPointerUp={(e) => {
+                        const start = historySwipeRef.current;
+                        historySwipeRef.current = null;
+                        if (!start) return;
+                        const dir = classifySwipeGesture(e.clientX - start.x, e.clientY - start.y, 44);
+                        if (dir === "left") shortcutManager.stepHistory(1);
+                        else if (dir === "right") shortcutManager.stepHistory(-1);
+                      }}
+                      onPointerCancel={() => {
+                        historySwipeRef.current = null;
+                      }}
+                      style={{ display: "inline-flex", alignItems: "center", gap: "3px", background: "rgba(255, 255, 255, 0.08)", borderRadius: "6px", padding: "2px 6px", fontSize: "11px", color: "#c9d1d9", touchAction: "pan-y" }}
+                    >
                       <button
                         type="button"
                         disabled={state.historyIndex <= 0}
                         onClick={() => shortcutManager.stepHistory(-1)}
                         aria-label="Previous capture"
-                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex <= 0 ? 0.35 : 1, cursor: state.historyIndex <= 0 ? "default" : "pointer", padding: "4px 8px", minWidth: "30px", minHeight: "30px", WebkitTapHighlightColor: "transparent" }}
+                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex <= 0 ? 0.35 : 1, cursor: state.historyIndex <= 0 ? "default" : "pointer", padding: "4px 8px", minWidth: isTouchMode ? "44px" : "30px", minHeight: isTouchMode ? "44px" : "30px", WebkitTapHighlightColor: "transparent" }}
                       >
-                        ◀
+                        {isTouchMode ? "‹" : "◀"}
                       </button>
                       <span>History {state.historyIndex + 1}/{state.historyCount}</span>
                       <button
@@ -1130,13 +1381,34 @@ const OverlayResultsCard: FC = () => {
                         disabled={state.historyIndex >= state.historyCount - 1}
                         onClick={() => shortcutManager.stepHistory(1)}
                         aria-label="Next capture"
-                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex >= state.historyCount - 1 ? 0.35 : 1, cursor: state.historyIndex >= state.historyCount - 1 ? "default" : "pointer", padding: "4px 8px", minWidth: "30px", minHeight: "30px", WebkitTapHighlightColor: "transparent" }}
+                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex >= state.historyCount - 1 ? 0.35 : 1, cursor: state.historyIndex >= state.historyCount - 1 ? "default" : "pointer", padding: "4px 8px", minWidth: isTouchMode ? "44px" : "30px", minHeight: isTouchMode ? "44px" : "30px", WebkitTapHighlightColor: "transparent" }}
                       >
-                        ▶
+                        {isTouchMode ? "›" : "▶"}
                       </button>
                     </div>
                   )}
-                  {selectedChoice && (() => {
+                  {isTouchMode ? (
+                    <button
+                      type="button"
+                      onClick={() => shortcutManager.dismiss()}
+                      aria-label="Close overlay"
+                      style={{
+                        flexShrink: 0,
+                        minWidth: "44px",
+                        minHeight: "44px",
+                        background: "rgba(255, 255, 255, 0.12)",
+                        border: "none",
+                        color: "#FFFFFF",
+                        borderRadius: "6px",
+                        fontSize: "15px",
+                        fontWeight: "bold",
+                        cursor: "pointer",
+                        WebkitTapHighlightColor: "transparent",
+                      }}
+                    >
+                      ✕
+                    </button>
+                  ) : selectedChoice && (() => {
                     const isDistinctTarget = isSaveTargetDistinctFromSentence(
                       selectedChoice,
                       selectedSurf,
@@ -1235,14 +1507,13 @@ const OverlayResultsCard: FC = () => {
                       softHints={state.result.soft_hints ?? []}
                       selectedWordIdx={selectedWordIdx}
                       previewWordIdx={previewWordIdx}
-                      onSelectWord={(idx) => {
-                        shortcutManager.resetAutoDismiss();
-                        shortcutManager.selectWord(idx);
-                      }}
+                      onSelectWord={handleWordTap}
+                      onLongPressWord={(idx) => setWordActionsState({ scope: detailsScope, wordIdx: idx })}
                       chipRefs={chipRefs}
                       maxHeight="160px"
                       interactive={false}
                       allowClickWhenInactive
+                      touchMode={isTouchMode}
                     />
                   </div>
                 ) : (() => {
@@ -1406,7 +1677,7 @@ const OverlayResultsCard: FC = () => {
                           const nextRow = orderedSenses[(activeGroupedIdx - 1 + orderedSenses.length) % orderedSenses.length];
                           shortcutManager.selectSense(selectedWordIdx, nextRow.canonicalIndex);
                         }}
-                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "4px 9px", minWidth: "30px", minHeight: "32px", WebkitTapHighlightColor: "transparent" }}
+                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "4px 9px", minWidth: isTouchMode ? "44px" : "30px", minHeight: isTouchMode ? "44px" : "32px", WebkitTapHighlightColor: "transparent" }}
                       >
                         ▲
                       </button>
@@ -1418,7 +1689,7 @@ const OverlayResultsCard: FC = () => {
                           const nextRow = orderedSenses[(activeGroupedIdx + 1) % orderedSenses.length];
                           shortcutManager.selectSense(selectedWordIdx, nextRow.canonicalIndex);
                         }}
-                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "4px 9px", minWidth: "30px", minHeight: "32px", WebkitTapHighlightColor: "transparent" }}
+                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "4px 9px", minWidth: isTouchMode ? "44px" : "30px", minHeight: isTouchMode ? "44px" : "32px", WebkitTapHighlightColor: "transparent" }}
                       >
                         ▼
                       </button>
@@ -1483,13 +1754,17 @@ const OverlayResultsCard: FC = () => {
                 {selectedChoice && (
                   <button
                     disabled={savingWord || isSaved}
-                    onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
+                    {...dragGuardHandlers}
+                    onClick={() => {
+                      if (wasDragged()) return;
+                      void handleSaveCurrentChoice(selectedChoice, selectedWordIdx);
+                    }}
                     style={{
                       display: "inline-flex",
                       alignItems: "center",
                       justifyContent: "center",
                       gap: "5px",
-                      minHeight: "34px",
+                      minHeight: isTouchMode ? "46px" : "34px",
                       background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
                       border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
                       color: "#FFFFFF",
@@ -1498,6 +1773,7 @@ const OverlayResultsCard: FC = () => {
                       fontSize: "13px",
                       fontWeight: "bold",
                       cursor: isSaved ? "default" : "pointer",
+                      WebkitTapHighlightColor: "transparent",
                     }}
                   >
                     {!isSaved && !savingWord && <IconSave size={13} />}
@@ -1511,7 +1787,7 @@ const OverlayResultsCard: FC = () => {
                     alignItems: "center",
                     justifyContent: "center",
                     gap: "5px",
-                    minHeight: "32px",
+                    minHeight: isTouchMode ? "44px" : "32px",
                     background: "rgba(255, 255, 255, 0.1)",
                     border: "1px solid rgba(255, 255, 255, 0.22)",
                     color: "#FFFFFF",
@@ -1520,6 +1796,7 @@ const OverlayResultsCard: FC = () => {
                     fontSize: "12px",
                     fontWeight: 600,
                     cursor: "pointer",
+                    WebkitTapHighlightColor: "transparent",
                   }}
                 >
                   <IconSearch size={12} />
@@ -1606,14 +1883,17 @@ const OverlayResultsCard: FC = () => {
                         aria-selected={selected}
                         onClick={() => shortcutManager.setDetailsTab(tab)}
                         style={{
+                          flex: isTouchMode ? 1 : undefined,
+                          minHeight: isTouchMode ? "44px" : undefined,
                           background: selected ? "rgba(88, 166, 255, 0.28)" : "rgba(255, 255, 255, 0.06)",
                           border: selected ? "2px solid #79c0ff" : "1px solid rgba(255, 255, 255, 0.14)",
                           borderRadius: "6px",
-                          padding: "4px 10px",
+                          padding: isTouchMode ? "6px 12px" : "4px 10px",
                           fontSize: "12px",
                           fontWeight: selected ? 700 : 500,
                           color: selected ? "#ffffff" : "rgba(230, 237, 243, 0.8)",
                           cursor: "pointer",
+                          WebkitTapHighlightColor: "transparent",
                         }}
                       >
                         {label}
@@ -1657,10 +1937,9 @@ const OverlayResultsCard: FC = () => {
                   swipeStartRef.current = null;
                   const t = e.changedTouches[0];
                   if (!start || !t || availableTabs.length <= 1) return;
-                  const dx = t.clientX - start.x;
-                  const dy = t.clientY - start.y;
-                  if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-                    shortcutManager.setDetailsTab(stepDetailsTab(availableTabs, activeTab, dx < 0 ? 1 : -1));
+                  const dir = classifySwipeGesture(t.clientX - start.x, t.clientY - start.y);
+                  if (dir !== "none") {
+                    shortcutManager.setDetailsTab(stepDetailsTab(availableTabs, activeTab, dir === "left" ? 1 : -1));
                   }
                 }}
                 onScroll={(e) => {
@@ -1703,7 +1982,9 @@ const OverlayResultsCard: FC = () => {
                         }}
                         type="button"
                         aria-pressed={active}
+                        {...dragGuardHandlers}
                         onClick={() => {
+                          if (wasDragged()) return;
                           shortcutManager.resetAutoDismiss();
                           setSaveError("");
                           shortcutManager.selectSense(selectedWordIdx, row.canonicalIndex);
@@ -1711,14 +1992,20 @@ const OverlayResultsCard: FC = () => {
                         style={{
                           textAlign: "left",
                           width: "100%",
+                          minHeight: isTouchMode ? "48px" : undefined,
                           background: active ? "rgba(88, 166, 255, 0.22)" : "rgba(255, 255, 255, 0.04)",
-                          border: active ? "2px solid #ffffff" : "2px solid rgba(255, 255, 255, 0.08)",
+                          border: !isTouchMode && active
+                            ? "2px solid #ffffff"
+                            : active
+                            ? "2px solid #79c0ff"
+                            : "2px solid rgba(255, 255, 255, 0.08)",
                           borderLeft: active ? "4px solid #79c0ff" : "4px solid rgba(255, 255, 255, 0.08)",
                           borderRadius: "6px",
-                          padding: "8px 10px",
+                          padding: isTouchMode ? "10px 12px" : "8px 10px",
                           color: "#ffffff",
                           cursor: "pointer",
                           boxSizing: "border-box",
+                          WebkitTapHighlightColor: "transparent",
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap" }}>
@@ -1726,13 +2013,14 @@ const OverlayResultsCard: FC = () => {
                             aria-hidden="true"
                             style={{
                               display: "inline-block",
-                              width: "11px",
+                              width: "12px",
                               fontSize: "11px",
+                              color: isTouchMode ? "#79c0ff" : undefined,
                               opacity: active ? 1 : 0,
                               flexShrink: 0,
                             }}
                           >
-                            ▶
+                            {isTouchMode ? "✓" : "▶"}
                           </span>
                           <span style={{ fontWeight: "bold", fontSize: "14px", color: "#79c0ff" }}>
                             {row.headword}
@@ -1884,6 +2172,7 @@ const OverlayResultsCard: FC = () => {
                   cachedWord={session?.explanations[explanationKey(selectedWordIdx, "word")]}
                   cachedSentence={session?.explanations[explanationKey(selectedWordIdx, "sentence")]}
                   focusedAction={focusedExplainAction}
+                  touchMode={isTouchMode}
                   explainTrigger={activeExplainTrigger}
                   onExplainTriggerConsumed={handleExplainTriggerConsumed}
                   onCacheExplanation={(mode, response) =>
@@ -1921,36 +2210,42 @@ const OverlayResultsCard: FC = () => {
                             display: "inline-flex",
                             alignItems: "center",
                             gap: "4px",
-                            minHeight: "32px",
-                            background: isFocusedParticle
+                            minHeight: isTouchMode ? "44px" : "32px",
+                            background: !isTouchMode && isFocusedParticle
                               ? "rgba(88, 166, 255, 0.30)"
                               : isActiveParticle
-                              ? "rgba(88, 166, 255, 0.16)"
+                              ? "rgba(88, 166, 255, 0.20)"
                               : "rgba(255, 255, 255, 0.05)",
-                            border: isFocusedParticle
+                            border: !isTouchMode && isFocusedParticle
                               ? "2px solid #ffffff"
                               : isActiveParticle
-                              ? "2px solid rgba(121, 192, 255, 0.7)"
+                              ? "2px solid rgba(121, 192, 255, 0.75)"
                               : "2px solid rgba(255, 255, 255, 0.12)",
                             borderRadius: "6px",
-                            padding: "4px 10px",
+                            padding: isTouchMode ? "6px 12px" : "4px 10px",
                             color: "#ffffff",
                             fontSize: "12px",
                             cursor: "pointer",
                             boxSizing: "border-box",
+                            WebkitTapHighlightColor: "transparent",
                           }}
                         >
-                          <span
-                            aria-hidden="true"
-                            style={{
-                              display: "inline-block",
-                              width: "10px",
-                              textAlign: "center",
-                              opacity: isFocusedParticle || isActiveParticle ? 1 : 0,
-                            }}
-                          >
-                            {isFocusedParticle ? "▸" : isActiveParticle ? "✓" : ""}
-                          </span>
+                          {!isTouchMode && (
+                            <span
+                              aria-hidden="true"
+                              style={{
+                                display: "inline-block",
+                                width: "10px",
+                                textAlign: "center",
+                                opacity: isFocusedParticle || isActiveParticle ? 1 : 0,
+                              }}
+                            >
+                              {isFocusedParticle ? "▸" : isActiveParticle ? "✓" : ""}
+                            </span>
+                          )}
+                          {isTouchMode && isActiveParticle && (
+                            <span aria-hidden="true" style={{ color: "#79c0ff" }}>✓</span>
+                          )}
                           {ctxParts.before && (
                             <span style={{ opacity: 0.68 }}>{ctxParts.before}</span>
                           )}
@@ -1977,7 +2272,7 @@ const OverlayResultsCard: FC = () => {
                   onClick={() => scrollDetailsBy(160)}
                   style={{
                     flexShrink: 0,
-                    minHeight: "26px",
+                    minHeight: isTouchMode ? "34px" : "26px",
                     background: "rgba(88, 166, 255, 0.08)",
                     border: "1px solid rgba(121, 192, 255, 0.2)",
                     borderRadius: "5px",
@@ -1992,9 +2287,48 @@ const OverlayResultsCard: FC = () => {
                   ▼ More below
                 </button>
               )}
+
+              {isTouchMode && selectedChoice && (
+                <button
+                  type="button"
+                  disabled={savingWord || isSaved}
+                  {...dragGuardHandlers}
+                  onClick={() => {
+                    if (wasDragged()) return;
+                    void handleSaveCurrentChoice(selectedChoice, selectedWordIdx);
+                  }}
+                  style={{
+                    flexShrink: 0,
+                    width: "100%",
+                    minHeight: "48px",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: "8px",
+                    background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
+                    border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.22)",
+                    borderRadius: "8px",
+                    color: "#FFFFFF",
+                    fontSize: "14px",
+                    fontWeight: "bold",
+                    cursor: isSaved ? "default" : "pointer",
+                    WebkitTapHighlightColor: "transparent",
+                  }}
+                >
+                  {!isSaved && !savingWord && <IconSave size={15} />}
+                  <span>
+                    {isSaved
+                      ? "✓ Saved"
+                      : savingWord
+                      ? "Saving..."
+                      : `Save ${activeGroupedSense?.headword || selectedSurf}${activeGroupedSense ? ` · Sense ${activeGroupedSense.groupPosition}` : ""}`}
+                  </span>
+                </button>
+              )}
             </div>
           )}
 
+          {!isTouchMode && (
           <div
             style={{
               flexShrink: 0,
@@ -2044,6 +2378,7 @@ const OverlayResultsCard: FC = () => {
               </>
             )}
           </div>
+          )}
         </div>
       )}
     </div>
@@ -2051,6 +2386,7 @@ const OverlayResultsCard: FC = () => {
 };
 
 const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
+  const backdropTapRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   useEffect(() => {
     shortcutManager.setModalMounted(true);
     return () => shortcutManager.setModalMounted(false);
@@ -2095,7 +2431,33 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
           shortcutManager.resetAutoDismiss();
           evt.stopPropagation();
         }}
-        style={{ display: "flex", justifyContent: "center" }}
+        onPointerDown={(e) => {
+          if (e.target === e.currentTarget) {
+            backdropTapRef.current = { x: e.clientX, y: e.clientY, moved: false };
+            e.stopPropagation();
+          } else {
+            backdropTapRef.current = null;
+          }
+        }}
+        onPointerMove={(e) => {
+          const cur = backdropTapRef.current;
+          if (cur && !cur.moved && exceedsTapThreshold(cur.x, cur.y, e.clientX, e.clientY)) {
+            cur.moved = true;
+          }
+        }}
+        onPointerUp={(e) => {
+          const cur = backdropTapRef.current;
+          backdropTapRef.current = null;
+          if (cur && e.target === e.currentTarget && !cur.moved) {
+            e.stopPropagation();
+            e.preventDefault();
+            shortcutManager.dismiss();
+          }
+        }}
+        onPointerCancel={() => {
+          backdropTapRef.current = null;
+        }}
+        style={{ position: "fixed", inset: 0, display: "flex", alignItems: "center", justifyContent: "center" }}
       >
         <OverlayResultsCard />
       </Focusable>

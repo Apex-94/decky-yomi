@@ -15,6 +15,7 @@ interface GrammarDetailProps {
   cachedWord?: ExplainResponse;
   cachedSentence?: ExplainResponse;
   focusedAction?: "word" | "sentence" | null;
+  touchMode?: boolean;
   explainTrigger?: { seq: number; scope: string; mode: "word" | "sentence" } | null;
   onExplainTriggerConsumed?: (seq: number) => void;
   onCacheExplanation?: (mode: "word" | "sentence", response: ExplainResponse) => void;
@@ -33,6 +34,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
   cachedWord,
   cachedSentence,
   focusedAction = null,
+  touchMode = false,
   explainTrigger = null,
   onExplainTriggerConsumed,
   onCacheExplanation,
@@ -247,29 +249,32 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
               display: "inline-flex",
               alignItems: "center",
               gap: "5px",
-              minHeight: "32px",
-              background: focusedAction === "word" ? "rgba(163, 113, 247, 0.34)" : "rgba(163, 113, 247, 0.16)",
-              border: focusedAction === "word" ? "2px solid #ffffff" : "2px solid rgba(210, 168, 255, 0.35)",
+              minHeight: touchMode ? "44px" : "32px",
+              background: !touchMode && focusedAction === "word" ? "rgba(163, 113, 247, 0.34)" : "rgba(163, 113, 247, 0.16)",
+              border: !touchMode && focusedAction === "word" ? "2px solid #ffffff" : "2px solid rgba(210, 168, 255, 0.35)",
               color: "#d2a8ff",
-              padding: "5px 11px",
+              padding: touchMode ? "8px 14px" : "5px 11px",
               borderRadius: "6px",
               fontSize: "12px",
               fontWeight: "bold",
               cursor: activeExplainingMode !== null ? "default" : "pointer",
               boxSizing: "border-box",
+              WebkitTapHighlightColor: "transparent",
             }}
           >
-            <span
-              aria-hidden="true"
-              style={{
-                display: "inline-block",
-                width: "9px",
-                textAlign: "center",
-                opacity: focusedAction === "word" ? 1 : 0,
-              }}
-            >
-              ▸
-            </span>
+            {!touchMode && (
+              <span
+                aria-hidden="true"
+                style={{
+                  display: "inline-block",
+                  width: "9px",
+                  textAlign: "center",
+                  opacity: focusedAction === "word" ? 1 : 0,
+                }}
+              >
+                ▸
+              </span>
+            )}
             <IconSparkle size={12} />
             <span>{activeExplainingMode === "word" ? "Thinking..." : "Explain Word"}</span>
           </button>
@@ -284,29 +289,32 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
               display: "inline-flex",
               alignItems: "center",
               gap: "5px",
-              minHeight: "32px",
-              background: focusedAction === "sentence" ? "rgba(88, 166, 255, 0.34)" : "rgba(88, 166, 255, 0.14)",
-              border: focusedAction === "sentence" ? "2px solid #ffffff" : "2px solid rgba(121, 192, 255, 0.35)",
+              minHeight: touchMode ? "44px" : "32px",
+              background: !touchMode && focusedAction === "sentence" ? "rgba(88, 166, 255, 0.34)" : "rgba(88, 166, 255, 0.14)",
+              border: !touchMode && focusedAction === "sentence" ? "2px solid #ffffff" : "2px solid rgba(121, 192, 255, 0.35)",
               color: "#79c0ff",
-              padding: "5px 11px",
+              padding: touchMode ? "8px 14px" : "5px 11px",
               borderRadius: "6px",
               fontSize: "12px",
               fontWeight: "bold",
               cursor: activeExplainingMode !== null || !sentence ? "default" : "pointer",
               boxSizing: "border-box",
+              WebkitTapHighlightColor: "transparent",
             }}
           >
-            <span
-              aria-hidden="true"
-              style={{
-                display: "inline-block",
-                width: "9px",
-                textAlign: "center",
-                opacity: focusedAction === "sentence" ? 1 : 0,
-              }}
-            >
-              ▸
-            </span>
+            {!touchMode && (
+              <span
+                aria-hidden="true"
+                style={{
+                  display: "inline-block",
+                  width: "9px",
+                  textAlign: "center",
+                  opacity: focusedAction === "sentence" ? 1 : 0,
+                }}
+              >
+                ▸
+              </span>
+            )}
             <IconChat size={12} />
             <span>{activeExplainingMode === "sentence" ? "Thinking..." : "Explain Dialogue"}</span>
           </button>
