@@ -44,6 +44,22 @@ export type AnalysisResponse =
       timestamp?: never;
     };
 
+export interface ControllerStatus {
+  running: boolean;
+  pressed: string[];
+  primary: {
+    path: string | null;
+    kind: string | null;
+  };
+  steam_controllers: {
+    opened: string[];
+    active: string[];
+    errors: number;
+  };
+  evdev: string[];
+  ring_active: boolean;
+}
+
 export interface BackendRPC {
   log_frontend: { args: [lines: string[]]; returns: void };
   unload_ai_models: { args: []; returns: { unloaded: boolean } };
@@ -59,6 +75,10 @@ export interface BackendRPC {
   get_hidraw_button_state: {
     args: [];
     returns: { success: boolean; buttons: string[]; evdev_fallback?: boolean };
+  };
+  get_controller_status: {
+    args: [];
+    returns: { success: boolean; status: ControllerStatus };
   };
   analyze_text: {
     args: [rawText: string, imagePath?: string, chars?: unknown, correctOcr?: boolean];

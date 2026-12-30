@@ -1428,9 +1428,13 @@ class Plugin:
             displays.append(":0")
         return displays
 
+    def _ocr_mode(self) -> str:
+        """Return configured OCR mode, defaulting to 'auto' when unset or empty."""
+        return self.config.get("ocr_mode") or "auto"
+
     def get_configured_region(self) -> Optional[dict]:
         """Resolve capture region from configured preset or custom coordinates."""
-        mode = self.config.get("ocr_mode", "bottom_30")
+        mode = self._ocr_mode()
         if mode in ("fullscreen", "full", "auto"):
             return None
         elif mode == "bottom_30":
@@ -2216,7 +2220,7 @@ class Plugin:
             results = recover_dakuten_2x(meiki_ocr_engine, bgr, results)
 
         # In auto-detect mode on fullscreen captures, focus on the clustered dialogue region
-        if self.config.get("ocr_mode") == "auto" and len(results) > 1:
+        if self._ocr_mode() == "auto" and len(results) > 1:
             box_entries = []
             for idx, item in enumerate(results):
                 bounds = self._result_box_bounds(item)
@@ -2242,7 +2246,7 @@ class Plugin:
         results = self._filter_furigana_boxes(results)
         results = self._order_vertical_boxes(results)
         speaker = ""
-        if with_layout and self.config.get("ocr_mode") == "auto":
+        if with_layout and self._ocr_mode() == "auto":
             results = recover_next_reply(
                 results, self._result_box_bounds, bgr,
                 lambda row: run_meiki_with_topk(meiki_ocr_engine, row),
@@ -2589,7 +2593,7 @@ class Plugin:
         The main entry point called from the frontend.
         Captures screen → OCR → segments → looks up every word.
         """
-        auto = region is None and self.config.get("ocr_mode") == "auto"
+        auto = region is None and self._ocr_mode() == "auto"
         cache = self._get_roi_cache() if auto and app_id and self.config.get("enable_roi_cache") else None
         cached = cache.get_roi(app_id) if cache else None
         if region is None:
@@ -2644,6 +2648,23 @@ class Plugin:
                 "evdev_fallback": monitor.evdev_thread is not None and not monitor.inputplumber_active,
             }
         return {"success": False, "buttons": []}
+
+    async def get_controller_status(self) -> dict:
+        """Return live controller monitor diagnostics."""
+        monitor = getattr(self, "controller_monitor", None)
+        if monitor and hasattr(monitor, "get_status"):
+            return {"success": True, "status": monitor.get_status()}
+        return {
+            "success": False,
+            "status": {
+                "running": False,
+                "pressed": [],
+                "primary": {"path": None, "kind": None},
+                "steam_controllers": {"opened": [], "active": [], "errors": 0},
+                "evdev": [],
+                "ring_active": False,
+            },
+        }
 
     @traced
     async def get_latest_result(self) -> dict:

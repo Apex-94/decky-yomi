@@ -20,6 +20,14 @@ class TestRegionSelection(unittest.TestCase):
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
     def test_configured_region_presets(self):
+        # 0. Default config uses "auto" (fullscreen capture for layout/speaker detection)
+        self.assertEqual(self.plugin.config.get("ocr_mode"), "auto")
+        self.assertEqual(self.plugin._ocr_mode(), "auto")
+        self.assertIsNone(self.plugin.get_configured_region())
+        self.plugin.config.pop("ocr_mode", None)
+        self.assertEqual(self.plugin._ocr_mode(), "auto")
+        self.assertIsNone(self.plugin.get_configured_region())
+
         # 1. Fullscreen -> None
         self.plugin.config["ocr_mode"] = "fullscreen"
         self.assertIsNone(self.plugin.get_configured_region())

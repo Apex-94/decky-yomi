@@ -1137,5 +1137,186 @@ for line in sys.stdin:
         self.assertEqual(mon.evdev_fd_to_path, {11: "/dev/input/event20"})
         self.assertEqual(mon.get_pressed_buttons(), {"L4", "A"})
 
+    def test_controller_monitor_sc2_hid_ids_decoder_isolation_and_status(self):
+        import struct
+        from unittest.mock import MagicMock, patch
+        from backend.controller_monitor import (
+            SC2_DIAG_DELAY_SECONDS,
+            SC2_STATE_PREFIX,
+            ControllerButtonMonitor,
+            _SteamControllerSlot,
+            decode_sc2_buttons,
+        )
+
+        logger = MagicMock()
+        mon = ControllerButtonMonitor(logger=logger)
+
+        # USB (0003) and Bluetooth LE (0005) Steam Controller (2026) PIDs match; other buses/PIDs do not.
+        for bus, pid in (
+            ("0003", "1302"),
+            ("0005", "1303"),
+            ("0003", "1304"),
+            ("0003", "1305"),
+        ):
+            with self.subTest(bus=bus, pid=pid):
+                self.assertEqual(
+                    mon._match_hidraw_protocol(f"HID_ID={bus}:000028DE:0000{pid}\n"),
+                    "steam_controller",
+                )
+        self.assertIsNone(mon._match_hidraw_protocol("HID_ID=0005:000028DE:00001205\n"))
+        self.assertIsNone(mon._match_hidraw_protocol("HID_ID=0003:000028DE:00001142\n"))
+
+        # Verify packed SDL3 prefix size (30 bytes) and state report IDs 0x42, 0x45, 0x47.
+        self.assertEqual(SC2_STATE_PREFIX.size, 30)
+        mask = 0x00000001 | 0x00000040 | 0x00002000 | 0x00020000 | 0x00000080 | 0x02000000
+        for report_id in (0x42, 0x45, 0x47):
+            pkt = bytearray(54)
+            pkt[0] = report_id
+            pkt[1] = 0x07
+            struct.pack_into("<I", pkt, 2, mask)
+            self.assertEqual(
+                decode_sc2_buttons(bytes(pkt)),
+                {"A", "SELECT", "DPAD_UP", "L4", "R4", "LEFT_PAD_TOUCH"},
+            )
+        short_pkt = bytearray(SC2_STATE_PREFIX.size - 1)
+        short_pkt[0] = 0x42
+        struct.pack_into("<I", short_pkt, 2, mask)
+        self.assertIsNone(decode_sc2_buttons(bytes(short_pkt)))
+        for bad_id in (0x40, 0x41, 0x43, 0x79):
+            pkt = bytearray(54)
+            pkt[0] = bad_id
+            struct.pack_into("<I", pkt, 2, mask)
+            self.assertIsNone(decode_sc2_buttons(bytes(pkt)))
+
+        # Per-slot isolation across two receiver slots + concurrent merge with Deck hidraw and evdev.
+        mon._sc_slots = {
+            20: _SteamControllerSlot(path="/dev/hidraw20"),
+            21: _SteamControllerSlot(path="/dev/hidraw21"),
+        }
+        l4_pkt = bytearray(54)
+        l4_pkt[0] = 0x42
+        struct.pack_into("<I", l4_pkt, 2, 0x00020000)
+        idle_pkt = bytearray(54)
+        idle_pkt[0] = 0x42
+        mon._handle_sc2_packet(20, bytes(l4_pkt))
+        mon._handle_sc2_packet(21, bytes(idle_pkt))
+        mon.hidraw_buttons = {"R1"}
+        mon.evdev_buttons = {"A"}
+        mon._merge_buttons()
+        self.assertEqual(mon.get_pressed_buttons(), {"L4", "R1", "A"})
+
+        status = mon.get_status()
+        self.assertEqual(status["steam_controllers"]["opened"], ["/dev/hidraw20", "/dev/hidraw21"])
+        self.assertEqual(status["steam_controllers"]["active"], ["/dev/hidraw20", "/dev/hidraw21"])
+
+        with patch("os.close"):
+            mon._drop_sc2_slot(20)
+            mon._drop_sc2_slot(21)
+        self.assertEqual(mon.get_pressed_buttons(), {"R1", "A"})
+
+        # One-shot diagnostic when only non-state report IDs arrive past SC2_DIAG_DELAY_SECONDS.
+        mon._sc_slots = {22: _SteamControllerSlot(path="/dev/hidraw22")}
+        mon._sc_opened_at = 0.0
+        mon._sc_unrecognized_reports.clear()
+        mon._sc_diag_logged = False
+        mon._handle_sc2_packet(22, bytes([0x49]) + bytes(40))
+        with patch("time.monotonic", return_value=SC2_DIAG_DELAY_SECONDS + 1.0):
+            mon._log_sc2_diagnostics()
+            mon._log_sc2_diagnostics()
+        self.assertEqual(sum("0x49:1" in str(c) for c in logger.info.call_args_list), 1)
+
+        # start() always spawns the Steam Controller watcher concurrently alongside Deck/evdev.
+        mon2 = ControllerButtonMonitor()
+        with patch.object(mon2, "_start_hidraw", return_value=True), \
+             patch.object(mon2, "_start_sc2_watcher") as mock_sc2:
+            self.assertTrue(mon2.start())
+            mock_sc2.assert_called_once()
+
+        # get_controller_status RPC contract
+        loop = asyncio.new_event_loop()
+        res = loop.run_until_complete(self.plugin.get_controller_status())
+        loop.close()
+        self.assertIn("success", res)
+        for key in ("running", "pressed", "primary", "steam_controllers", "evdev", "ring_active"):
+            self.assertIn(key, res["status"])
+
+    def test_sc2_wireless_disconnect_clears_buttons_and_keeps_receiver(self):
+        import struct
+        from backend.controller_monitor import ControllerButtonMonitor, _SteamControllerSlot
+
+        mon = ControllerButtonMonitor()
+        mon._sc_slots = {
+            20: _SteamControllerSlot(path="/dev/hidraw20"),
+            21: _SteamControllerSlot(path="/dev/hidraw21"),
+        }
+        l4_pkt = bytearray(54)
+        l4_pkt[0] = 0x42
+        struct.pack_into("<I", l4_pkt, 2, 0x00020000)  # L4
+        r4_pkt = bytearray(54)
+        r4_pkt[0] = 0x42
+        struct.pack_into("<I", r4_pkt, 2, 0x00000080)  # R4
+
+        for report_id in (0x46, 0x79):
+            with self.subTest(report_id=hex(report_id)):
+                mon._handle_sc2_packet(20, bytes(l4_pkt))
+                mon._handle_sc2_packet(21, bytes(r4_pkt))
+                self.assertEqual(mon.get_pressed_buttons(), {"L4", "R4"})
+
+                # Wireless disconnect (state=1) clears only controller 1 while keeping fd 20 open.
+                mon._handle_sc2_packet(20, bytes([report_id, 1]))
+                self.assertEqual(mon.get_pressed_buttons(), {"R4"})
+                self.assertIn(20, mon._sc_slots)
+                self.assertFalse(mon._sc_slots[20].saw_state_report)
+
+                # Connect event (state=2) is recognized without polluting unrecognized report IDs.
+                mon._handle_sc2_packet(20, bytes([report_id, 2]))
+                self.assertEqual(mon._sc_unrecognized_reports, {})
+
+    def test_droiddeck_ring_and_sc2_do_not_overwrite_each_other(self):
+        from backend.controller_monitor import ControllerButtonMonitor, _SteamControllerSlot
+
+        mon = ControllerButtonMonitor()
+        mon._sc_slots = {20: _SteamControllerSlot(path="/dev/hidraw20")}
+        # Simulate DroidDeck ring holding L4 while Steam Controller sends an idle state report.
+        mon.ring_buttons = {"L4"}
+        mon._merge_buttons()
+        idle_pkt = bytearray(54)
+        idle_pkt[0] = 0x42
+        mon._handle_sc2_packet(20, bytes(idle_pkt))
+        self.assertEqual(mon.get_pressed_buttons(), {"L4"})
+
+        # Holding R4 on Steam Controller merges with DroidDeck L4; releasing R4 keeps L4.
+        r4_pkt = bytearray(54)
+        r4_pkt[0] = 0x42
+        r4_pkt[2] = 0x80  # R4
+        mon._handle_sc2_packet(20, bytes(r4_pkt))
+        self.assertEqual(mon.get_pressed_buttons(), {"L4", "R4"})
+        mon._handle_sc2_packet(20, bytes(idle_pkt))
+        self.assertEqual(mon.get_pressed_buttons(), {"L4"})
+
+    def test_inputplumber_disconnect_clears_active_status(self):
+        from unittest.mock import patch
+        from backend.controller_monitor import ControllerButtonMonitor
+
+        mon = ControllerButtonMonitor()
+        mon.device_fd = 42
+        mon.device_path = "/dev/hidraw4"
+        mon.device_protocol = "inputplumber"
+        mon.inputplumber_active = True
+
+        with patch("os.read", side_effect=OSError("disconnected")), patch("os.close"):
+            mon._read_inputplumber()
+        status = mon.get_status()
+        self.assertIsNone(status["primary"]["path"])
+        self.assertIsNone(status["primary"]["kind"])
+
+        # Even if stale metadata were left behind with device_fd=None, status stays inactive.
+        mon.device_fd = None
+        mon.device_path = "/dev/hidraw9"
+        mon.device_protocol = "steam_deck"
+        status = mon.get_status()
+        self.assertIsNone(status["primary"]["path"])
+        self.assertIsNone(status["primary"]["kind"])
+
 if __name__ == "__main__":
     unittest.main()

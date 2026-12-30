@@ -9,10 +9,13 @@ import struct
 import threading
 import time
 from contextlib import suppress
+from dataclasses import dataclass, field
 from typing import Dict, Optional, Set, Tuple
 
-# Steam Deck Controller constants
+# Valve HID constants
 VALVE_VID = 0x28DE
+BUS_USB = 0x0003
+BUS_BLUETOOTH = 0x0005
 STEAMDECK_PID = 0x1205
 # InputPlumber src/drivers/steam_deck/mod.rs (ProductId) and steam_deck_uhid.rs.
 INPUTPLUMBER_PIDS = {
@@ -21,7 +24,80 @@ INPUTPLUMBER_PIDS = {
     0x12FB: "Legion Go 2",
     0x12F0: "Generic Deck",
 }
+# Steam Controller (2026 / Triton) hardware constants from libsdl-org/SDL
+# (src/joystick/hidapi/SDL_hidapi_steam_triton.c and steam/controller_structs.h):
+# wired (0x1302), BLE (0x1303), Proteus dongle (0x1304), Nereid receiver (0x1305).
+SC2_USB_BT_PIDS = (0x1302, 0x1303, 0x1304, 0x1305)
+SC2_STATE_REPORTS = (0x42, 0x45, 0x47)
+SC2_WIRELESS_REPORTS = (0x46, 0x79)
+SC2_WIRELESS_DISCONNECTED = 1
+SC2_WIRELESS_CONNECTED = 2
+# Packed TritonMTUNoQuat_t prefix preceding IMU data (report_id, seq, buttons,
+# triggers, both sticks, left/right trackpad x/y/pressure).
+SC2_STATE_PREFIX = struct.Struct("<BBIhh4hhhHhhH")
+SC2_RESCAN_SECONDS = 2.5
+SC2_DIAG_DELAY_SECONDS = 12.0
 PACKET_SIZE = 64
+
+# TritonButtons bitfield (uint32 LE at offset 2 in SC2 state reports).
+# Source: libsdl-org/SDL src/joystick/hidapi/SDL_hidapi_steam_triton.c.
+SC2_BUTTON_BITS: Tuple[Tuple[int, str], ...] = (
+    (0x00000001, "A"),
+    (0x00000002, "B"),
+    (0x00000004, "X"),
+    (0x00000008, "Y"),
+    (0x00000010, "QAM"),
+    (0x00000020, "R3"),
+    (0x00000040, "SELECT"),
+    (0x00000080, "R4"),
+    (0x00000100, "R5"),
+    (0x00000200, "R1"),
+    (0x00000400, "DPAD_DOWN"),
+    (0x00000800, "DPAD_RIGHT"),
+    (0x00001000, "DPAD_LEFT"),
+    (0x00002000, "DPAD_UP"),
+    (0x00004000, "START"),
+    (0x00008000, "L3"),
+    (0x00010000, "STEAM"),
+    (0x00020000, "L4"),
+    (0x00040000, "L5"),
+    (0x00080000, "L1"),
+    (0x00200000, "RIGHT_PAD_TOUCH"),
+    (0x00800000, "R2"),
+    (0x02000000, "LEFT_PAD_TOUCH"),
+    (0x08000000, "L2"),
+)
+
+
+@dataclass
+class _SteamControllerSlot:
+    """Isolated per-descriptor state for one Steam Controller (2026) interface."""
+
+    path: str
+    buttons: Set[str] = field(default_factory=set)
+    saw_state_report: bool = False
+
+
+def decode_sc2_buttons(data: bytes) -> Optional[Set[str]]:
+    """Decode button flags from an SDL3 Triton state report (0x42/0x45/0x47).
+
+    Returns None when the report ID is unrelated or shorter than SC2_STATE_PREFIX.
+    """
+    if len(data) < SC2_STATE_PREFIX.size or data[0] not in SC2_STATE_REPORTS:
+        return None
+    buttons = SC2_STATE_PREFIX.unpack_from(data, 0)[2]
+    return {name for mask, name in SC2_BUTTON_BITS if buttons & mask}
+
+
+def decode_sc2_wireless_event(data: bytes) -> Optional[str]:
+    """Decode an SDL3 Triton wireless status report (0x46/0x79)."""
+    if len(data) < 2 or data[0] not in SC2_WIRELESS_REPORTS:
+        return None
+    if data[1] == SC2_WIRELESS_DISCONNECTED:
+        return "disconnected"
+    if data[1] == SC2_WIRELESS_CONNECTED:
+        return "connected"
+    return None
 
 # Linux evdev constants (pure-Python /dev/input/event* reader, no C compiler required)
 EV_KEY = 0x01
@@ -151,6 +227,15 @@ class ControllerButtonMonitor:
         self.evdev_abs_ranges: Dict[int, Dict[int, Tuple[int, int]]] = {}
         self.evdev_buttons: Set[str] = set()
         self.hidraw_buttons: Set[str] = set()
+        self.ring_buttons: Set[str] = set()
+        self._sc_slots: Dict[int, _SteamControllerSlot] = {}
+        self._sc_unrecognized_reports: Dict[int, int] = {}
+        self._sc_open_errors_logged: Set[str] = set()
+        self._sc_opened_at: float = 0.0
+        self._sc_diag_logged: bool = False
+        self._sc_errors: int = 0
+        self._sc_stop_event: threading.Event = threading.Event()
+        self._sc_thread: Optional[threading.Thread] = None
         self.ring_path: Optional[str] = None
         self.ring_fd: Optional[int] = None
         self.ring_mmap: Optional[mmap.mmap] = None
@@ -179,7 +264,11 @@ class ControllerButtonMonitor:
                 bus, vid, pid = (int(part, 16) for part in line[7:].split(":"))
             except ValueError:
                 return None
-            if bus != 3 or vid != VALVE_VID:
+            if vid != VALVE_VID:
+                return None
+            if pid in SC2_USB_BT_PIDS and bus in (BUS_USB, BUS_BLUETOOTH):
+                return "steam_controller"
+            if bus != BUS_USB:
                 return None
             if pid == STEAMDECK_PID:
                 return "steam_deck"
@@ -344,10 +433,14 @@ class ControllerButtonMonitor:
             self._log("info", f"InputPlumber disconnected: {self.device_path} ({exc})")
             os.close(self.device_fd)
             self.device_fd = None
+            self.device_path = None
+            self.device_protocol = "steam_deck"
+            self.device_is_primary_iface = False
             self.inputplumber_active = False
             self.last_buttons_l = self.last_buttons_h = 0
-            self.hidraw_buttons.clear()
-            self._merge_buttons()
+            with self.lock:
+                self.hidraw_buttons.clear()
+                self._merge_buttons_locked()
             return
 
         if not self._is_deck_report(packet):
@@ -396,6 +489,9 @@ class ControllerButtonMonitor:
                 pass
             self.ring_fd = None
         self.ring_size = 0
+        with self.lock:
+            self.ring_buttons.clear()
+            self._merge_buttons_locked()
 
     @staticmethod
     def _has_evdev_bit(mask_bytes: bytes, code: int) -> bool:
@@ -484,27 +580,204 @@ class ControllerButtonMonitor:
         self.evdev_abs_ranges.clear()
         self.evdev_buttons.clear()
 
+    @staticmethod
+    def _hidraw_sort_key(path: str) -> Tuple[int, str]:
+        suffix = os.path.basename(path).removeprefix("hidraw")
+        return (int(suffix), path) if suffix.isdigit() else (1 << 30, path)
+
+    def find_steam_controller_devices(self):
+        """Enumerate hidraw interfaces matching Steam Controller (2026) USB/BLE IDs."""
+        matched = []
+        for path in sorted(glob.glob("/dev/hidraw*"), key=self._hidraw_sort_key):
+            sys_path = f"/sys/class/hidraw/{os.path.basename(path)}"
+            try:
+                with open(f"{sys_path}/device/uevent") as f:
+                    content = f.read()
+                if self._match_hidraw_protocol(content) == "steam_controller":
+                    matched.append(path)
+            except OSError:
+                continue
+        return matched
+
+    def _scan_sc2_nodes(self):
+        with self.lock:
+            had_slots = bool(self._sc_slots)
+            open_paths = {slot.path for slot in self._sc_slots.values()}
+        for path in self.find_steam_controller_devices():
+            if path in open_paths:
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError as exc:
+                if path not in self._sc_open_errors_logged:
+                    self._sc_open_errors_logged.add(path)
+                    self._log("warning", f"Steam Controller {path} unavailable: {exc}")
+                continue
+            with self.lock:
+                self._sc_slots[fd] = _SteamControllerSlot(path=path)
+            open_paths.add(path)
+            self._log("info", f"Attached Steam Controller interface {path} (read-only)")
+        if open_paths and not had_slots:
+            with self.lock:
+                self._sc_opened_at = time.monotonic()
+                self._sc_unrecognized_reports.clear()
+                self._sc_diag_logged = False
+
+    def _drop_sc2_slot(self, fd: int):
+        with self.lock:
+            slot = self._sc_slots.pop(fd, None)
+            self._merge_buttons_locked()
+        with suppress(OSError):
+            os.close(fd)
+        if slot is not None:
+            self._sc_open_errors_logged.discard(slot.path)
+            self._log("info", f"Detached Steam Controller interface {slot.path}")
+
+    def _close_sc2(self):
+        with self.lock:
+            fds = list(self._sc_slots)
+        for fd in fds:
+            self._drop_sc2_slot(fd)
+        self._sc_open_errors_logged.clear()
+
+    def _handle_sc2_packet(self, fd: int, data: bytes):
+        if not data:
+            return
+        report_id = data[0]
+        wireless_event = decode_sc2_wireless_event(data)
+        if wireless_event is not None:
+            with self.lock:
+                slot = self._sc_slots.get(fd)
+                path = slot.path if slot is not None else f"fd={fd}"
+                if wireless_event == "disconnected" and slot is not None:
+                    # Retain the receiver fd so later reconnects resume automatically.
+                    slot.buttons.clear()
+                    slot.saw_state_report = False
+                    self._merge_buttons_locked()
+            self._log("info", f"Steam Controller {path} wireless link {wireless_event} (report 0x{report_id:02x})")
+            return
+
+        buttons = decode_sc2_buttons(data)
+        if buttons is None:
+            with self.lock:
+                slot = self._sc_slots.get(fd)
+                if slot is not None and not slot.saw_state_report:
+                    self._sc_unrecognized_reports[report_id] = self._sc_unrecognized_reports.get(report_id, 0) + 1
+            return
+
+        with self.lock:
+            slot = self._sc_slots.get(fd)
+            if slot is None:
+                return
+            first_state = not slot.saw_state_report
+            slot.saw_state_report = True
+            changed = slot.buttons != buttons
+            if changed:
+                slot.buttons = set(buttons)
+                self._merge_buttons_locked()
+            path = slot.path
+        if first_state:
+            self._log(
+                "info",
+                f"Steam Controller state stream active on {path} (report 0x{report_id:02x}, {len(data)} bytes)",
+            )
+        if changed and buttons:
+            self._log("info", f"Buttons active: {sorted(buttons)}")
+
+    def _log_sc2_diagnostics(self):
+        with self.lock:
+            if (
+                self._sc_diag_logged
+                or not self._sc_unrecognized_reports
+                or any(slot.saw_state_report for slot in self._sc_slots.values())
+                or time.monotonic() - self._sc_opened_at < SC2_DIAG_DELAY_SECONDS
+            ):
+                return
+            self._sc_diag_logged = True
+            summary = ", ".join(
+                f"0x{rid:02x}:{count}" for rid, count in sorted(self._sc_unrecognized_reports.items())
+            )
+        self._log("info", f"Steam Controller returned non-state report IDs only: {summary}")
+
+    def _sc2_read_loop(self, stop_event: threading.Event):
+        watching_logged = False
+        next_scan = 0.0
+        while not stop_event.is_set():
+            try:
+                now = time.monotonic()
+                if now >= next_scan:
+                    next_scan = now + SC2_RESCAN_SECONDS
+                    self._scan_sc2_nodes()
+                with self.lock:
+                    fds = list(self._sc_slots)
+                if not fds:
+                    if not watching_logged:
+                        self._log("info", "Watching for Steam Controller (0x1302-0x1305) connections")
+                        watching_logged = True
+                    stop_event.wait(SC2_RESCAN_SECONDS)
+                    continue
+                watching_logged = False
+                readable, _, _ = select.select(fds, [], [], 0.1)
+                for fd in readable:
+                    try:
+                        data = os.read(fd, PACKET_SIZE)
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        with self.lock:
+                            self._sc_errors += 1
+                            slot = self._sc_slots.get(fd)
+                            path = slot.path if slot is not None else f"fd={fd}"
+                        self._log("info", f"Steam Controller read error on {path}: {exc}")
+                        self._drop_sc2_slot(fd)
+                        continue
+                    if not data:
+                        self._drop_sc2_slot(fd)
+                        continue
+                    self._handle_sc2_packet(fd, data)
+                self._log_sc2_diagnostics()
+            except Exception as exc:
+                with self.lock:
+                    self._sc_errors += 1
+                self._log("warning", f"Steam Controller loop error: {exc}")
+                stop_event.wait(0.1)
+
+    def _start_sc2_watcher(self):
+        self._sc_stop_event = threading.Event()
+        self._sc_thread = threading.Thread(
+            target=self._sc2_read_loop, args=(self._sc_stop_event,), daemon=True
+        )
+        self._sc_thread.start()
+
     def start(self) -> bool:
         if self.running:
             return True
 
+        started = False
         if self._start_hidraw():
             # InputPlumber and its evdev fallback share one polling thread.
-            if self.device_protocol == "inputplumber":
-                return self._start_evdev()
-            return True
-        if self._start_fakeinput_ring():
-            return True
-        return self._start_evdev()
+            started = self._start_evdev() if self.device_protocol == "inputplumber" else True
+        elif self._start_fakeinput_ring():
+            started = True
+        else:
+            started = self._start_evdev()
+
+        # Monitor Steam Controller (2026) nodes alongside Deck/InputPlumber/ring/evdev.
+        self._start_sc2_watcher()
+        return started
 
     def stop(self):
         self.running = False
+        self._sc_stop_event.set()
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=1.0)
         self.thread = None
         if self.evdev_thread and self.evdev_thread.is_alive():
             self.evdev_thread.join(timeout=1.0)
         self.evdev_thread = None
+        if self._sc_thread and self._sc_thread.is_alive():
+            self._sc_thread.join(timeout=1.0)
+        self._sc_thread = None
 
         if self.device_fd is not None:
             try:
@@ -512,15 +785,20 @@ class ControllerButtonMonitor:
             except Exception:
                 pass
             self.device_fd = None
+        self.device_path = None
+        self.device_protocol = "steam_deck"
+        self.device_is_primary_iface = False
 
         self._close_evdev()
+        self._close_sc2()
         self._close_ring()
         self.inputplumber_active = False
         self.last_buttons_l = self.last_buttons_h = 0
-        self.hidraw_buttons.clear()
-
         with self.lock:
-            self.current_buttons.clear()
+            self.hidraw_buttons.clear()
+            self.evdev_buttons.clear()
+            self.ring_buttons.clear()
+            self._merge_buttons_locked()
         self._log("info", "Stopped controller monitor")
 
     @staticmethod
@@ -583,7 +861,8 @@ class ControllerButtonMonitor:
                 if active is not None and active != self.last_ring_buttons:
                     self.last_ring_buttons = set(active)
                     with self.lock:
-                        self.current_buttons = set(active)
+                        self.ring_buttons = set(active)
+                        self._merge_buttons_locked()
                     if active:
                         self._log("info", f"Buttons active: {sorted(active)}")
                 time.sleep(0.016)
@@ -629,9 +908,15 @@ class ControllerButtonMonitor:
                 self._unmapped_evdev_logged.add((ev_type, code))
                 self._log("info", f"Unmapped evdev EV_ABS code=0x{code:x} val={value}")
 
+    def _merge_buttons_locked(self):
+        merged = set(self.hidraw_buttons) | set(self.evdev_buttons) | set(self.ring_buttons)
+        for slot in self._sc_slots.values():
+            merged.update(slot.buttons)
+        self.current_buttons = merged
+
     def _merge_buttons(self):
         with self.lock:
-            self.current_buttons = self.hidraw_buttons | self.evdev_buttons
+            self._merge_buttons_locked()
 
     def _sync_evdev_buttons(self):
         merged = set().union(*self.evdev_states.values())
@@ -752,3 +1037,31 @@ class ControllerButtonMonitor:
     def get_pressed_buttons(self) -> Set[str]:
         with self.lock:
             return set(self.current_buttons)
+
+    def get_status(self) -> dict:
+        """Return live controller monitor diagnostics."""
+        with self.lock:
+            pressed = sorted(self.current_buttons)
+            primary_live = self.device_fd is not None and bool(self.device_path)
+            primary_path = self.device_path if primary_live else None
+            primary_kind = self.device_protocol if primary_live else None
+            sc_opened = sorted(slot.path for slot in self._sc_slots.values())
+            sc_active = sorted(slot.path for slot in self._sc_slots.values() if slot.saw_state_report)
+            sc_errors = self._sc_errors
+            evdev_paths = list(self.evdev_fd_to_path.values())
+            ring_active = self.ring_mmap is not None
+        return {
+            "running": self.running,
+            "pressed": pressed,
+            "primary": {
+                "path": primary_path,
+                "kind": primary_kind,
+            },
+            "steam_controllers": {
+                "opened": sc_opened,
+                "active": sc_active,
+                "errors": sc_errors,
+            },
+            "evdev": evdev_paths,
+            "ring_active": ring_active,
+        }

@@ -31,7 +31,7 @@ export const OCRPanel: FC<OCRPanelProps> = ({
 }) => {
   const [error, setError] = useState("");
   const [analyzing, setAnalyzing] = useState(false);
-  const [ocrMode, setOcrMode] = useState<string>("bottom_30");
+  const [ocrMode, setOcrMode] = useState<string>("auto");
   const [settingsCache, setSettingsCache] = useState<Settings | null>(null);
   const modeEditedRef = useRef(false);
 
@@ -44,7 +44,7 @@ export const OCRPanel: FC<OCRPanelProps> = ({
         if (s.ocr_mode === "region") {
           setOcrMode("bottom_30");
         } else {
-          setOcrMode(s.ocr_mode || "bottom_30");
+          setOcrMode(s.ocr_mode || "auto");
         }
       })
       .catch((e) => {
