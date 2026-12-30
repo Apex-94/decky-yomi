@@ -136,6 +136,8 @@ class ShortcutManager {
   private prevButtons: Set<string> = new Set();
   private navRepeatState: { button: string; nextAt: number } | null = null;
   private bPressTarget: BPressTarget = null;
+  private bPressSeq = 0;
+  private activeBPressSeq: number | null = null;
   private detailsClosedAt = 0;
   private pendingYRelease = false;
   private hidrawActive = false;
@@ -143,6 +145,7 @@ class ShortcutManager {
   private settingsLoaded = false;
   private settingsVisible = false;
   private quickAccessVisible = false;
+  private sideMenuWasBlocking = false;
   private resyncButtonsAfterMenu = false;
   private inputRevision = 0;
   private waitForTriggerRelease = false;
@@ -304,17 +307,55 @@ class ShortcutManager {
     }
   }
 
+  private isSteamSideMenuOpen(): boolean {
+    try {
+      const uiStore = (
+        globalThis as {
+          SteamUIStore?: {
+            ActiveWindowInstance?: { MenuStore?: { IsAnySideMenuVisible?: () => boolean } };
+            GetFocusedWindowInstance?: () => { MenuStore?: { IsAnySideMenuVisible?: () => boolean } };
+          };
+        }
+      ).SteamUIStore;
+      const menuStore =
+        uiStore?.ActiveWindowInstance?.MenuStore ??
+        uiStore?.GetFocusedWindowInstance?.()?.MenuStore;
+      return Boolean(menuStore?.IsAnySideMenuVisible?.());
+    } catch {
+      return false;
+    }
+  }
+
+  private isMenuBlockingInput(): boolean {
+    const blocking = this.quickAccessVisible || this.isSteamSideMenuOpen();
+    if (blocking && !this.sideMenuWasBlocking) {
+      this.sideMenuWasBlocking = true;
+      this.invalidatePendingBPress();
+      this.navRepeatState = null;
+      this.pendingYRelease = false;
+      this.resetTriggerHold();
+    } else if (!blocking && this.sideMenuWasBlocking) {
+      this.sideMenuWasBlocking = false;
+      // Seed prevButtons on the next poll so held menu presses cannot leak back in.
+      this.resyncButtonsAfterMenu = true;
+    }
+    return blocking;
+  }
+
+  private invalidatePendingBPress(nextTarget: BPressTarget = null): void {
+    this.bPressSeq++;
+    this.activeBPressSeq = null;
+    this.bPressTarget = nextTarget;
+    if (this.releaseFallbackTimer) {
+      clearTimeout(this.releaseFallbackTimer);
+      this.releaseFallbackTimer = null;
+    }
+  }
+
   public setQuickAccessVisible(visible: boolean): void {
     if (this.quickAccessVisible === visible) return;
     this.quickAccessVisible = visible;
-    this.bPressTarget = null;
-    this.navRepeatState = null;
-    this.pendingYRelease = false;
-    this.resetTriggerHold();
-    if (!visible) {
-      // Seed prevButtons on the first poll after QAM closes so held QAM inputs cannot leak in.
-      this.resyncButtonsAfterMenu = true;
-    }
+    this.isMenuBlockingInput();
   }
 
   private resetTriggerHold(): void {
@@ -562,11 +603,7 @@ class ShortcutManager {
   public closeDetails(bStillHeld = this.prevButtons.has("B")): void {
     // If B is physically still held when Details closes (e.g. clicking Back),
     // mark this hold consumed so releasing B cannot dismiss the compact overlay.
-    this.bPressTarget = bStillHeld ? "consumed" : null;
-    if (this.releaseFallbackTimer) {
-      clearTimeout(this.releaseFallbackTimer);
-      this.releaseFallbackTimer = null;
-    }
+    this.invalidatePendingBPress(bStillHeld ? "consumed" : null);
     if (this.state.detailsOpen) {
       // Guard against a delayed synthetic ModalRoot onCancel from the same B tap.
       this.detailsClosedAt = Date.now();
@@ -580,25 +617,22 @@ class ShortcutManager {
   }
 
   public handleModalCancelDown(): void {
-    if (!this.state.visible || this.quickAccessVisible) return;
+    if (!this.state.visible || this.isMenuBlockingInput()) return;
     this.setInputMode("controller");
     if (this.bPressTarget === null) {
       this.detailsClosedAt = 0;
+      this.activeBPressSeq = ++this.bPressSeq;
       this.bPressTarget = resolveBPressTarget(this.state.detailsOpen, this.state.session !== null);
     }
   }
 
   public handleModalCancelUp(): void {
-    if (!this.state.visible || this.quickAccessVisible) {
-      this.bPressTarget = null;
+    if (!this.state.visible || this.isMenuBlockingInput()) {
+      this.invalidatePendingBPress();
       return;
     }
     const target = this.bPressTarget;
-    this.bPressTarget = null;
-    if (this.releaseFallbackTimer) {
-      clearTimeout(this.releaseFallbackTimer);
-      this.releaseFallbackTimer = null;
-    }
+    this.invalidatePendingBPress();
     // Only act on a press that this unified state machine still owns.
     if (target === "details") {
       if (this.state.detailsOpen) this.closeDetails(false);
@@ -612,10 +646,11 @@ class ShortcutManager {
   }
 
   public async requestDismissAfterRelease(): Promise<void> {
-    if (!this.state.visible || this.isBConsumed()) return;
+    if (!this.state.visible || this.isBConsumed() || this.isMenuBlockingInput()) return;
     if (
       this.hidrawActive &&
       this.bPressTarget === null &&
+      this.activeBPressSeq === null &&
       !this.state.detailsOpen &&
       this.detailsClosedAt > 0 &&
       Date.now() - this.detailsClosedAt < ShortcutManager.DETAILS_CANCEL_GUARD_MS
@@ -623,24 +658,38 @@ class ShortcutManager {
       return;
     }
     const captureId = this.captureId;
+    const reqPressSeq = this.activeBPressSeq ?? this.bPressSeq;
     if (!this.hidrawActive) {
       const target = this.bPressTarget;
-      this.bPressTarget = null;
+      this.invalidatePendingBPress();
       if (target === "details" || (target === null && this.state.detailsOpen)) this.closeDetails(false);
       else this.dismiss();
       return;
     }
     try {
       const res = await call("get_hidraw_button_state");
-      if (captureId !== this.captureId || this.isBConsumed()) return;
+      if (
+        captureId !== this.captureId ||
+        reqPressSeq !== this.bPressSeq ||
+        this.isBConsumed() ||
+        this.isMenuBlockingInput()
+      ) {
+        return;
+      }
       if (res?.success && Array.isArray(res.buttons) && res.buttons.includes("B")) {
         if (this.bPressTarget === null) {
+          this.activeBPressSeq = reqPressSeq;
           this.bPressTarget = resolveBPressTarget(this.state.detailsOpen, this.state.session !== null);
         }
         if (this.releaseFallbackTimer) clearTimeout(this.releaseFallbackTimer);
         this.releaseFallbackTimer = setTimeout(() => {
           this.releaseFallbackTimer = null;
-          if (this.bPressTarget !== null && !this.isBConsumed()) {
+          if (
+            this.bPressTarget !== null &&
+            reqPressSeq === this.bPressSeq &&
+            !this.isBConsumed() &&
+            !this.isMenuBlockingInput()
+          ) {
             void this.requestDismissAfterRelease();
           }
         }, 350);
@@ -649,9 +698,16 @@ class ShortcutManager {
     } catch {
       // Fallback to immediate action if hidraw query fails
     }
-    if (captureId !== this.captureId || this.isBConsumed()) return;
+    if (
+      captureId !== this.captureId ||
+      reqPressSeq !== this.bPressSeq ||
+      this.isBConsumed() ||
+      this.isMenuBlockingInput()
+    ) {
+      return;
+    }
     const target = this.bPressTarget;
-    this.bPressTarget = null;
+    this.invalidatePendingBPress();
     if (target === "details" || (target === null && this.state.detailsOpen)) this.closeDetails(false);
     else this.dismiss();
   }
@@ -670,7 +726,7 @@ class ShortcutManager {
     this.explainBusy = false;
     this.touchActive = false;
     this.pendingInputMode = null;
-    this.bPressTarget = null;
+    this.invalidatePendingBPress();
     this.detailsClosedAt = 0;
     this.pendingYRelease = false;
     this.navRepeatState = null;
@@ -698,7 +754,7 @@ class ShortcutManager {
     this.explainBusy = false;
     this.touchActive = false;
     this.pendingInputMode = null;
-    this.bPressTarget = null;
+    this.invalidatePendingBPress();
     this.detailsClosedAt = 0;
     this.pendingYRelease = false;
     this.navRepeatState = null;
@@ -778,7 +834,7 @@ class ShortcutManager {
   }
 
   public handleModalButton(button: string, repeat = false): void {
-    if (!this.modalMounted || !this.evdevFallback || !this.state.visible || this.state.loading || this.quickAccessVisible) return;
+    if (!this.modalMounted || !this.evdevFallback || !this.state.visible || this.state.loading || this.isMenuBlockingInput()) return;
     this.setInputMode("controller");
     if (this.bPressTarget !== null || (repeat && !isRepeatableOverlayButton(button, this.state.detailsOpen))) return;
     if (button === "Y") {
@@ -793,6 +849,7 @@ class ShortcutManager {
       this.navRepeatState = null;
       if (this.bPressTarget === null) {
         this.detailsClosedAt = 0;
+        this.activeBPressSeq = ++this.bPressSeq;
         this.bPressTarget = resolveBPressTarget(this.state.detailsOpen, this.state.session !== null);
       }
       return true;
@@ -803,12 +860,8 @@ class ShortcutManager {
         return true;
       }
       const target = this.bPressTarget;
-      this.bPressTarget = null;
+      this.invalidatePendingBPress();
       this.navRepeatState = null;
-      if (this.releaseFallbackTimer) {
-        clearTimeout(this.releaseFallbackTimer);
-        this.releaseFallbackTimer = null;
-      }
       if (target === "details") {
         if (this.state.detailsOpen) this.closeDetails(false);
       } else if (target === "overlay") {
@@ -894,7 +947,7 @@ class ShortcutManager {
   }
 
   private async pollButtons(): Promise<void> {
-    if (this.settingsVisible || this.quickAccessVisible) return;
+    if (this.settingsVisible || this.isMenuBlockingInput()) return;
     if (!this.settingsLoaded) return this.refreshSettings();
     if (this.currentTrigger === "none" && !this.state.visible) return;
 
@@ -903,8 +956,8 @@ class ShortcutManager {
       const res = await call(
         "get_hidraw_button_state"
       );
-      // Discard samples taken before opening Settings or changing the shortcut.
-      if (revision !== this.inputRevision) return;
+      // Discard samples taken before opening Settings, opening a side menu, or changing the shortcut.
+      if (revision !== this.inputRevision || this.isMenuBlockingInput()) return;
       if (!res || !res.success) {
         this.hidrawActive = false;
         this.bPressTarget = null;

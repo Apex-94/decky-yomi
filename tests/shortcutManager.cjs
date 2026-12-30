@@ -14,6 +14,7 @@ let hidrawSuccess = true;
 const Router = {};
 const capturedApps = [];
 let captureOverride = null;
+let hidrawOverride = null;
 async function call(route, region, appId) {
   if (route === "capture_and_analyze") {
     capturedApps.push(appId);
@@ -44,6 +45,7 @@ async function call(route, region, appId) {
   }
   if (route === "get_settings") return { hotkey_trigger: "L4" };
   if (route === "get_hidraw_button_state") {
+    if (hidrawOverride) return hidrawOverride();
     return hidrawSuccess
       ? { success: true, buttons: pressed, evdev_fallback: evdevFallback }
       : { success: false, buttons: [] };
@@ -653,6 +655,62 @@ async function main() {
   assert.equal(sm.getState().session.wordIdx, 1);
   assert.equal(sm.getState().session.detailsTab, "grammar");
   sm.dismiss();
+
+  // F1 regression: SteamUIStore MenuStore side-menu visibility blocks polling,
+  // modal cancel, and requestDismissAfterRelease even when quickAccessVisible prop is false.
+  const capMenu = sm.triggerCapture();
+  runCaptureDelay();
+  await capMenu;
+  sm.setDetailsOpen(true);
+  actions.splice(0);
+  pressed = [];
+  await sm.pollButtons();
+  globalThis.SteamUIStore = {
+    ActiveWindowInstance: { MenuStore: { IsAnySideMenuVisible: () => true } },
+  };
+  pressed = ["A", "DPAD_RIGHT", "B"];
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), []);
+  await sm.requestDismissAfterRelease();
+  assert.equal(sm.getState().detailsOpen, true, "side menu must block requestDismissAfterRelease");
+  assert.equal(sm.getState().visible, true);
+  sm.handleModalCancelDown();
+  sm.handleModalCancelUp();
+  assert.equal(sm.getState().detailsOpen, true);
+  delete globalThis.SteamUIStore;
+  // First poll after side menu closes resyncs buttons without leaking held presses.
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), []);
+  sm.dismiss();
+
+  // F2 regression: pending async requestDismissAfterRelease started during a B press
+  // must be invalidated when handleModalCancelUp already consumed that B press.
+  const capRace = sm.triggerCapture();
+  runCaptureDelay();
+  await capRace;
+  sm.setDetailsOpen(true);
+  pressed = [];
+  await sm.pollButtons();
+  let resolveHeldRead;
+  hidrawOverride = () => {
+    if (resolveHeldRead === undefined) {
+      return new Promise((resolve) => { resolveHeldRead = resolve; });
+    }
+    return { success: hidrawSuccess, buttons: pressed, evdev_fallback: evdevFallback };
+  };
+  sm.handleModalCancelDown();
+  const pendingCancel = sm.requestDismissAfterRelease();
+  sm.handleModalCancelUp();
+  assert.equal(sm.getState().detailsOpen, false);
+  assert.equal(sm.getState().visible, true);
+  resolveHeldRead({ success: true, buttons: [] });
+  await pendingCancel;
+  hidrawOverride = null;
+  assert.equal(sm.getState().visible, true, "stale pending cancel read must not close Compact");
+  // Deliberate immediate second B still dismisses right away.
+  sm.handleModalCancelDown();
+  sm.handleModalCancelUp();
+  assert.equal(sm.getState().visible, false);
 
   // Switching games clears prior game's history immediately even when the new capture fails.
   Router.MainRunningApp = { appid: 600 };
