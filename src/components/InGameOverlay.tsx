@@ -7,6 +7,8 @@ import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { senseChoices, senseSaveKey, saveSenseChoice, type SenseChoice } from "../utils/vocabulary";
 import {
+  buildParticleContextParts,
+  formatCompactPos,
   formatDictSourceLabel,
   findGroupedSenseIndex,
   groupSenseChoices,
@@ -16,6 +18,7 @@ import {
   type GroupedSense,
   type SenseGroupKind,
 } from "../utils/senseDisplay";
+import { IconRefresh, IconSave, IconSearch } from "./OverlayIcons";
 import { shortcutManager, resolveRegionBox, OverlayState, OverlayAction } from "../utils/shortcutManager";
 import {
   buildContextSentenceWindow,
@@ -71,6 +74,7 @@ interface SentenceStripProps {
   words: WordResult[];
   softHints?: OcrHint[];
   selectedWordIdx: number;
+  previewWordIdx?: number | null;
   onSelectWord: (idx: number) => void;
   chipRefs: React.MutableRefObject<(HTMLButtonElement | null)[]>;
   containerRef?: React.MutableRefObject<HTMLDivElement | null>;
@@ -85,6 +89,7 @@ const SentenceStrip: FC<SentenceStripProps> = ({
   words,
   softHints = [],
   selectedWordIdx,
+  previewWordIdx = null,
   onSelectWord,
   chipRefs,
   containerRef,
@@ -130,6 +135,8 @@ const SentenceStrip: FC<SentenceStripProps> = ({
         if (w.skipped) {
           if (w.grammar) {
             const pSelected = selectedWordIdx === idx;
+            const pPreviewed = previewWordIdx === idx;
+            const pFocused = pPreviewed || (interactive && pSelected);
             return (
               <button
                 key={idx}
@@ -143,13 +150,23 @@ const SentenceStrip: FC<SentenceStripProps> = ({
                 title={w.grammar.summary}
                 style={{
                   fontSize: "16px",
-                  color: pSelected ? "#ffffff" : "rgba(230, 237, 243, 0.78)",
-                  background: pSelected ? "rgba(88, 166, 255, 0.28)" : "transparent",
-                  border: pSelected ? "2px solid #ffffff" : "1px dashed rgba(255, 255, 255, 0.22)",
+                  color: pFocused || pSelected ? "#ffffff" : "rgba(230, 237, 243, 0.78)",
+                  background: pFocused
+                    ? "rgba(88, 166, 255, 0.30)"
+                    : pSelected
+                    ? "rgba(88, 166, 255, 0.18)"
+                    : "transparent",
+                  border: pFocused
+                    ? "2px solid #ffffff"
+                    : pSelected
+                    ? "2px solid rgba(121, 192, 255, 0.65)"
+                    : "2px dashed rgba(255, 255, 255, 0.22)",
                   borderRadius: "6px",
                   padding: "2px 6px",
                   marginLeft: hasSpaceBefore ? "6px" : undefined,
                   cursor: canClick ? "pointer" : "default",
+                  boxSizing: "border-box",
+                  WebkitTapHighlightColor: "transparent",
                 }}
               >
                 {w.word.surface}
@@ -172,6 +189,8 @@ const SentenceStrip: FC<SentenceStripProps> = ({
         }
 
         const isSelected = selectedWordIdx === idx;
+        const isPreviewed = previewWordIdx === idx;
+        const hasFocusRing = isPreviewed || (interactive && isSelected);
         const hasLookup = (w.lookup?.entries?.length ?? 0) > 0;
         const reading = surfaceReading(w.word);
         const hasSoftHint = softHints.some((h) => h.start < end && h.end > start);
@@ -191,26 +210,32 @@ const SentenceStrip: FC<SentenceStripProps> = ({
               flexDirection: "column",
               alignItems: "center",
               marginLeft: hasSpaceBefore ? "6px" : undefined,
-              background: isSelected
+              background: hasFocusRing
                 ? "rgba(88, 166, 255, 0.28)"
+                : isSelected
+                ? "rgba(88, 166, 255, 0.18)"
                 : hasLookup
                 ? "rgba(255, 255, 255, 0.08)"
                 : "rgba(255, 255, 255, 0.03)",
-              border: isSelected ? "2px solid #ffffff" : "1px solid rgba(255, 255, 255, 0.16)",
-              borderBottom: isSelected
-                ? "3px solid #79c0ff"
+              border: hasFocusRing
+                ? "2px solid #ffffff"
+                : isSelected
+                ? "2px solid rgba(121, 192, 255, 0.6)"
+                : "2px solid rgba(255, 255, 255, 0.14)",
+              borderBottom: hasFocusRing
+                ? "2px solid #79c0ff"
+                : isSelected
+                ? "2px solid rgba(121, 192, 255, 0.75)"
                 : hasSoftHint
                 ? "2px dotted #f0b429"
                 : hasLookup
                 ? "2px dotted rgba(255, 255, 255, 0.45)"
-                : "1px solid rgba(255, 255, 255, 0.14)",
-              outline: isSelected ? "2px solid rgba(121, 192, 255, 0.55)" : "none",
-              outlineOffset: "1px",
+                : "2px solid rgba(255, 255, 255, 0.14)",
               borderRadius: "8px",
               padding: "2px 7px",
               cursor: canClick ? "pointer" : "default",
               WebkitTapHighlightColor: "transparent",
-              color: isSelected ? "#ffffff" : hasLookup ? "#e6edf3" : "#9ea7b3",
+              color: hasFocusRing || isSelected ? "#ffffff" : hasLookup ? "#e6edf3" : "#9ea7b3",
               boxSizing: "border-box",
               maxWidth: "100%",
             }}
@@ -223,14 +248,27 @@ const SentenceStrip: FC<SentenceStripProps> = ({
             <span
               style={{
                 fontSize: "17px",
-                fontWeight: isSelected ? 700 : 500,
+                fontWeight: 600,
                 display: "inline-flex",
                 alignItems: "center",
-                gap: "4px",
+                gap: "3px",
                 wordBreak: "break-word",
               }}
             >
-              {isSelected && <span aria-hidden="true" style={{ fontSize: "11px" }}>▸</span>}
+              {interactive && (
+                <span
+                  aria-hidden="true"
+                  style={{
+                    fontSize: "10px",
+                    display: "inline-block",
+                    width: "9px",
+                    textAlign: "center",
+                    opacity: isSelected ? 1 : 0,
+                  }}
+                >
+                  ▸
+                </span>
+              )}
               {w.word.surface}
             </span>
           </button>
@@ -717,9 +755,15 @@ const OverlayResultsCard: FC = () => {
   if (!state.visible) return null;
 
   const { headword, reading } = formatHeadword(selectedChoice, selectedWord?.word.surface || "");
-  const activePos = selectedChoice?.sense.pos?.length
-    ? selectedChoice.sense.pos.map(formatDictSourceLabel).join(", ")
-    : selectedChoice?.word.pos || selectedWord?.word.pos || "";
+  const compactPos = formatCompactPos(
+    selectedChoice?.sense.pos ?? [],
+    selectedChoice?.word.pos || selectedWord?.word.pos || ""
+  );
+  const previewWordIdx =
+    state.detailsOpen && activeTab === "grammar" && focusedGrammarItem?.kind === "particle"
+      ? focusedGrammarItem.wordIdx
+      : null;
+  const saveDemoted = state.detailsOpen && activeTab === "grammar" && focusedGrammarItem !== undefined;
 
   return (
     <div
@@ -945,7 +989,7 @@ const OverlayResultsCard: FC = () => {
                         disabled={state.historyIndex <= 0}
                         onClick={() => shortcutManager.stepHistory(-1)}
                         aria-label="Previous capture"
-                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex <= 0 ? 0.35 : 1, cursor: state.historyIndex <= 0 ? "default" : "pointer", padding: "2px 4px" }}
+                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex <= 0 ? 0.35 : 1, cursor: state.historyIndex <= 0 ? "default" : "pointer", padding: "4px 8px", minWidth: "30px", minHeight: "30px", WebkitTapHighlightColor: "transparent" }}
                       >
                         ◀
                       </button>
@@ -955,7 +999,7 @@ const OverlayResultsCard: FC = () => {
                         disabled={state.historyIndex >= state.historyCount - 1}
                         onClick={() => shortcutManager.stepHistory(1)}
                         aria-label="Next capture"
-                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex >= state.historyCount - 1 ? 0.35 : 1, cursor: state.historyIndex >= state.historyCount - 1 ? "default" : "pointer", padding: "2px 4px" }}
+                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex >= state.historyCount - 1 ? 0.35 : 1, cursor: state.historyIndex >= state.historyCount - 1 ? "default" : "pointer", padding: "4px 8px", minWidth: "30px", minHeight: "30px", WebkitTapHighlightColor: "transparent" }}
                       >
                         ▶
                       </button>
@@ -964,25 +1008,31 @@ const OverlayResultsCard: FC = () => {
                   <button
                     onClick={() => shortcutManager.triggerCapture()}
                     style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "5px",
+                      minHeight: "32px",
                       background: "rgba(88, 166, 255, 0.18)",
                       border: "1px solid rgba(88, 166, 255, 0.45)",
                       color: "#79c0ff",
-                      padding: "4px 10px",
+                      padding: "4px 12px",
                       borderRadius: "6px",
                       cursor: "pointer",
                       fontSize: "12px",
                       fontWeight: "bold",
                     }}
                   >
-                    🔄 Re-read
+                    <IconRefresh size={12} />
+                    <span>Re-read</span>
                   </button>
                   <button
                     onClick={() => shortcutManager.dismiss()}
                     style={{
+                      minHeight: "32px",
                       background: "rgba(255, 255, 255, 0.12)",
                       border: "none",
                       color: "#FFFFFF",
-                      padding: "4px 10px",
+                      padding: "4px 12px",
                       borderRadius: "6px",
                       cursor: "pointer",
                       fontSize: "12px",
@@ -1070,7 +1120,7 @@ const OverlayResultsCard: FC = () => {
                         disabled={state.historyIndex <= 0}
                         onClick={() => shortcutManager.stepHistory(-1)}
                         aria-label="Previous capture"
-                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex <= 0 ? 0.35 : 1, cursor: state.historyIndex <= 0 ? "default" : "pointer", padding: "2px 4px" }}
+                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex <= 0 ? 0.35 : 1, cursor: state.historyIndex <= 0 ? "default" : "pointer", padding: "4px 8px", minWidth: "30px", minHeight: "30px", WebkitTapHighlightColor: "transparent" }}
                       >
                         ◀
                       </button>
@@ -1080,7 +1130,7 @@ const OverlayResultsCard: FC = () => {
                         disabled={state.historyIndex >= state.historyCount - 1}
                         onClick={() => shortcutManager.stepHistory(1)}
                         aria-label="Next capture"
-                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex >= state.historyCount - 1 ? 0.35 : 1, cursor: state.historyIndex >= state.historyCount - 1 ? "default" : "pointer", padding: "2px 4px" }}
+                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex >= state.historyCount - 1 ? 0.35 : 1, cursor: state.historyIndex >= state.historyCount - 1 ? "default" : "pointer", padding: "4px 8px", minWidth: "30px", minHeight: "30px", WebkitTapHighlightColor: "transparent" }}
                       >
                         ▶
                       </button>
@@ -1123,11 +1173,24 @@ const OverlayResultsCard: FC = () => {
                           disabled={savingWord || isSaved}
                           onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
                           style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "5px",
                             flexShrink: 0,
                             whiteSpace: "nowrap",
-                            background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
-                            border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
-                            color: "#FFFFFF",
+                            minHeight: "34px",
+                            WebkitTapHighlightColor: "transparent",
+                            background: isSaved
+                              ? "rgba(46, 160, 67, 0.35)"
+                              : saveDemoted
+                              ? "rgba(35, 134, 54, 0.24)"
+                              : "#238636",
+                            border: isSaved
+                              ? "2px solid #3fb950"
+                              : saveDemoted
+                              ? "1px solid rgba(63, 185, 80, 0.45)"
+                              : "1px solid rgba(255, 255, 255, 0.2)",
+                            color: saveDemoted && !isSaved ? "#a9e5b3" : "#FFFFFF",
                             padding: "6px 12px",
                             borderRadius: "6px",
                             fontSize: "12px",
@@ -1135,7 +1198,8 @@ const OverlayResultsCard: FC = () => {
                             cursor: isSaved ? "default" : "pointer",
                           }}
                         >
-                          {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save Selected Sense"}
+                          {!isSaved && !savingWord && <IconSave size={12} />}
+                          <span>{isSaved ? "✓ Saved" : savingWord ? "Saving..." : "Save Selected Sense"}</span>
                         </button>
                       </div>
                     );
@@ -1160,7 +1224,7 @@ const OverlayResultsCard: FC = () => {
                       <button
                         type="button"
                         onClick={() => setExpandedSentenceKey(null)}
-                        style={{ background: "none", border: "none", color: "#79c0ff", fontSize: "11px", fontWeight: 600, cursor: "pointer", padding: "2px 4px" }}
+                        style={{ background: "none", border: "none", color: "#79c0ff", fontSize: "11px", fontWeight: 600, cursor: "pointer", padding: "4px 10px", minHeight: "30px", WebkitTapHighlightColor: "transparent" }}
                       >
                         Collapse ▲
                       </button>
@@ -1170,6 +1234,7 @@ const OverlayResultsCard: FC = () => {
                       words={words}
                       softHints={state.result.soft_hints ?? []}
                       selectedWordIdx={selectedWordIdx}
+                      previewWordIdx={previewWordIdx}
                       onSelectWord={(idx) => {
                         shortcutManager.resetAutoDismiss();
                         shortcutManager.selectWord(idx);
@@ -1181,7 +1246,8 @@ const OverlayResultsCard: FC = () => {
                     />
                   </div>
                 ) : (() => {
-                  const win = buildContextSentenceWindow(words, selectedWordIdx, 22);
+                  const centerIdx = previewWordIdx ?? selectedWordIdx;
+                  const win = buildContextSentenceWindow(words, centerIdx, 24);
                   return (
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
                       <div style={{ flex: 1, minWidth: 0, fontSize: "14px", color: "rgba(230, 237, 243, 0.85)", overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" }}>
@@ -1190,20 +1256,31 @@ const OverlayResultsCard: FC = () => {
                             {win.hasBefore && <span style={{ opacity: 0.5 }}>…</span>}
                             {words.slice(win.startIdx, win.endIdx + 1).map((cw, offset) => {
                               const idx = win.startIdx + offset;
+                              const isPreview = idx === previewWordIdx;
                               const isActive = idx === selectedWordIdx;
                               return (
                                 <span
                                   key={idx}
                                   style={
-                                    isActive
+                                    isPreview
                                       ? {
-                                          background: "rgba(88, 166, 255, 0.28)",
-                                          border: "1px solid rgba(121, 192, 255, 0.65)",
+                                          background: "rgba(88, 166, 255, 0.34)",
+                                          border: "2px solid #ffffff",
                                           borderRadius: "4px",
                                           padding: "0 4px",
                                           margin: "0 2px",
                                           color: "#ffffff",
                                           fontWeight: 700,
+                                        }
+                                      : isActive
+                                      ? {
+                                          background: "rgba(88, 166, 255, 0.2)",
+                                          border: "1px solid rgba(121, 192, 255, 0.5)",
+                                          borderRadius: "4px",
+                                          padding: "0 4px",
+                                          margin: "0 2px",
+                                          color: "#f0f6fc",
+                                          fontWeight: 600,
                                         }
                                       : undefined
                                   }
@@ -1229,7 +1306,9 @@ const OverlayResultsCard: FC = () => {
                           borderRadius: "5px",
                           fontSize: "11px",
                           fontWeight: 600,
-                          padding: "3px 8px",
+                          padding: "4px 10px",
+                          minHeight: "30px",
+                          WebkitTapHighlightColor: "transparent",
                           cursor: "pointer",
                         }}
                       >
@@ -1251,7 +1330,7 @@ const OverlayResultsCard: FC = () => {
             <div
               style={{
                 flex: "0 1 auto",
-                minHeight: 0,
+                minHeight: "104px",
                 overflowY: "auto",
                 touchAction: "pan-y",
                 overscrollBehavior: "contain",
@@ -1267,73 +1346,79 @@ const OverlayResultsCard: FC = () => {
               }}
             >
               <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ display: "flex", alignItems: "baseline", gap: "8px", flexWrap: "wrap" }}>
-                  <span style={{ fontSize: "19px", fontWeight: "bold", color: "#ffffff", wordBreak: "break-word" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "nowrap", minWidth: 0 }}>
+                  <span style={{ fontSize: "19px", fontWeight: "bold", color: "#ffffff", whiteSpace: "nowrap" }}>
                     {surf}
                   </span>
-                  {surfRead && (
-                    <span style={{ fontSize: "14px", color: "#c9d1d9" }}>
+                  {surfRead && surfRead !== surf && (
+                    <span style={{ fontSize: "14px", color: "#c9d1d9", whiteSpace: "nowrap" }}>
                       ({surfRead})
                     </span>
                   )}
                   {showDistinctHeadword && (
-                    <span style={{ fontSize: "17px", fontWeight: "bold", color: "#58a6ff", wordBreak: "break-word" }}>
+                    <span style={{ fontSize: "16px", fontWeight: "bold", color: "#58a6ff", whiteSpace: "nowrap" }}>
                       → {headword}
-                      {reading ? `【${reading}】` : ""}
+                      {reading && reading !== headword && reading !== surfRead ? ` (${reading})` : ""}
                     </span>
                   )}
-                  {!showDistinctHeadword && reading && (
-                    <span style={{ fontSize: "14px", opacity: 0.9 }}>
-                      【{reading}】
+                  {!showDistinctHeadword && reading && reading !== surfRead && reading !== surf && (
+                    <span style={{ fontSize: "14px", opacity: 0.9, whiteSpace: "nowrap" }}>
+                      ({reading})
                     </span>
                   )}
-                  {activePos && activePos !== "unknown" && (
+                  {compactPos && (
                     <span
                       style={{
                         fontSize: "11px",
                         background: "rgba(255, 255, 255, 0.12)",
-                        padding: "2px 6px",
+                        padding: "2px 7px",
                         borderRadius: "4px",
                         color: "#c9d1d9",
-                        maxWidth: "100%",
-                        overflowWrap: "anywhere",
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        maxWidth: "180px",
                       }}
                     >
-                      {activePos}
+                      {compactPos}
                     </span>
                   )}
                   {orderedSenses.length > 1 && (
                     <span
                       style={{
+                        marginLeft: "auto",
+                        flexShrink: 0,
                         display: "inline-flex",
                         alignItems: "center",
-                        gap: "4px",
+                        gap: "2px",
                         fontSize: "11px",
                         color: "#79c0ff",
                         background: "rgba(88, 166, 255, 0.15)",
-                        padding: "1px 6px",
-                        borderRadius: "4px",
+                        padding: "1px 4px",
+                        borderRadius: "5px",
                         border: "1px solid rgba(121, 192, 255, 0.35)",
                       }}
                     >
                       <button
+                        type="button"
                         onClick={() => {
                           setSaveError("");
                           const nextRow = orderedSenses[(activeGroupedIdx - 1 + orderedSenses.length) % orderedSenses.length];
                           shortcutManager.selectSense(selectedWordIdx, nextRow.canonicalIndex);
                         }}
-                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "0 2px" }}
+                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "4px 9px", minWidth: "30px", minHeight: "32px", WebkitTapHighlightColor: "transparent" }}
                       >
                         ▲
                       </button>
-                      {senseGroupCounterLabel(activeGroupedSense, groupedSenses)}
+                      <span>{senseGroupCounterLabel(activeGroupedSense, groupedSenses)}</span>
                       <button
+                        type="button"
                         onClick={() => {
                           setSaveError("");
                           const nextRow = orderedSenses[(activeGroupedIdx + 1) % orderedSenses.length];
                           shortcutManager.selectSense(selectedWordIdx, nextRow.canonicalIndex);
                         }}
-                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "0 2px" }}
+                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "4px 9px", minWidth: "30px", minHeight: "32px", WebkitTapHighlightColor: "transparent" }}
                       >
                         ▼
                       </button>
@@ -1349,9 +1434,10 @@ const OverlayResultsCard: FC = () => {
 
                 <div
                   style={{
-                    marginTop: "6px",
-                    fontSize: "14px",
-                    color: "#e6edf3",
+                    marginTop: "8px",
+                    fontSize: "15px",
+                    fontWeight: 500,
+                    color: "#f0f6fc",
                     lineHeight: 1.45,
                     whiteSpace: "pre-line",
                     overflowWrap: "anywhere",
@@ -1399,6 +1485,11 @@ const OverlayResultsCard: FC = () => {
                     disabled={savingWord || isSaved}
                     onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
                     style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: "5px",
+                      minHeight: "34px",
                       background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
                       border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
                       color: "#FFFFFF",
@@ -1409,12 +1500,18 @@ const OverlayResultsCard: FC = () => {
                       cursor: isSaved ? "default" : "pointer",
                     }}
                   >
-                    {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save"}
+                    {!isSaved && !savingWord && <IconSave size={13} />}
+                    <span>{isSaved ? "✓ Saved" : savingWord ? "Saving..." : "Save"}</span>
                   </button>
                 )}
                 <button
                   onClick={() => shortcutManager.setDetailsOpen(true)}
                   style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: "5px",
+                    minHeight: "32px",
                     background: "rgba(255, 255, 255, 0.1)",
                     border: "1px solid rgba(255, 255, 255, 0.22)",
                     color: "#FFFFFF",
@@ -1425,7 +1522,8 @@ const OverlayResultsCard: FC = () => {
                     cursor: "pointer",
                   }}
                 >
-                  🔎 Details
+                  <IconSearch size={12} />
+                  <span>Details</span>
                 </button>
               </div>
             </div>
@@ -1614,8 +1712,8 @@ const OverlayResultsCard: FC = () => {
                           textAlign: "left",
                           width: "100%",
                           background: active ? "rgba(88, 166, 255, 0.22)" : "rgba(255, 255, 255, 0.04)",
-                          border: active ? "2px solid #ffffff" : "1px solid rgba(255, 255, 255, 0.1)",
-                          borderLeft: active ? "4px solid #79c0ff" : "1px solid rgba(255, 255, 255, 0.1)",
+                          border: active ? "2px solid #ffffff" : "2px solid rgba(255, 255, 255, 0.08)",
+                          borderLeft: active ? "4px solid #79c0ff" : "4px solid rgba(255, 255, 255, 0.08)",
                           borderRadius: "6px",
                           padding: "8px 10px",
                           color: "#ffffff",
@@ -1623,8 +1721,19 @@ const OverlayResultsCard: FC = () => {
                           boxSizing: "border-box",
                         }}
                       >
-                        <div style={{ display: "flex", alignItems: "baseline", gap: "8px", flexWrap: "wrap" }}>
-                          {active && <span aria-hidden="true">▶</span>}
+                        <div style={{ display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap" }}>
+                          <span
+                            aria-hidden="true"
+                            style={{
+                              display: "inline-block",
+                              width: "11px",
+                              fontSize: "11px",
+                              opacity: active ? 1 : 0,
+                              flexShrink: 0,
+                            }}
+                          >
+                            ▶
+                          </span>
                           <span style={{ fontWeight: "bold", fontSize: "14px", color: "#79c0ff" }}>
                             {row.headword}
                             {readingDisplay ? `【${readingDisplay}】` : ""}
@@ -1635,8 +1744,11 @@ const OverlayResultsCard: FC = () => {
                             </span>
                           )}
                           {row.posTags.length > 0 && (
-                            <span style={{ fontSize: "10px", background: "rgba(255,255,255,0.12)", padding: "1px 5px", borderRadius: "3px", overflowWrap: "anywhere" }}>
-                              {row.posTags.join(", ")}
+                            <span
+                              title={row.posTags.join(", ")}
+                              style={{ fontSize: "10px", background: "rgba(255,255,255,0.12)", padding: "1px 6px", borderRadius: "3px", overflowWrap: "anywhere" }}
+                            >
+                              {formatCompactPos(row.posTags, row.choice.word.pos) || row.posTags.join(", ")}
                             </span>
                           )}
                           {row.isCustomDict && row.sources.map((src) => (
@@ -1794,40 +1906,58 @@ const OverlayResultsCard: FC = () => {
                       const isActiveParticle = pIdx === selectedWordIdx;
                       const isFocusedParticle =
                         focusedGrammarItem?.kind === "particle" && focusedGrammarItem.wordIdx === pIdx;
+                      const ctxParts = buildParticleContextParts(words, pIdx);
                       return (
                         <button
                           key={pIdx}
                           type="button"
                           aria-pressed={isActiveParticle}
+                          title={pw.grammar?.summary}
                           onClick={() => {
                             shortcutManager.resetAutoDismiss();
                             shortcutManager.selectWord(pIdx);
                           }}
                           style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "4px",
+                            minHeight: "32px",
                             background: isFocusedParticle
-                              ? "rgba(88, 166, 255, 0.3)"
+                              ? "rgba(88, 166, 255, 0.30)"
                               : isActiveParticle
                               ? "rgba(88, 166, 255, 0.16)"
                               : "rgba(255, 255, 255, 0.05)",
                             border: isFocusedParticle
                               ? "2px solid #ffffff"
                               : isActiveParticle
-                              ? "1px solid #79c0ff"
-                              : "1px solid rgba(255, 255, 255, 0.14)",
-                            outline: isFocusedParticle ? "2px solid rgba(121, 192, 255, 0.55)" : "none",
+                              ? "2px solid rgba(121, 192, 255, 0.7)"
+                              : "2px solid rgba(255, 255, 255, 0.12)",
                             borderRadius: "6px",
-                            padding: "4px 8px",
+                            padding: "4px 10px",
                             color: "#ffffff",
                             fontSize: "12px",
                             cursor: "pointer",
+                            boxSizing: "border-box",
                           }}
                         >
-                          {isFocusedParticle && "▸ "}
-                          {isActiveParticle && !isFocusedParticle && "✓ "}
-                          <strong>{pw.word.surface}</strong>
-                          <span style={{ opacity: 0.78, marginLeft: "4px" }}>
-                            ({pw.grammar?.summary})
+                          <span
+                            aria-hidden="true"
+                            style={{
+                              display: "inline-block",
+                              width: "10px",
+                              textAlign: "center",
+                              opacity: isFocusedParticle || isActiveParticle ? 1 : 0,
+                            }}
+                          >
+                            {isFocusedParticle ? "▸" : isActiveParticle ? "✓" : ""}
                           </span>
+                          {ctxParts.before && (
+                            <span style={{ opacity: 0.68 }}>{ctxParts.before}</span>
+                          )}
+                          <strong style={{ color: "#79c0ff", fontSize: "13px" }}>{ctxParts.surface}</strong>
+                          {ctxParts.after && (
+                            <span style={{ opacity: 0.68 }}>{ctxParts.after}</span>
+                          )}
                         </button>
                       );
                     })}

@@ -1,6 +1,7 @@
 // Pure, stateless dictionary sense grouping, deduplication, and source formatting.
 // Keeps canonical SenseChoice indices intact so save keys remain stable across views.
 import type { SenseChoice } from "./vocabulary";
+import type { WordResult } from "./types";
 
 export type SenseGroupKind = "primary" | "other_reading" | "dictionary" | "word_part";
 
@@ -330,4 +331,71 @@ export function truncatePreviewText(text: string, maxChars = 42): string {
   const clean = text.replace(/\s+/g, " ").trim();
   if (clean.length <= maxChars) return clean;
   return `${clean.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+const COMPACT_POS_RULES: Array<[RegExp, string]> = [
+  [/godan verb|ichidan verb|suru verb|kuru verb|verb|動詞/i, "Verb"],
+  [/auxiliary verb|助動詞/i, "Aux verb"],
+  [/adjectival nouns|na-adjective|形状詞|形容動詞/i, "Na-adj"],
+  [/adjective \(keiyoushi\)|i-adjective|adjective|形容詞/i, "Adjective"],
+  [/pronoun|代名詞/i, "Pronoun"],
+  [/proper noun|固有名詞/i, "Proper noun"],
+  [/noun|futsuumeishi|名詞/i, "Noun"],
+  [/adverb|副詞/i, "Adverb"],
+  [/particle|助詞/i, "Particle"],
+  [/conjunction|接続詞/i, "Conjunction"],
+  [/interjection|expressions \(phrases|感動詞/i, "Expression"],
+  [/prefix|接頭辞/i, "Prefix"],
+  [/suffix|接尾辞/i, "Suffix"],
+  [/counter|助数詞/i, "Counter"],
+  [/numeric|数詞/i, "Number"],
+];
+
+export function formatCompactPos(posTags: string[], fallbackPos = ""): string {
+  const candidates = posTags.length > 0 ? posTags : fallbackPos ? [fallbackPos] : [];
+  for (const raw of candidates) {
+    if (!raw || raw === "unknown") continue;
+    if (isCustomDictTag(raw)) return formatDictSourceLabel(raw);
+    for (const [pattern, label] of COMPACT_POS_RULES) {
+      if (pattern.test(raw)) return label;
+    }
+    const short = raw.split(/[（(,]/)[0].trim();
+    if (short) return truncatePreviewText(short, 20);
+  }
+  return "";
+}
+
+const PUNCTUATION_ONLY_RE = /^[、。,.!！?？「」『』（）()・…―ー\s]+$/;
+
+export interface ParticleContextParts {
+  before: string;
+  surface: string;
+  after: string;
+}
+
+export function buildParticleContextParts(
+  words: WordResult[],
+  particleIdx: number,
+  maxNeighborChars = 5
+): ParticleContextParts {
+  const current = words[particleIdx];
+  if (!current) return { before: "", surface: "", after: "" };
+
+  let before = "";
+  for (let i = particleIdx - 1; i >= 0; i--) {
+    const s = words[i].word.surface.trim();
+    if (!s || PUNCTUATION_ONLY_RE.test(s)) continue;
+    before = s.length > maxNeighborChars ? `…${s.slice(-maxNeighborChars)}` : s;
+    break;
+  }
+
+  let after = "";
+  for (let i = particleIdx + 1; i < words.length; i++) {
+    const s = words[i].word.surface.trim();
+    if (!s || PUNCTUATION_ONLY_RE.test(s)) continue;
+    after = s.length > maxNeighborChars ? `${s.slice(0, maxNeighborChars)}…` : s;
+    break;
+  }
+
+  return { before, surface: current.word.surface, after };
 }

@@ -3,6 +3,7 @@ import { call } from "../utils/diagnostics";
 import { surfaceReading } from "../utils/readings";
 import type { ExplainResponse } from "../utils/rpc";
 import type { WordResult } from "../utils/types";
+import { IconBook, IconChat, IconSparkle } from "./OverlayIcons";
 
 interface GrammarDetailProps {
   wordResult: WordResult;
@@ -221,14 +222,18 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
       >
         <div
           style={{
+            display: "flex",
+            alignItems: "center",
+            gap: "6px",
             fontSize: "11px",
             fontWeight: "bold",
-            opacity: 0.8,
+            opacity: 0.85,
             textTransform: "uppercase",
             letterSpacing: "0.5px",
           }}
         >
-          📘 Grammar & Nuance
+          <IconBook size={13} />
+          <span>Grammar & Nuance</span>
         </div>
         <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
           <button
@@ -239,19 +244,34 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
               void handleExplain("word");
             }}
             style={{
-              background: focusedAction === "word" ? "rgba(163, 113, 247, 0.34)" : "rgba(163, 113, 247, 0.18)",
-              border: focusedAction === "word" ? "2px solid #ffffff" : "1px solid rgba(210, 168, 255, 0.4)",
-              outline: focusedAction === "word" ? "2px solid rgba(210, 168, 255, 0.55)" : "none",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "5px",
+              minHeight: "32px",
+              background: focusedAction === "word" ? "rgba(163, 113, 247, 0.34)" : "rgba(163, 113, 247, 0.16)",
+              border: focusedAction === "word" ? "2px solid #ffffff" : "2px solid rgba(210, 168, 255, 0.35)",
               color: "#d2a8ff",
-              padding: "3px 9px",
-              borderRadius: "5px",
-              fontSize: "11px",
+              padding: "5px 11px",
+              borderRadius: "6px",
+              fontSize: "12px",
               fontWeight: "bold",
               cursor: activeExplainingMode !== null ? "default" : "pointer",
+              boxSizing: "border-box",
             }}
           >
-            {focusedAction === "word" && "▸ "}
-            {activeExplainingMode === "word" ? "⏳ Thinking..." : "✨ Explain Word"}
+            <span
+              aria-hidden="true"
+              style={{
+                display: "inline-block",
+                width: "9px",
+                textAlign: "center",
+                opacity: focusedAction === "word" ? 1 : 0,
+              }}
+            >
+              ▸
+            </span>
+            <IconSparkle size={12} />
+            <span>{activeExplainingMode === "word" ? "Thinking..." : "Explain Word"}</span>
           </button>
           <button
             type="button"
@@ -261,19 +281,34 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
               void handleExplain("sentence");
             }}
             style={{
-              background: focusedAction === "sentence" ? "rgba(88, 166, 255, 0.34)" : "rgba(88, 166, 255, 0.16)",
-              border: focusedAction === "sentence" ? "2px solid #ffffff" : "1px solid rgba(121, 192, 255, 0.4)",
-              outline: focusedAction === "sentence" ? "2px solid rgba(121, 192, 255, 0.55)" : "none",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "5px",
+              minHeight: "32px",
+              background: focusedAction === "sentence" ? "rgba(88, 166, 255, 0.34)" : "rgba(88, 166, 255, 0.14)",
+              border: focusedAction === "sentence" ? "2px solid #ffffff" : "2px solid rgba(121, 192, 255, 0.35)",
               color: "#79c0ff",
-              padding: "3px 9px",
-              borderRadius: "5px",
-              fontSize: "11px",
+              padding: "5px 11px",
+              borderRadius: "6px",
+              fontSize: "12px",
               fontWeight: "bold",
               cursor: activeExplainingMode !== null || !sentence ? "default" : "pointer",
+              boxSizing: "border-box",
             }}
           >
-            {focusedAction === "sentence" && "▸ "}
-            {activeExplainingMode === "sentence" ? "⏳ Thinking..." : "💬 Explain Dialogue"}
+            <span
+              aria-hidden="true"
+              style={{
+                display: "inline-block",
+                width: "9px",
+                textAlign: "center",
+                opacity: focusedAction === "sentence" ? 1 : 0,
+              }}
+            >
+              ▸
+            </span>
+            <IconChat size={12} />
+            <span>{activeExplainingMode === "sentence" ? "Thinking..." : "Explain Dialogue"}</span>
           </button>
         </div>
       </div>

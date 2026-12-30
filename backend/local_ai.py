@@ -376,10 +376,9 @@ class LocalSlmExplainer:
         )
         endpoint = (endpoint or "").strip()
         if not endpoint:
-            fallback = " ".join((grammar or {}).get("notes") or []) or (grammar or {}).get("ambiguity", "")
             return {
-                "explained": bool(fallback),
-                "text": fallback or "Configure an AI endpoint in Settings for contextual explanations.",
+                "explained": False,
+                "text": "Configure an AI endpoint in Settings for contextual explanations.",
                 "source": "deterministic",
             }
 

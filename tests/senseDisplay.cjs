@@ -115,4 +115,34 @@ assert.equal(sd.isSaveTargetDistinctFromSentence(choices[6], "隠れ場所", "�
 assert.equal(sd.isSaveTargetDistinctFromSentence(choices[0], "人気", "ニンキ"), false);
 assert.equal(sd.truncatePreviewText("one two three four five six seven", 15), "one two three…");
 
+// Compact POS formatting replaces verbose classifications with learner-friendly labels.
+assert.equal(sd.formatCompactPos(["noun (common) (futsuumeishi)"]), "Noun");
+assert.equal(sd.formatCompactPos(["Godan verb with 'ku' ending"]), "Verb");
+assert.equal(sd.formatCompactPos(["adjective (keiyoushi)"]), "Adjective");
+assert.equal(sd.formatCompactPos(["adjectival nouns or quasi-adjectives (keiyodoshi)"]), "Na-adj");
+assert.equal(sd.formatCompactPos(["dict:大辞林_第四版"]), "大辞林 第四版");
+assert.equal(sd.formatCompactPos([], "助詞,格助詞"), "Particle");
+assert.equal(sd.formatCompactPos(["unknown"]), "");
+
+// Particle context parts distinguish duplicate occurrences with surrounding words.
+const sentenceWords = [
+  { word: { surface: "生徒" } },
+  { word: { surface: "の" } },
+  { word: { surface: "目に付き" } },
+  { word: { surface: "、" } },
+  { word: { surface: "緑" } },
+  { word: { surface: "の" } },
+  { word: { surface: "屋根" } },
+];
+assert.deepEqual(sd.buildParticleContextParts(sentenceWords, 1), {
+  before: "生徒",
+  surface: "の",
+  after: "目に付き",
+});
+assert.deepEqual(sd.buildParticleContextParts(sentenceWords, 5), {
+  before: "緑",
+  surface: "の",
+  after: "屋根",
+});
+
 console.log("Sense display grouping tests passed.");
