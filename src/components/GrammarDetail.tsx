@@ -13,6 +13,9 @@ interface GrammarDetailProps {
   cacheScopeKey?: string;
   cachedWord?: ExplainResponse;
   cachedSentence?: ExplainResponse;
+  focusedAction?: "word" | "sentence" | null;
+  explainTrigger?: { seq: number; scope: string; mode: "word" | "sentence" } | null;
+  onExplainTriggerConsumed?: (seq: number) => void;
   onCacheExplanation?: (mode: "word" | "sentence", response: ExplainResponse) => void;
   onInteraction?: () => void;
   onBusyChange?: (busy: boolean) => void;
@@ -27,6 +30,9 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
   cacheScopeKey,
   cachedWord,
   cachedSentence,
+  focusedAction = null,
+  explainTrigger = null,
+  onExplainTriggerConsumed,
   onCacheExplanation,
   onInteraction,
   onBusyChange,
@@ -43,6 +49,8 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
   const onBusyChangeRef = useRef(onBusyChange);
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
+  const lastTriggerSeqRef = useRef(0);
+  const handleExplainRef = useRef<(mode: "word" | "sentence") => Promise<void>>(async () => {});
   const scopeKey =
     cacheScopeKey ??
     `${sentence}\u0000${wordResult.word.surface}\u0000${wordResult.grammar?.summary ?? ""}`;
@@ -86,8 +94,6 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
   const activeExplainingMode =
     activeScopeRef.current === scopeKey ? explainingMode : null;
 
-  if (!grammar && !sentence) return null;
-
   const firstEntry = wordResult.lookup?.entries?.[0];
   const resolvedHeadword =
     headword ||
@@ -102,6 +108,8 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
       : firstEntry?.senses?.[0]?.glosses ?? [];
 
   const handleExplain = async (mode: "word" | "sentence") => {
+    if (activeExplainingMode !== null) return;
+    if (mode === "sentence" && !sentence) return;
     const seq = ++requestSeqRef.current;
     const reqScope = scopeKey;
     onInteraction?.();
@@ -163,6 +171,22 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
     }
   };
 
+  useEffect(() => {
+    handleExplainRef.current = handleExplain;
+  });
+
+  useEffect(() => {
+    if (!explainTrigger || explainTrigger.seq === lastTriggerSeqRef.current) return;
+    lastTriggerSeqRef.current = explainTrigger.seq;
+    onExplainTriggerConsumed?.(explainTrigger.seq);
+    if (explainTrigger.scope !== scopeKey) return;
+    if (!grammar && !sentence) return;
+    if (explainTrigger.mode === "sentence" && !sentence) return;
+    void handleExplainRef.current(explainTrigger.mode);
+  }, [explainTrigger, scopeKey, grammar, sentence, onExplainTriggerConsumed]);
+
+  if (!grammar && !sentence) return null;
+
   const isOverlay = variant === "overlay";
   const boxStyle = isOverlay
     ? {
@@ -202,12 +226,14 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
           <button
             type="button"
             disabled={activeExplainingMode !== null}
+            aria-current={focusedAction === "word" ? "true" : undefined}
             onClick={() => {
               void handleExplain("word");
             }}
             style={{
-              background: "rgba(163, 113, 247, 0.18)",
-              border: "1px solid rgba(210, 168, 255, 0.4)",
+              background: focusedAction === "word" ? "rgba(163, 113, 247, 0.34)" : "rgba(163, 113, 247, 0.18)",
+              border: focusedAction === "word" ? "2px solid #ffffff" : "1px solid rgba(210, 168, 255, 0.4)",
+              outline: focusedAction === "word" ? "2px solid rgba(210, 168, 255, 0.55)" : "none",
               color: "#d2a8ff",
               padding: "3px 9px",
               borderRadius: "5px",
@@ -216,17 +242,20 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
               cursor: activeExplainingMode !== null ? "default" : "pointer",
             }}
           >
+            {focusedAction === "word" && "▸ "}
             {activeExplainingMode === "word" ? "⏳ Thinking..." : "✨ Explain Word"}
           </button>
           <button
             type="button"
             disabled={activeExplainingMode !== null || !sentence}
+            aria-current={focusedAction === "sentence" ? "true" : undefined}
             onClick={() => {
               void handleExplain("sentence");
             }}
             style={{
-              background: "rgba(88, 166, 255, 0.16)",
-              border: "1px solid rgba(121, 192, 255, 0.4)",
+              background: focusedAction === "sentence" ? "rgba(88, 166, 255, 0.34)" : "rgba(88, 166, 255, 0.16)",
+              border: focusedAction === "sentence" ? "2px solid #ffffff" : "1px solid rgba(121, 192, 255, 0.4)",
+              outline: focusedAction === "sentence" ? "2px solid rgba(121, 192, 255, 0.55)" : "none",
               color: "#79c0ff",
               padding: "3px 9px",
               borderRadius: "5px",
@@ -235,6 +264,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
               cursor: activeExplainingMode !== null || !sentence ? "default" : "pointer",
             }}
           >
+            {focusedAction === "sentence" && "▸ "}
             {activeExplainingMode === "sentence" ? "⏳ Thinking..." : "💬 Explain Dialogue"}
           </button>
         </div>

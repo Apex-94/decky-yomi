@@ -7,10 +7,19 @@ import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { senseChoices, senseSaveKey, saveSenseChoice, type SenseChoice } from "../utils/vocabulary";
 import { shortcutManager, resolveRegionBox, OverlayState, OverlayAction } from "../utils/shortcutManager";
-import { explanationKey, stepWordIndex } from "../utils/overlayNav";
+import {
+  explanationKey,
+  getAvailableDetailsTabs,
+  normalizeDetailsTab,
+  stepDetailsTab,
+  stepFocusIndex,
+  stepWordIndex,
+  type DetailsTab,
+  type ExplainMode,
+} from "../utils/overlayNav";
 import { KanjiDetail } from "./KanjiDetail";
 import { GrammarDetail } from "./GrammarDetail";
-import type { AnalysisResult, KanjiInfo, OcrHint, Settings, WordResult } from "../utils/types";
+import type { KanjiInfo, OcrHint, WordResult } from "../utils/types";
 
 enum UIComposition {
   Hidden = 0,
@@ -233,6 +242,9 @@ const OverlayResultsCard: FC = () => {
   const [state, setState] = useState<OverlayState>(shortcutManager.getState());
   const [savingWord, setSavingWord] = useState<boolean>(false);
   const [saveErrorState, setSaveErrorState] = useState<{ scope: string; message: string } | null>(null);
+  const [grammarFocusState, setGrammarFocusState] = useState<{ scope: string; idx: number }>({ scope: "", idx: 0 });
+  const [explainTrigger, setExplainTrigger] = useState<{ seq: number; scope: string; mode: ExplainMode } | null>(null);
+  const explainSeqRef = useRef(0);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const chipRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const detailSenseRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -270,16 +282,54 @@ const OverlayResultsCard: FC = () => {
   );
 
   saveScopeRef.current = saveScope;
+
+  const rawText = state.result?.raw_text ?? "";
+  const kanjiList = collectKanji(selectedWord);
+  const particleItems = words
+    .map((pw, idx) => ({ pw, idx }))
+    .filter(({ pw }) => pw.skipped && pw.grammar);
+  const hasGrammarSection = Boolean(selectedWord?.grammar || rawText);
+  const availableTabs = getAvailableDetailsTabs({
+    hasGrammarOrSentence: hasGrammarSection,
+    hasParticles: particleItems.length > 0,
+    hasKanji: kanjiList.length > 0,
+  });
+  const activeTab: DetailsTab = normalizeDetailsTab(
+    availableTabs,
+    session?.detailsTab ?? "senses"
+  );
   scrollTargetRef.current = {
     compact: session?.compactScrollTop ?? 0,
-    details: session?.detailsScrollTop ?? 0,
+    details: session?.detailsScrollByTab[activeTab] ?? 0,
   };
+  const grammarScope = `${sessionId}:${resultRev}:${selectedWordIdx}`;
+  const grammarActions: Array<
+    | { kind: "explain"; mode: ExplainMode }
+    | { kind: "particle"; wordIdx: number }
+  > = [
+    ...(hasGrammarSection
+      ? [
+          { kind: "explain" as const, mode: "word" as const },
+          ...(rawText ? [{ kind: "explain" as const, mode: "sentence" as const }] : []),
+        ]
+      : []),
+    ...particleItems.map(({ idx }) => ({ kind: "particle" as const, wordIdx: idx })),
+  ];
+  const rawGrammarFocus = grammarFocusState.scope === grammarScope ? grammarFocusState.idx : 0;
+  const safeGrammarFocus = Math.min(rawGrammarFocus, Math.max(0, grammarActions.length - 1));
+  const focusedGrammarItem = activeTab === "grammar" ? grammarActions[safeGrammarFocus] : undefined;
+  const focusedExplainAction: ExplainMode | null =
+    focusedGrammarItem?.kind === "explain" ? focusedGrammarItem.mode : null;
 
-  // Restore each view's independent scroll offset on Compact <-> Details or resultRev changes.
+  const handleExplainTriggerConsumed = useCallback((seq: number) => {
+    setExplainTrigger((prev) => (prev && prev.seq === seq ? null : prev));
+  }, []);
+
+  // Restore each view/tab/word's independent scroll offset on navigation changes.
   useLayoutEffect(() => {
     const card = cardRef.current;
     if (!card || sessionId === 0) return;
-    const viewKey = `${sessionId}:${resultRev}:${state.detailsOpen ? "d" : "c"}`;
+    const viewKey = `${sessionId}:${resultRev}:${selectedWordIdx}:${state.detailsOpen ? `d:${activeTab}` : "c"}`;
     if (prevScrollKeyRef.current === viewKey) return;
     prevScrollKeyRef.current = viewKey;
     const target = state.detailsOpen
@@ -290,9 +340,9 @@ const OverlayResultsCard: FC = () => {
     requestAnimationFrame(() => {
       restoringScrollRef.current = false;
     });
-  }, [state.detailsOpen, sessionId, resultRev]);
+  }, [state.detailsOpen, sessionId, resultRev, selectedWordIdx, activeTab]);
 
-  // Only scroll word chip / sense row into view when selection actually changes within the same view.
+  // Only scroll word chip / sense row into view when selection changes (or senses list remounts).
   useEffect(() => {
     const viewKey = `${sessionId}:${resultRev}:${state.detailsOpen ? "d" : "c"}`;
     if (!state.detailsOpen) {
@@ -308,20 +358,29 @@ const OverlayResultsCard: FC = () => {
   }, [sessionId, resultRev, selectedWordIdx, state.detailsOpen]);
 
   useEffect(() => {
-    const viewKey = `${sessionId}:${resultRev}:${state.detailsOpen ? "d" : "c"}`;
-    if (state.detailsOpen) {
+    if (state.detailsOpen && activeTab === "senses") {
+      const viewKey = `${sessionId}:${resultRev}:${selectedWordIdx}:senses`;
       const prev = prevSenseScrollRef.current;
       prevSenseScrollRef.current = { key: viewKey, idx: safeChoiceIdx };
       if (prev.key !== viewKey && scrollTargetRef.current.details > 0) return;
-      if (prev.key === viewKey && prev.idx === safeChoiceIdx) return;
       const el = detailSenseRefs.current[safeChoiceIdx];
       if (el && typeof el.scrollIntoView === "function") {
         el.scrollIntoView({ block: "nearest", inline: "nearest" });
       }
+    } else {
+      // Leaving senses unmounts its inner scroll container, so returning must re-scroll the active sense.
+      prevSenseScrollRef.current = { key: "", idx: -1 };
     }
-  }, [sessionId, resultRev, state.detailsOpen, safeChoiceIdx]);
+  }, [sessionId, resultRev, selectedWordIdx, state.detailsOpen, activeTab, safeChoiceIdx]);
 
-  const rawText = state.result?.raw_text ?? "";
+  const activeExplainTrigger =
+    explainTrigger &&
+    explainTrigger.scope === grammarScope &&
+    state.detailsOpen &&
+    activeTab === "grammar"
+      ? explainTrigger
+      : null;
+
   const handleSaveCurrentChoice = useCallback(
     async (choice: SenseChoice | undefined, wordIdx: number) => {
       if (!choice || sessionId === 0) return;
@@ -375,6 +434,12 @@ const OverlayResultsCard: FC = () => {
     choicesLen: choices.length,
     savingWord,
     savedSet,
+    detailsOpen: state.detailsOpen,
+    availableTabs,
+    activeTab,
+    grammarScope,
+    grammarActions,
+    safeGrammarFocus,
     handleSaveCurrentChoice,
   });
   navContextRef.current = {
@@ -385,6 +450,12 @@ const OverlayResultsCard: FC = () => {
     choicesLen: choices.length,
     savingWord,
     savedSet,
+    detailsOpen: state.detailsOpen,
+    availableTabs,
+    activeTab,
+    grammarScope,
+    grammarActions,
+    safeGrammarFocus,
     handleSaveCurrentChoice,
   };
 
@@ -418,21 +489,57 @@ const OverlayResultsCard: FC = () => {
         case "next_defined":
           shortcutManager.selectWord(stepWordIndex(ctx.words, ctx.selectedWordIdx, 1, true));
           break;
+        case "prev_tab":
+          if (ctx.detailsOpen && ctx.availableTabs.length > 1) {
+            shortcutManager.setDetailsTab(stepDetailsTab(ctx.availableTabs, ctx.activeTab, -1));
+          }
+          break;
+        case "next_tab":
+          if (ctx.detailsOpen && ctx.availableTabs.length > 1) {
+            shortcutManager.setDetailsTab(stepDetailsTab(ctx.availableTabs, ctx.activeTab, 1));
+          }
+          break;
         case "prev_entry":
-          if (ctx.choicesLen > 1) {
+        case "next_entry": {
+          const dir: 1 | -1 = action === "next_entry" ? 1 : -1;
+          if (ctx.detailsOpen && ctx.activeTab === "grammar") {
+            if (ctx.grammarActions.length > 1) {
+              shortcutManager.resetAutoDismiss();
+              setGrammarFocusState({
+                scope: ctx.grammarScope,
+                idx: stepFocusIndex(ctx.safeGrammarFocus, ctx.grammarActions.length, dir),
+              });
+            }
+          } else if (ctx.detailsOpen && ctx.activeTab === "kanji") {
+            shortcutManager.resetAutoDismiss();
+            if (cardRef.current) cardRef.current.scrollTop += dir * 120;
+          } else if (ctx.choicesLen > 1) {
             shortcutManager.resetAutoDismiss();
             setSaveErrorState(null);
-            shortcutManager.selectSense(ctx.selectedWordIdx, (ctx.safeChoiceIdx - 1 + ctx.choicesLen) % ctx.choicesLen);
+            shortcutManager.selectSense(
+              ctx.selectedWordIdx,
+              (ctx.safeChoiceIdx + dir + ctx.choicesLen) % ctx.choicesLen
+            );
           }
           break;
-        case "next_entry":
-          if (ctx.choicesLen > 1) {
-            shortcutManager.resetAutoDismiss();
-            setSaveErrorState(null);
-            shortcutManager.selectSense(ctx.selectedWordIdx, (ctx.safeChoiceIdx + 1) % ctx.choicesLen);
-          }
-          break;
+        }
         case "save_word": {
+          if (ctx.detailsOpen && ctx.activeTab === "grammar") {
+            const target = ctx.grammarActions[ctx.safeGrammarFocus];
+            if (target?.kind === "explain") {
+              setExplainTrigger({
+                seq: ++explainSeqRef.current,
+                scope: ctx.grammarScope,
+                mode: target.mode,
+              });
+              break;
+            }
+            if (target?.kind === "particle") {
+              shortcutManager.resetAutoDismiss();
+              shortcutManager.selectWord(target.wordIdx);
+              break;
+            }
+          }
           if (!ctx.selectedChoice) {
             setSaveErrorState({ scope: saveScopeRef.current, message: "No dictionary entry to save for this word." });
           } else if (!ctx.savingWord) {
@@ -453,7 +560,6 @@ const OverlayResultsCard: FC = () => {
   const activePos = selectedChoice?.sense.pos?.length
     ? selectedChoice.sense.pos.join(", ")
     : selectedChoice?.word.pos || selectedWord?.word.pos || "";
-  const kanjiList = collectKanji(selectedWord);
 
   return (
     <div
@@ -465,7 +571,11 @@ const OverlayResultsCard: FC = () => {
       onWheel={() => shortcutManager.notifyInteraction()}
       onScroll={(e) => {
         if (!restoringScrollRef.current) {
-          shortcutManager.recordScrollTop(state.detailsOpen ? "details" : "compact", e.currentTarget.scrollTop);
+          shortcutManager.recordScrollTop(
+            state.detailsOpen ? "details" : "compact",
+            e.currentTarget.scrollTop,
+            activeTab
+          );
         }
       }}
       onScrollCapture={() => shortcutManager.notifyInteraction()}
@@ -992,7 +1102,48 @@ const OverlayResultsCard: FC = () => {
                 </div>
               )}
 
-              {/* Alternate senses */}
+              {/* Details sub-tabs (switchable via DPAD_LEFT / DPAD_RIGHT or tap) */}
+              {availableTabs.length > 1 && (
+                <div
+                  role="tablist"
+                  style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}
+                >
+                  {availableTabs.map((tab) => {
+                    const selected = activeTab === tab;
+                    const label =
+                      tab === "senses"
+                        ? `Senses (${choices.length})`
+                        : tab === "grammar"
+                        ? "Grammar & AI"
+                        : `Kanji (${kanjiList.length})`;
+                    return (
+                      <button
+                        key={tab}
+                        type="button"
+                        role="tab"
+                        aria-selected={selected}
+                        onClick={() => shortcutManager.setDetailsTab(tab)}
+                        style={{
+                          background: selected ? "rgba(88, 166, 255, 0.28)" : "rgba(255, 255, 255, 0.06)",
+                          border: selected ? "2px solid #79c0ff" : "1px solid rgba(255, 255, 255, 0.14)",
+                          borderRadius: "6px",
+                          padding: "4px 10px",
+                          fontSize: "12px",
+                          fontWeight: selected ? 700 : 500,
+                          color: selected ? "#ffffff" : "rgba(230, 237, 243, 0.8)",
+                          cursor: "pointer",
+                        }}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Senses tab */}
+              {activeTab === "senses" && (
+              <>
               <div style={{ maxHeight: "220px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "6px" }}>
                 <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px" }}>
                   Alternate Senses ({choices.length})
@@ -1097,18 +1248,25 @@ const OverlayResultsCard: FC = () => {
                   </div>
                 </div>
               )}
+              </>
+              )}
 
-              {/* Grammar & Form Breakdown */}
-              {(selectedWord.grammar || state.result.raw_text) && (
+              {/* Grammar & AI tab */}
+              {activeTab === "grammar" && (
+              <>
+              {hasGrammarSection && (
                 <GrammarDetail
                   wordResult={selectedWord}
                   sentence={state.result.raw_text}
                   headword={headword}
                   glosses={selectedChoice?.sense.glosses}
                   variant="overlay"
-                  cacheScopeKey={`${sessionId}:${resultRev}:${selectedWordIdx}`}
+                  cacheScopeKey={grammarScope}
                   cachedWord={session?.explanations[explanationKey(selectedWordIdx, "word")]}
                   cachedSentence={session?.explanations[explanationKey(selectedWordIdx, "sentence")]}
+                  focusedAction={focusedExplainAction}
+                  explainTrigger={activeExplainTrigger}
+                  onExplainTriggerConsumed={handleExplainTriggerConsumed}
                   onCacheExplanation={(mode, response) =>
                     shortcutManager.cacheExplanation(sessionId, resultRev, selectedWordIdx, mode, response)
                   }
@@ -1118,15 +1276,16 @@ const OverlayResultsCard: FC = () => {
               )}
 
               {/* Particles in Sentence (selectable even when skipped in Left/Right) */}
-              {words.some((w) => w.skipped && w.grammar) && (
+              {particleItems.length > 0 && (
                 <div style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)", paddingTop: "8px" }}>
                   <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "6px" }}>
                     Particles in Sentence
                   </div>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                    {words.map((pw, pIdx) => {
-                      if (!pw.skipped || !pw.grammar) return null;
+                    {particleItems.map(({ pw, idx: pIdx }) => {
                       const isActiveParticle = pIdx === selectedWordIdx;
+                      const isFocusedParticle =
+                        focusedGrammarItem?.kind === "particle" && focusedGrammarItem.wordIdx === pIdx;
                       return (
                         <button
                           key={pIdx}
@@ -1137,8 +1296,17 @@ const OverlayResultsCard: FC = () => {
                             shortcutManager.selectWord(pIdx);
                           }}
                           style={{
-                            background: isActiveParticle ? "rgba(88, 166, 255, 0.25)" : "rgba(255, 255, 255, 0.05)",
-                            border: isActiveParticle ? "1.5px solid #ffffff" : "1px solid rgba(255, 255, 255, 0.14)",
+                            background: isFocusedParticle
+                              ? "rgba(88, 166, 255, 0.3)"
+                              : isActiveParticle
+                              ? "rgba(88, 166, 255, 0.16)"
+                              : "rgba(255, 255, 255, 0.05)",
+                            border: isFocusedParticle
+                              ? "2px solid #ffffff"
+                              : isActiveParticle
+                              ? "1px solid #79c0ff"
+                              : "1px solid rgba(255, 255, 255, 0.14)",
+                            outline: isFocusedParticle ? "2px solid rgba(121, 192, 255, 0.55)" : "none",
                             borderRadius: "6px",
                             padding: "4px 8px",
                             color: "#ffffff",
@@ -1146,9 +1314,11 @@ const OverlayResultsCard: FC = () => {
                             cursor: "pointer",
                           }}
                         >
+                          {isFocusedParticle && "▸ "}
+                          {isActiveParticle && !isFocusedParticle && "✓ "}
                           <strong>{pw.word.surface}</strong>
                           <span style={{ opacity: 0.78, marginLeft: "4px" }}>
-                            ({pw.grammar.summary})
+                            ({pw.grammar?.summary})
                           </span>
                         </button>
                       );
@@ -1156,9 +1326,11 @@ const OverlayResultsCard: FC = () => {
                   </div>
                 </div>
               )}
+              </>
+              )}
 
-              {/* Kanji Breakdown */}
-              {kanjiList.length > 0 && <KanjiDetail kanjiList={kanjiList} />}
+              {/* Kanji tab */}
+              {activeTab === "kanji" && kanjiList.length > 0 && <KanjiDetail kanjiList={kanjiList} />}
             </div>
           )}
 
@@ -1176,8 +1348,16 @@ const OverlayResultsCard: FC = () => {
           >
             {state.detailsOpen ? (
               <>
-                <span>▲▼ Sense</span>
-                <span>Ⓐ Save</span>
+                <span>
+                  {activeTab === "grammar"
+                    ? "▲▼ Select"
+                    : activeTab === "kanji"
+                    ? "▲▼ Scroll"
+                    : "▲▼ Sense"}
+                </span>
+                <span>{activeTab === "grammar" ? "Ⓐ Run/Pick" : "Ⓐ Save"}</span>
+                {availableTabs.length > 1 && <span>◀▶ Tab</span>}
+                <span>L1/R1 Defined</span>
                 <span>Ⓧ / Ⓑ Back</span>
               </>
             ) : (

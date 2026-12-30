@@ -12,14 +12,17 @@ import type { ExplainResponse } from "./rpc";
 import {
   addSessionSavedKey,
   createCaptureSession,
+  isRepeatableOverlayButton,
   replaceSessionResult,
   resolveBPressTarget,
+  setSessionDetailsTab,
   setSessionExplanation,
   setSessionScrollTop,
   setSessionSense,
   setSessionWord,
   type BPressTarget,
   type CaptureSession,
+  type DetailsTab,
   type ExplainMode,
   type OverlayView,
 } from "./overlayNav";
@@ -85,6 +88,8 @@ export type OverlayAction =
   | "next_defined"
   | "prev_entry"
   | "next_entry"
+  | "prev_tab"
+  | "next_tab"
   | "save_word"
   | "toggle_details"
   | "back"
@@ -190,12 +195,21 @@ class ShortcutManager {
   }
 
   /** Record scroll offset quietly without triggering a React re-render per frame. */
-  public recordScrollTop(view: OverlayView, scrollTop: number): void {
+  public recordScrollTop(view: OverlayView, scrollTop: number, tab?: DetailsTab): void {
     if (!this.state.session) return;
-    const next = setSessionScrollTop(this.state.session, view, scrollTop);
+    const next = setSessionScrollTop(this.state.session, view, scrollTop, tab);
     if (next !== this.state.session) {
       this.state = { ...this.state, session: next };
     }
+  }
+
+  public setDetailsTab(tab: DetailsTab): void {
+    const s = this.state.session;
+    if (!s) return;
+    const next = setSessionDetailsTab(s, tab);
+    if (next === s) return;
+    this.updateState({ session: next });
+    this.resetAutoDismiss();
   }
 
   constructor() {
@@ -596,7 +610,7 @@ class ShortcutManager {
 
   public handleModalButton(button: string, repeat = false): void {
     if (!this.modalMounted || !this.evdevFallback || !this.state.visible || this.state.loading) return;
-    if (this.bPressTarget !== null || (repeat && !button.startsWith("DPAD_"))) return;
+    if (this.bPressTarget !== null || (repeat && !isRepeatableOverlayButton(button, this.state.detailsOpen))) return;
     if (button === "Y") {
       this.emitAction("recapture");
       return;
@@ -652,30 +666,31 @@ class ShortcutManager {
     }
     if (this.state.error || !this.state.result) return;
 
-    // Single-press actions
+    // Single-press actions (check tab switches independently so simultaneous inputs aren't dropped).
     if (newlyPressed.has("A")) {
       this.emitAction("save_word");
     } else if (newlyPressed.has("X")) {
       this.setDetailsOpen(!this.state.detailsOpen);
       this.emitAction("toggle_details");
-    } else if (!this.state.detailsOpen && newlyPressed.has("L1")) {
+    } else if (newlyPressed.has("L1")) {
       this.emitAction("prev_defined");
-    } else if (!this.state.detailsOpen && newlyPressed.has("R1")) {
+    } else if (newlyPressed.has("R1")) {
       this.emitAction("next_defined");
     }
+    if (this.state.detailsOpen) {
+      if (newlyPressed.has("DPAD_LEFT")) this.emitAction("prev_tab");
+      else if (newlyPressed.has("DPAD_RIGHT")) this.emitAction("next_tab");
+    }
 
-    // D-pad hold-to-repeat: Up/Down in both views; Left/Right on Compact only.
-    const repeatCandidates: Array<[string, OverlayAction]> = this.state.detailsOpen
-      ? [
-          ["DPAD_UP", "prev_entry"],
-          ["DPAD_DOWN", "next_entry"],
-        ]
-      : [
-          ["DPAD_UP", "prev_entry"],
-          ["DPAD_DOWN", "next_entry"],
-          ["DPAD_LEFT", "prev_word"],
-          ["DPAD_RIGHT", "next_word"],
-        ];
+    // D-pad hold-to-repeat derived from the same shared helper as handleModalButton.
+    const repeatCandidates: Array<[string, OverlayAction]> = (
+      [
+        ["DPAD_UP", "prev_entry"],
+        ["DPAD_DOWN", "next_entry"],
+        ["DPAD_LEFT", "prev_word"],
+        ["DPAD_RIGHT", "next_word"],
+      ] as Array<[string, OverlayAction]>
+    ).filter(([btn]) => isRepeatableOverlayButton(btn, this.state.detailsOpen));
 
     const matched = repeatCandidates.find(([btn]) => buttons.has(btn));
     if (matched) {

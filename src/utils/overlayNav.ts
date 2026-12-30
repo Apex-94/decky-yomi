@@ -18,8 +18,36 @@ export interface CaptureSession {
   savedKeys: string[];
   explanations: Record<string, ExplainResponse>;
   compactScrollTop: number;
-  detailsScrollTop: number;
+  detailsScrollByTab: Record<DetailsTab, number>;
   detailsTab: DetailsTab;
+}
+
+const EMPTY_TAB_SCROLLS: Record<DetailsTab, number> = {
+  senses: 0,
+  grammar: 0,
+  kanji: 0,
+};
+
+export function wordHasKanji(wordResult?: WordResult): boolean {
+  if (!wordResult) return false;
+  if ((wordResult.lookup?.kanji?.length ?? 0) > 0) return true;
+  return (wordResult.components ?? []).some(
+    (part) => (part.lookup?.kanji?.length ?? 0) > 0
+  );
+}
+
+export function getAvailableDetailsTabsForWord(
+  result: AnalysisResult,
+  wordIdx: number
+): DetailsTab[] {
+  const words = result.words ?? [];
+  const selectedWord = words[wordIdx];
+  const hasParticles = words.some((w) => w.skipped && w.grammar);
+  return getAvailableDetailsTabs({
+    hasGrammarOrSentence: Boolean(selectedWord?.grammar || result.raw_text),
+    hasParticles,
+    hasKanji: wordHasKanji(selectedWord),
+  });
 }
 
 export function firstDefinedWordIndex(words: WordResult[]): number {
@@ -48,7 +76,7 @@ export function createCaptureSession(
     savedKeys: [],
     explanations: {},
     compactScrollTop: 0,
-    detailsScrollTop: 0,
+    detailsScrollByTab: { ...EMPTY_TAB_SCROLLS },
     detailsTab: "senses",
   };
 }
@@ -71,7 +99,7 @@ export function replaceSessionResult(
     savedKeys: [],
     explanations: {},
     compactScrollTop: 0,
-    detailsScrollTop: 0,
+    detailsScrollByTab: { ...EMPTY_TAB_SCROLLS },
     detailsTab: "senses",
   };
 }
@@ -83,7 +111,16 @@ export function setSessionWord(
   const len = session.result.words?.length ?? 0;
   const clamped = len > 0 ? Math.max(0, Math.min(len - 1, Math.trunc(wordIdx))) : 0;
   if (session.wordIdx === clamped) return session;
-  return { ...session, wordIdx: clamped };
+  const nextTab = normalizeDetailsTab(
+    getAvailableDetailsTabsForWord(session.result, clamped),
+    session.detailsTab
+  );
+  return {
+    ...session,
+    wordIdx: clamped,
+    detailsTab: nextTab,
+    detailsScrollByTab: { ...EMPTY_TAB_SCROLLS },
+  };
 }
 
 export function setSessionSense(
@@ -128,12 +165,16 @@ export function setSessionExplanation(
 export function setSessionScrollTop(
   session: CaptureSession,
   view: OverlayView,
-  scrollTop: number
+  scrollTop: number,
+  tab: DetailsTab = session.detailsTab
 ): CaptureSession {
   const clamped = Math.max(0, scrollTop);
   if (view === "details") {
-    if (session.detailsScrollTop === clamped) return session;
-    return { ...session, detailsScrollTop: clamped };
+    if (session.detailsScrollByTab[tab] === clamped) return session;
+    return {
+      ...session,
+      detailsScrollByTab: { ...session.detailsScrollByTab, [tab]: clamped },
+    };
   }
   if (session.compactScrollTop === clamped) return session;
   return { ...session, compactScrollTop: clamped };
@@ -176,4 +217,55 @@ export function resolveBPressTarget(
   hasSession: boolean
 ): "details" | "overlay" {
   return detailsOpen && hasSession ? "details" : "overlay";
+}
+
+export function isRepeatableOverlayButton(
+  button: string,
+  detailsOpen: boolean
+): boolean {
+  if (button === "DPAD_UP" || button === "DPAD_DOWN") return true;
+  if (!detailsOpen && (button === "DPAD_LEFT" || button === "DPAD_RIGHT")) return true;
+  return false;
+}
+
+export function getAvailableDetailsTabs(options: {
+  hasGrammarOrSentence: boolean;
+  hasParticles: boolean;
+  hasKanji: boolean;
+}): DetailsTab[] {
+  const tabs: DetailsTab[] = ["senses"];
+  if (options.hasGrammarOrSentence || options.hasParticles) {
+    tabs.push("grammar");
+  }
+  if (options.hasKanji) {
+    tabs.push("kanji");
+  }
+  return tabs;
+}
+
+export function normalizeDetailsTab(
+  tabs: DetailsTab[],
+  current: DetailsTab
+): DetailsTab {
+  return tabs.includes(current) ? current : (tabs[0] ?? "senses");
+}
+
+export function stepDetailsTab(
+  tabs: DetailsTab[],
+  current: DetailsTab,
+  dir: 1 | -1
+): DetailsTab {
+  if (tabs.length === 0) return "senses";
+  const idx = tabs.indexOf(current);
+  const base = idx >= 0 ? idx : 0;
+  return tabs[wrapIndex(base + dir, tabs.length)];
+}
+
+export function stepFocusIndex(
+  current: number,
+  itemCount: number,
+  dir: 1 | -1
+): number {
+  if (itemCount <= 0) return 0;
+  return wrapIndex(current + dir, itemCount);
 }

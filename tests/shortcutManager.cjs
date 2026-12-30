@@ -132,12 +132,50 @@ async function main() {
   assert.equal(sm.getState().detailsOpen, true);
   assert.deepEqual(actions.splice(0), ["toggle_details"]);
 
-  // Inside Details, Up/Down browse senses while Left/Right stay disabled
+  // Inside Details, Up/Down browse entries, Left/Right switch tabs, and L1/R1 step defined words.
   pressed = ["DPAD_DOWN"];
   await sm.pollButtons();
   pressed = ["DPAD_RIGHT"];
   await sm.pollButtons();
-  assert.deepEqual(actions.splice(0), ["next_entry"]);
+  pressed = ["DPAD_LEFT"];
+  await sm.pollButtons();
+  pressed = ["R1"];
+  await sm.pollButtons();
+  pressed = ["L1"];
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), ["next_entry", "next_tab", "prev_tab", "next_defined", "prev_defined"]);
+
+  // setDetailsTab persists across Compact <-> Details round-trips and keeps per-tab scroll positions.
+  sm.recordScrollTop("details", 150, "senses");
+  sm.setDetailsTab("kanji");
+  assert.equal(sm.getState().session.detailsTab, "kanji");
+  assert.equal(sm.getState().session.detailsScrollByTab.senses, 150);
+  assert.equal(sm.getState().session.detailsScrollByTab.kanji, 0);
+  sm.setDetailsOpen(false);
+  sm.setDetailsOpen(true);
+  assert.equal(sm.getState().session.detailsTab, "kanji");
+
+  // Regression: DPAD_LEFT/RIGHT repeat must NOT rapidly flip tabs in evdevFallback or hidraw inside Details.
+  evdevFallback = true;
+  pressed = [];
+  await sm.pollButtons();
+  sm.handleModalButton("DPAD_RIGHT", false);
+  sm.handleModalButton("DPAD_RIGHT", true);
+  sm.handleModalButton("DPAD_LEFT", true);
+  assert.deepEqual(actions.splice(0), ["next_tab"]);
+  evdevFallback = false;
+  await sm.pollButtons();
+  const realNowTab = Date.now;
+  let fakeNowTab = 5000;
+  Date.now = () => fakeNowTab;
+  pressed = ["DPAD_RIGHT"];
+  await sm.pollButtons();
+  fakeNowTab += 500;
+  await sm.pollButtons();
+  pressed = [];
+  await sm.pollButtons();
+  Date.now = realNowTab;
+  assert.deepEqual(actions.splice(0), ["next_tab"]);
 
   // B press-down holds until release; release returns from Details without dismissing overlay
   pressed = ["B"];

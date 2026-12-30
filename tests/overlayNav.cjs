@@ -66,14 +66,36 @@ session = nav.setSessionExplanation(session, 1, "word", exp);
 assert.deepEqual(session.explanations[nav.explanationKey(1, "word")], exp);
 
 session = nav.setSessionScrollTop(session, "compact", 42);
-session = nav.setSessionScrollTop(session, "details", 180);
+session = nav.setSessionScrollTop(session, "details", 180, "senses");
+session = nav.setSessionScrollTop(session, "details", 95, "kanji");
 session = nav.setSessionScrollTop(session, "compact", -10);
 assert.equal(session.compactScrollTop, 0);
-assert.equal(session.detailsScrollTop, 180);
+assert.equal(session.detailsScrollByTab.senses, 180);
+assert.equal(session.detailsScrollByTab.kanji, 95);
 
 session = nav.setSessionDetailsTab(session, "grammar");
 assert.equal(session.detailsTab, "grammar");
 assert.equal(nav.setSessionDetailsTab(session, "grammar"), session);
+
+// Switching words normalizes detailsTab and clears per-tab details scrolls.
+const kanjiWord = {
+  ...makeWord("漢", true, false),
+  lookup: {
+    query: "漢",
+    entries: [{ kanji: ["漢"], kana: [], senses: [{ glosses: ["kanji"], pos: [] }], id: 2 }],
+    kanji: [{ character: "漢", meanings: ["China"], on_readings: ["カン"], kun_readings: [] }],
+  },
+};
+const mixedSession = nav.createCaptureSession(9, "1", {
+  raw_text: "漢とあ",
+  words: [kanjiWord, makeWord("あ", true, false)],
+  image_path: "",
+  timestamp: "t",
+});
+const onKanji = nav.setSessionScrollTop(nav.setSessionDetailsTab(mixedSession, "kanji"), "details", 240, "kanji");
+const afterWordStep = nav.setSessionWord(onKanji, 1);
+assert.equal(afterWordStep.detailsTab, "senses");
+assert.deepEqual(afterWordStep.detailsScrollByTab, { senses: 0, grammar: 0, kanji: 0 });
 
 // replaceSessionResult keeps id/appId, increments resultRev, resets caches and detailsTab.
 const updatedResult = { raw_text: "学校へ行った", words: [makeWord("学校", true)], image_path: "", timestamp: "t2" };
@@ -87,7 +109,7 @@ assert.deepEqual(replaced.senseByWord, {});
 assert.deepEqual(replaced.savedKeys, []);
 assert.deepEqual(replaced.explanations, {});
 assert.equal(replaced.compactScrollTop, 0);
-assert.equal(replaced.detailsScrollTop, 0);
+assert.deepEqual(replaced.detailsScrollByTab, { senses: 0, grammar: 0, kanji: 0 });
 
 // Word stepping handles normal, wrap, negative index, empty, and all-skipped inputs.
 assert.equal(nav.stepWordIndex(words, 1, 1, false), 3);
@@ -102,5 +124,39 @@ assert.equal(nav.stepWordIndex(words, -7, -1, false), 1);
 assert.equal(nav.resolveBPressTarget(true, true), "details");
 assert.equal(nav.resolveBPressTarget(true, false), "overlay");
 assert.equal(nav.resolveBPressTarget(false, true), "overlay");
+
+// Details tab helpers handle availability, wrapping, normalization, and focus stepping.
+assert.deepEqual(
+  nav.getAvailableDetailsTabs({ hasGrammarOrSentence: false, hasParticles: false, hasKanji: false }),
+  ["senses"]
+);
+assert.deepEqual(
+  nav.getAvailableDetailsTabs({ hasGrammarOrSentence: false, hasParticles: true, hasKanji: false }),
+  ["senses", "grammar"]
+);
+assert.deepEqual(
+  nav.getAvailableDetailsTabs({ hasGrammarOrSentence: false, hasParticles: false, hasKanji: true }),
+  ["senses", "kanji"]
+);
+assert.deepEqual(
+  nav.getAvailableDetailsTabs({ hasGrammarOrSentence: true, hasParticles: false, hasKanji: true }),
+  ["senses", "grammar", "kanji"]
+);
+assert.equal(nav.stepDetailsTab([], "kanji", 1), "senses");
+assert.equal(nav.stepDetailsTab(["senses"], "senses", 1), "senses");
+assert.equal(nav.stepDetailsTab(["senses", "grammar"], "kanji", 1), "grammar");
+assert.equal(nav.stepDetailsTab(["senses", "grammar", "kanji"], "senses", -1), "kanji");
+assert.equal(nav.stepDetailsTab(["senses", "grammar", "kanji"], "kanji", 1), "senses");
+assert.equal(nav.normalizeDetailsTab([], "kanji"), "senses");
+assert.equal(nav.normalizeDetailsTab(["senses", "grammar"], "kanji"), "senses");
+assert.equal(nav.normalizeDetailsTab(["senses", "grammar"], "grammar"), "grammar");
+assert.equal(nav.stepFocusIndex(0, 3, -1), 2);
+assert.equal(nav.stepFocusIndex(2, 3, 1), 0);
+assert.equal(nav.stepFocusIndex(1, 0, 1), 0);
+assert.equal(nav.isRepeatableOverlayButton("DPAD_LEFT", false), true);
+assert.equal(nav.isRepeatableOverlayButton("DPAD_LEFT", true), false);
+assert.equal(nav.isRepeatableOverlayButton("DPAD_RIGHT", true), false);
+assert.equal(nav.isRepeatableOverlayButton("DPAD_UP", true), true);
+assert.equal(nav.isRepeatableOverlayButton("DPAD_DOWN", true), true);
 
 console.log("OverlayNav state tests passed.");
