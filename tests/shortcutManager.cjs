@@ -242,8 +242,9 @@ async function main() {
   assert.equal(sm.getState().visible, true);
   assert.deepEqual(actions.splice(0), ["back"]);
 
-  // Regression: immediate second cancel after exiting Details closes the overlay
-  // with no artificial 300 ms lockout window (fails on origin/main).
+  // Regression: immediate second B tap after exiting Details closes the overlay
+  // with no artificial 300 ms lockout window, while a bare duplicate ModalRoot
+  // onCancel from the first B release does not dismiss Compact.
   sm.setDetailsOpen(true);
   pressed = ["B"];
   await sm.pollButtons();
@@ -251,7 +252,10 @@ async function main() {
   await sm.pollButtons();
   assert.equal(sm.getState().detailsOpen, false);
   assert.equal(sm.getState().visible, true);
-  await sm.requestDismissAfterRelease();
+  pressed = ["B"];
+  await sm.pollButtons();
+  pressed = [];
+  await sm.pollButtons();
   assert.equal(sm.getState().visible, false);
   actions.splice(0);
 
@@ -562,6 +566,50 @@ async function main() {
   await sm.pollButtons();
   assert.equal(sm.getState().visible, false);
   assert.equal(sm.getState().historyCount, 2);
+
+  // Delayed synthetic ModalRoot onCancel right after B closes Details must NOT dismiss Compact.
+  const capGuard = sm.triggerCapture();
+  runCaptureDelay();
+  await capGuard;
+  sm.setDetailsOpen(true);
+  pressed = [];
+  await sm.pollButtons();
+  pressed = ["B"];
+  await sm.pollButtons();
+  pressed = [];
+  await sm.pollButtons();
+  assert.equal(sm.getState().detailsOpen, false);
+  assert.equal(sm.getState().visible, true);
+  await sm.requestDismissAfterRelease();
+  assert.equal(sm.getState().visible, true, "delayed onCancel after Details close must not dismiss Compact");
+
+  // A fresh deliberate B press immediately after closing Details must still dismiss Compact.
+  sm.handleModalCancelDown();
+  sm.handleModalCancelUp();
+  assert.equal(sm.getState().visible, false);
+
+  // Quick Access Menu open must pause overlay hidraw navigation and resync buttons on close.
+  const capQam = sm.triggerCapture();
+  runCaptureDelay();
+  await capQam;
+  actions.splice(0);
+  pressed = [];
+  await sm.pollButtons();
+  sm.setQuickAccessVisible(true);
+  pressed = ["A", "DPAD_UP"];
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), []);
+  assert.equal(sm.getState().visible, true);
+  sm.setQuickAccessVisible(false);
+  // First poll after closing QAM seeds prevButtons without firing held A/DPAD_UP.
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), []);
+  pressed = [];
+  await sm.pollButtons();
+  pressed = ["DPAD_RIGHT"];
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), ["next_word"]);
+  sm.dismiss();
 
   // Switching games clears prior game's history immediately even when the new capture fails.
   Router.MainRunningApp = { appid: 600 };

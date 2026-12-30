@@ -186,11 +186,15 @@ function runCli() {
     assert.deepEqual(badKeys, [], `Forbidden key(s) in defaults/config.json: ${badKeys.join(', ')}`);
   });
 
-  check('package.json and plugin.json versions match and repository is intact', () => {
+  check('package.json, plugin.json, and diagnostics PLUGIN_VERSION match and repository is intact', () => {
     const pkg = readJson('package.json');
     const plugin = readJson('plugin.json');
     assert.equal(pkg.version, plugin.version, `Version mismatch: package.json=${pkg.version}, plugin.json=${plugin.version}`);
     assert.ok(pkg.repository, 'package.json must keep its repository field for DeckyHub');
+    const diagSrc = readFileSync(path.join(root, 'src/utils/diagnostics.ts'), 'utf8');
+    const match = diagSrc.match(/export\s+const\s+PLUGIN_VERSION\s*=\s*["']([^"']+)["']/);
+    assert.ok(match, 'src/utils/diagnostics.ts must export PLUGIN_VERSION');
+    assert.equal(match[1], plugin.version, `Version mismatch: PLUGIN_VERSION=${match[1]}, plugin.json=${plugin.version}`);
   });
 
   check('no forbidden paths or leaked credentials in git-tracked files', () => {

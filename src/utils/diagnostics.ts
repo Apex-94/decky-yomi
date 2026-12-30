@@ -1,6 +1,8 @@
 import { call as deckyCall } from "@decky/api";
 import type { BackendRPC, BackendRoute } from "./rpc";
 
+export const PLUGIN_VERSION = "2.4.0";
+
 const session = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 let sequence = 0;
 let pending: string[] = [];
@@ -69,7 +71,7 @@ export function startDiagnostics() {
   window.addEventListener("error", onError);
   window.addEventListener("unhandledrejection", onRejection);
   window.addEventListener("pagehide", onPageHide);
-  trace("frontend.start", "version=2.3");
+  trace("frontend.start", `version=${PLUGIN_VERSION}`);
   timer = setInterval(() => { void flush(); }, 2000);
   void flush();
   return () => {

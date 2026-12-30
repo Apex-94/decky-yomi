@@ -2,7 +2,7 @@ import { flipOcrHint } from "../utils/ocrHints";
 import { surfaceReading } from "../utils/readings";
 import { FC, useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { findModuleChild, showModal, ModalRoot, Focusable, GamepadButton, findSP } from "@decky/ui";
-import { toaster } from "@decky/api";
+import { toaster, useQuickAccessVisible } from "@decky/api";
 import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { senseChoices, senseSaveKey, saveSenseChoice, type SenseChoice } from "../utils/vocabulary";
@@ -2105,12 +2105,18 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
 
 export const InGameOverlay: FC = () => {
   const [state, setState] = useState<OverlayState>(shortcutManager.getState());
+  const quickAccessVisible = useQuickAccessVisible();
 
   useEffect(() => {
     return shortcutManager.subscribe((newState) => {
       setState(newState);
     });
   }, []);
+
+  useEffect(() => {
+    shortcutManager.setQuickAccessVisible(Boolean(quickAccessVisible));
+    return () => shortcutManager.setQuickAccessVisible(false);
+  }, [quickAccessVisible]);
 
   // Inline rendering cannot transfer controller focus away from the game.
   useEffect(() => {

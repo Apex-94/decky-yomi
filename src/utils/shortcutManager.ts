@@ -113,6 +113,7 @@ type ActionListener = (action: OverlayAction) => void;
 class ShortcutManager {
   private static readonly AUTO_DISMISS_MS = 30000;
   private static readonly DETAILS_AUTO_DISMISS_MS = 120000;
+  private static readonly DETAILS_CANCEL_GUARD_MS = 400;
   private static readonly INTERACTION_THROTTLE_MS = 500;
 
   private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -127,11 +128,14 @@ class ShortcutManager {
   private prevButtons: Set<string> = new Set();
   private navRepeatState: { button: string; nextAt: number } | null = null;
   private bPressTarget: BPressTarget = null;
+  private detailsClosedAt = 0;
   private pendingYRelease = false;
   private hidrawActive = false;
   private releaseFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private settingsLoaded = false;
   private settingsVisible = false;
+  private quickAccessVisible = false;
+  private resyncButtonsAfterMenu = false;
   private inputRevision = 0;
   private waitForTriggerRelease = false;
   private evdevFallback = false;
@@ -288,6 +292,19 @@ class ShortcutManager {
       this.resetTriggerHold();
       // A capture started just before the menu opened must not take focus later.
       if (this.state.loading) this.dismiss();
+    }
+  }
+
+  public setQuickAccessVisible(visible: boolean): void {
+    if (this.quickAccessVisible === visible) return;
+    this.quickAccessVisible = visible;
+    this.bPressTarget = null;
+    this.navRepeatState = null;
+    this.pendingYRelease = false;
+    this.resetTriggerHold();
+    if (!visible) {
+      // Seed prevButtons on the first poll after QAM closes so held QAM inputs cannot leak in.
+      this.resyncButtonsAfterMenu = true;
     }
   }
 
@@ -471,6 +488,8 @@ class ShortcutManager {
   public setDetailsOpen(open: boolean): void {
     if (!open) {
       this.autoDismissPaused = false;
+    } else {
+      this.detailsClosedAt = 0;
     }
     if (this.state.detailsOpen !== open) {
       this.updateState({ detailsOpen: open });
@@ -487,6 +506,8 @@ class ShortcutManager {
       this.releaseFallbackTimer = null;
     }
     if (this.state.detailsOpen) {
+      // Guard against a delayed synthetic ModalRoot onCancel from the same B tap.
+      this.detailsClosedAt = Date.now();
       this.setDetailsOpen(false);
       this.emitAction("back");
     }
@@ -497,14 +518,15 @@ class ShortcutManager {
   }
 
   public handleModalCancelDown(): void {
-    if (!this.state.visible) return;
+    if (!this.state.visible || this.quickAccessVisible) return;
     if (this.bPressTarget === null) {
+      this.detailsClosedAt = 0;
       this.bPressTarget = resolveBPressTarget(this.state.detailsOpen, this.state.session !== null);
     }
   }
 
   public handleModalCancelUp(): void {
-    if (!this.state.visible) {
+    if (!this.state.visible || this.quickAccessVisible) {
       this.bPressTarget = null;
       return;
     }
@@ -528,6 +550,15 @@ class ShortcutManager {
 
   public async requestDismissAfterRelease(): Promise<void> {
     if (!this.state.visible || this.isBConsumed()) return;
+    if (
+      this.hidrawActive &&
+      this.bPressTarget === null &&
+      !this.state.detailsOpen &&
+      this.detailsClosedAt > 0 &&
+      Date.now() - this.detailsClosedAt < ShortcutManager.DETAILS_CANCEL_GUARD_MS
+    ) {
+      return;
+    }
     const captureId = this.captureId;
     if (!this.hidrawActive) {
       const target = this.bPressTarget;
@@ -575,6 +606,7 @@ class ShortcutManager {
     }
     this.autoDismissPaused = false;
     this.bPressTarget = null;
+    this.detailsClosedAt = 0;
     this.pendingYRelease = false;
     this.navRepeatState = null;
     this.updateState({
@@ -600,6 +632,7 @@ class ShortcutManager {
     // Ensure holding badge & region guide are hidden before taking screenshot
     this.hideRegionPreview();
     this.bPressTarget = null;
+    this.detailsClosedAt = 0;
     this.pendingYRelease = false;
     this.navRepeatState = null;
     const appId = String((Router as { MainRunningApp?: { appid?: unknown } })?.MainRunningApp?.appid ?? "");
@@ -678,7 +711,7 @@ class ShortcutManager {
   }
 
   public handleModalButton(button: string, repeat = false): void {
-    if (!this.modalMounted || !this.evdevFallback || !this.state.visible || this.state.loading) return;
+    if (!this.modalMounted || !this.evdevFallback || !this.state.visible || this.state.loading || this.quickAccessVisible) return;
     if (this.bPressTarget !== null || (repeat && !isRepeatableOverlayButton(button, this.state.detailsOpen))) return;
     if (button === "Y") {
       this.emitAction("recapture");
@@ -691,6 +724,7 @@ class ShortcutManager {
     if (!previous.has("B") && buttons.has("B")) {
       this.navRepeatState = null;
       if (this.bPressTarget === null) {
+        this.detailsClosedAt = 0;
         this.bPressTarget = resolveBPressTarget(this.state.detailsOpen, this.state.session !== null);
       }
       return true;
@@ -791,7 +825,7 @@ class ShortcutManager {
   }
 
   private async pollButtons(): Promise<void> {
-    if (this.settingsVisible) return;
+    if (this.settingsVisible || this.quickAccessVisible) return;
     if (!this.settingsLoaded) return this.refreshSettings();
     if (this.currentTrigger === "none" && !this.state.visible) return;
 
@@ -816,6 +850,11 @@ class ShortcutManager {
       this.evdevFallback = !!res.evdev_fallback;
 
       const buttons = new Set(res.buttons || []);
+      if (this.resyncButtonsAfterMenu) {
+        this.resyncButtonsAfterMenu = false;
+        this.prevButtons = buttons;
+        return;
+      }
 
       if (this.modalMounted && this.state.visible) {
         if (this.state.loading) {

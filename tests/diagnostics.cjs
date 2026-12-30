@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const ts = require("typescript");
 
+const pluginMeta = require("../plugin.json");
 const source = fs.readFileSync(require.resolve("../src/utils/diagnostics.ts"), "utf8");
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
@@ -77,6 +78,7 @@ async function main() {
   assert.equal(parsed.some((e) => e.detail.includes("steamloopback.host")), false);
   assert.equal(parsed.some((e) => e.detail.includes("Script error.")), false);
   assert.equal(parsed.some((e) => e.event === "window.unhandledrejection" && e.detail.includes("own rejection")), true);
+  assert.equal(parsed.some((e) => e.event === "frontend.start" && e.detail === `version=${pluginMeta.version}`), true);
   assert.equal(parsed.some((e) => e.event === "window.error" && e.detail.includes("own error")), true);
   console.log("Diagnostics origin filtering tests passed.");
 }

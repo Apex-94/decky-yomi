@@ -995,7 +995,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
                       width: "100%",
                       padding: "4px 0",
                     }}
-                    flow-children="horizontal"
+                    flow-children="row"
                   >
                     <div style={{ flex: 1, minWidth: 0, fontSize: "12px", overflow: "hidden", textOverflow: "ellipsis" }}>
                       <strong>#{idx + 1}</strong> {dict.label}
