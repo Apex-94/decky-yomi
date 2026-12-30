@@ -418,16 +418,21 @@ const OverlayResultsCard: FC = () => {
   const historySwipeRef = useRef<{ x: number; y: number } | null>(null);
   const touchPointersRef = useRef<Set<number>>(new Set());
   const dragGuardRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
+  const saveTouchActivatedRef = useRef(0);
   const explainSeqRef = useRef(0);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const sentenceStripRef = useRef<HTMLDivElement | null>(null);
   const detailsBodyRef = useRef<HTMLDivElement | null>(null);
   const chipRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const detailSenseRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const explainWordBtnRef = useRef<HTMLButtonElement | null>(null);
+  const explainSentenceBtnRef = useRef<HTMLButtonElement | null>(null);
+  const particleBtnRefs = useRef<Record<number, HTMLButtonElement | null>>({});
   const restoringScrollRef = useRef(false);
   const prevScrollKeyRef = useRef("");
   const prevWordScrollRef = useRef<{ key: string; idx: number }>({ key: "", idx: -1 });
   const prevSenseScrollRef = useRef<{ key: string; idx: number }>({ key: "", idx: -1 });
+  const prevGrammarFocusScrollRef = useRef<{ key: string; idx: number }>({ key: "", idx: -1 });
   const scrollTargetRef = useRef<{ compact: number; details: number }>({ compact: 0, details: 0 });
   const saveScopeRef = useRef("");
 
@@ -509,7 +514,8 @@ const OverlayResultsCard: FC = () => {
     compact: session?.compactScrollTop ?? 0,
     details: session?.detailsScrollByTab[activeTab] ?? 0,
   };
-  const grammarScope = `${sessionId}:${resultRev}:${selectedWordIdx}`;
+  const wordSenseScope = saveKey || "none";
+  const grammarScope = `${sessionId}:${resultRev}:${selectedWordIdx}:${wordSenseScope}`;
   const grammarActions: Array<
     | { kind: "explain"; mode: ExplainMode }
     | { kind: "particle"; wordIdx: number }
@@ -554,15 +560,20 @@ const OverlayResultsCard: FC = () => {
     setCompactScrollCue((prev) => (prev.above === above && prev.below === below ? prev : { above, below }));
   }, []);
 
-  const handleExplanationReady = useCallback(() => {
-    requestAnimationFrame(() => {
-      const el = detailsBodyRef.current;
-      if (el) {
-        el.scrollTop = el.scrollHeight;
-        updateDetailsScrollCue();
+  const handleExplanationReady = useCallback(
+    (explanationEl: HTMLElement | null) => {
+      const container = detailsBodyRef.current;
+      if (!container) return;
+      if (explanationEl) {
+        const containerRect = container.getBoundingClientRect();
+        const itemRect = explanationEl.getBoundingClientRect();
+        const itemTop = itemRect.top - containerRect.top + container.scrollTop;
+        container.scrollTop = Math.max(0, itemTop - 10);
       }
-    });
-  }, [updateDetailsScrollCue]);
+      updateDetailsScrollCue();
+    },
+    [updateDetailsScrollCue]
+  );
 
   const scrollDetailsBy = useCallback(
     (delta: number) => {
@@ -623,6 +634,10 @@ const OverlayResultsCard: FC = () => {
         updateDetailsScrollCue();
         return;
       }
+      if (prev.key === viewKey && prev.idx === effectiveChoiceIdx) {
+        updateDetailsScrollCue();
+        return;
+      }
       scrollItemIntoContainer(detailsBodyRef.current, detailSenseRefs.current[activeGroupedIdx], 6);
       updateDetailsScrollCue();
     } else {
@@ -630,7 +645,43 @@ const OverlayResultsCard: FC = () => {
       prevSenseScrollRef.current = { key: "", idx: -1 };
       if (state.detailsOpen) updateDetailsScrollCue();
     }
-  }, [sessionId, resultRev, selectedWordIdx, state.detailsOpen, activeTab, effectiveChoiceIdx, activeGroupedIdx, expandedGroupsState, updateDetailsScrollCue]);
+  }, [sessionId, resultRev, selectedWordIdx, state.detailsOpen, activeTab, effectiveChoiceIdx, activeGroupedIdx, updateDetailsScrollCue]);
+
+  // Manual group expand/collapse only refreshes scroll cues — never snaps back to the active sense.
+  useLayoutEffect(() => {
+    if (state.detailsOpen && activeTab === "senses") {
+      updateDetailsScrollCue();
+    }
+  }, [expandedGroupsState, state.detailsOpen, activeTab, updateDetailsScrollCue]);
+
+  // Keep focused Grammar & AI controls visible inside detailsBodyRef during D-pad stepping.
+  useLayoutEffect(() => {
+    if (state.detailsOpen && activeTab === "grammar") {
+      const viewKey = `${sessionId}:${resultRev}:${selectedWordIdx}:grammar`;
+      const prev = prevGrammarFocusScrollRef.current;
+      prevGrammarFocusScrollRef.current = { key: viewKey, idx: safeGrammarFocus };
+      if (prev.key !== viewKey && scrollTargetRef.current.details > 0) {
+        updateDetailsScrollCue();
+        return;
+      }
+      if (prev.key === viewKey && prev.idx === safeGrammarFocus) {
+        return;
+      }
+      const item = navContextRef.current.grammarActions[safeGrammarFocus];
+      const targetEl =
+        item?.kind === "explain"
+          ? item.mode === "word"
+            ? explainWordBtnRef.current
+            : explainSentenceBtnRef.current
+          : item?.kind === "particle"
+          ? particleBtnRefs.current[item.wordIdx] ?? null
+          : null;
+      scrollItemIntoContainer(detailsBodyRef.current, targetEl, 10);
+      updateDetailsScrollCue();
+    } else {
+      prevGrammarFocusScrollRef.current = { key: "", idx: -1 };
+    }
+  }, [sessionId, resultRev, selectedWordIdx, state.detailsOpen, activeTab, safeGrammarFocus, updateDetailsScrollCue]);
 
   useEffect(() => {
     if (!state.detailsOpen) return;
@@ -878,8 +929,9 @@ const OverlayResultsCard: FC = () => {
       : null;
   const isTouchMode = state.inputMode === "touch";
   const saveDemoted = !isTouchMode && state.detailsOpen && activeTab === "grammar" && focusedGrammarItem !== undefined;
+  const wordActionsScope = `${detailsScope}:${state.detailsOpen ? "d" : "c"}`;
   const wordActionsOpen =
-    wordActionsState && wordActionsState.scope === detailsScope ? wordActionsState.wordIdx : null;
+    wordActionsState && wordActionsState.scope === wordActionsScope ? wordActionsState.wordIdx : null;
 
   const dragGuardHandlers = {
     onPointerDown: (e: React.PointerEvent) => {
@@ -900,6 +952,96 @@ const OverlayResultsCard: FC = () => {
     dragGuardRef.current = null;
     return moved;
   };
+  // Activate Save on touch pointerup while the exact button is still mounted, so switching
+  // from controller to touch mode never unmounts the button before its synthesized click fires.
+  const makeSaveTapProps = (disabled: boolean) => ({
+    onPointerDown: (e: React.PointerEvent) => {
+      dragGuardRef.current = { x: e.clientX, y: e.clientY, moved: false };
+    },
+    onPointerMove: (e: React.PointerEvent) => {
+      const g = dragGuardRef.current;
+      if (g && !g.moved && exceedsTapThreshold(g.x, g.y, e.clientX, e.clientY)) {
+        g.moved = true;
+      }
+    },
+    onPointerUp: (e: React.PointerEvent) => {
+      if (disabled || e.pointerType !== "touch") return;
+      if (wasDragged()) return;
+      saveTouchActivatedRef.current = Date.now();
+      void handleSaveCurrentChoice(selectedChoice, selectedWordIdx);
+    },
+    onPointerCancel: () => {
+      dragGuardRef.current = null;
+    },
+    onClick: () => {
+      if (disabled) return;
+      if (isDuplicateSyntheticClick(saveTouchActivatedRef.current, Date.now())) return;
+      if (wasDragged()) return;
+      void handleSaveCurrentChoice(selectedChoice, selectedWordIdx);
+    },
+  });
+  const renderWordActionsMenu = () =>
+    wordActionsOpen !== null && words[wordActionsOpen] ? (
+      <div
+        role="menu"
+        aria-label="Word actions"
+        style={{
+          marginTop: "6px",
+          display: "flex",
+          alignItems: "center",
+          gap: "6px",
+          flexWrap: "wrap",
+          background: "rgba(24, 32, 46, 0.96)",
+          border: "1px solid rgba(121, 192, 255, 0.45)",
+          borderRadius: "8px",
+          padding: "6px 8px",
+        }}
+      >
+        <span style={{ fontSize: "12px", fontWeight: 700, color: "#79c0ff", marginRight: "4px" }}>
+          {words[wordActionsOpen].word.surface}
+        </span>
+        <button
+          type="button"
+          onClick={() => {
+            setWordActionsState(null);
+            shortcutManager.openWordDetailsTab(wordActionsOpen, "senses");
+          }}
+          style={{ minHeight: isTouchMode ? "40px" : "30px", padding: "4px 10px", borderRadius: "6px", background: "rgba(88, 166, 255, 0.18)", border: "1px solid rgba(121, 192, 255, 0.4)", color: "#fff", fontSize: "12px", cursor: "pointer" }}
+        >
+          Details
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setWordActionsState(null);
+            shortcutManager.openWordDetailsTab(wordActionsOpen, "grammar");
+          }}
+          style={{ minHeight: isTouchMode ? "40px" : "30px", padding: "4px 10px", borderRadius: "6px", background: "rgba(163, 113, 247, 0.2)", border: "1px solid rgba(210, 168, 255, 0.4)", color: "#d2a8ff", fontSize: "12px", cursor: "pointer" }}
+        >
+          Grammar & AI
+        </button>
+        {collectKanji(words[wordActionsOpen]).length > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              setWordActionsState(null);
+              shortcutManager.openWordDetailsTab(wordActionsOpen, "kanji");
+            }}
+            style={{ minHeight: isTouchMode ? "40px" : "30px", padding: "4px 10px", borderRadius: "6px", background: "rgba(255, 255, 255, 0.1)", border: "1px solid rgba(255, 255, 255, 0.22)", color: "#fff", fontSize: "12px", cursor: "pointer" }}
+          >
+            Kanji
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => setWordActionsState(null)}
+          aria-label="Close word actions"
+          style={{ marginLeft: "auto", minHeight: isTouchMode ? "40px" : "30px", minWidth: isTouchMode ? "40px" : "30px", borderRadius: "6px", background: "rgba(255, 255, 255, 0.08)", border: "none", color: "#fff", cursor: "pointer" }}
+        >
+          ✕
+        </button>
+      </div>
+    ) : null;
 
   return (
     <div
@@ -1223,7 +1365,7 @@ const OverlayResultsCard: FC = () => {
                 softHints={state.result.soft_hints ?? []}
                 selectedWordIdx={selectedWordIdx}
                 onSelectWord={handleWordTap}
-                onLongPressWord={(idx) => setWordActionsState({ scope: detailsScope, wordIdx: idx })}
+                onLongPressWord={(idx) => setWordActionsState({ scope: wordActionsScope, wordIdx: idx })}
                 chipRefs={chipRefs}
                 containerRef={sentenceStripRef}
                 onScroll={(scrollTop) => {
@@ -1236,67 +1378,7 @@ const OverlayResultsCard: FC = () => {
                 interactive
                 touchMode={isTouchMode}
               />
-              {wordActionsOpen !== null && words[wordActionsOpen] && (
-                <div
-                  role="menu"
-                  aria-label="Word actions"
-                  style={{
-                    marginTop: "6px",
-                    display: "flex",
-                    alignItems: "center",
-                    gap: "6px",
-                    flexWrap: "wrap",
-                    background: "rgba(24, 32, 46, 0.96)",
-                    border: "1px solid rgba(121, 192, 255, 0.45)",
-                    borderRadius: "8px",
-                    padding: "6px 8px",
-                  }}
-                >
-                  <span style={{ fontSize: "12px", fontWeight: 700, color: "#79c0ff", marginRight: "4px" }}>
-                    {words[wordActionsOpen].word.surface}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setWordActionsState(null);
-                      shortcutManager.openWordDetailsTab(wordActionsOpen, "senses");
-                    }}
-                    style={{ minHeight: isTouchMode ? "40px" : "30px", padding: "4px 10px", borderRadius: "6px", background: "rgba(88, 166, 255, 0.18)", border: "1px solid rgba(121, 192, 255, 0.4)", color: "#fff", fontSize: "12px", cursor: "pointer" }}
-                  >
-                    Details
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setWordActionsState(null);
-                      shortcutManager.openWordDetailsTab(wordActionsOpen, "grammar");
-                    }}
-                    style={{ minHeight: isTouchMode ? "40px" : "30px", padding: "4px 10px", borderRadius: "6px", background: "rgba(163, 113, 247, 0.2)", border: "1px solid rgba(210, 168, 255, 0.4)", color: "#d2a8ff", fontSize: "12px", cursor: "pointer" }}
-                  >
-                    Grammar & AI
-                  </button>
-                  {collectKanji(words[wordActionsOpen]).length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setWordActionsState(null);
-                        shortcutManager.openWordDetailsTab(wordActionsOpen, "kanji");
-                      }}
-                      style={{ minHeight: isTouchMode ? "40px" : "30px", padding: "4px 10px", borderRadius: "6px", background: "rgba(255, 255, 255, 0.1)", border: "1px solid rgba(255, 255, 255, 0.22)", color: "#fff", fontSize: "12px", cursor: "pointer" }}
-                    >
-                      Kanji
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setWordActionsState(null)}
-                    aria-label="Close word actions"
-                    style={{ marginLeft: "auto", minHeight: isTouchMode ? "40px" : "30px", minWidth: isTouchMode ? "40px" : "30px", borderRadius: "6px", background: "rgba(255, 255, 255, 0.08)", border: "none", color: "#fff", cursor: "pointer" }}
-                  >
-                    ✕
-                  </button>
-                </div>
-              )}
+              {renderWordActionsMenu()}
               {compactScrollCue.below && (
                 <div style={{ textAlign: "center", fontSize: "10px", color: "#79c0ff", opacity: 0.85, marginTop: "2px", lineHeight: 1 }}>
                   ▼ More words below
@@ -1443,7 +1525,7 @@ const OverlayResultsCard: FC = () => {
                         )}
                         <button
                           disabled={savingWord || isSaved}
-                          onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
+                          {...makeSaveTapProps(savingWord || isSaved)}
                           style={{
                             display: "inline-flex",
                             alignItems: "center",
@@ -1508,13 +1590,14 @@ const OverlayResultsCard: FC = () => {
                       selectedWordIdx={selectedWordIdx}
                       previewWordIdx={previewWordIdx}
                       onSelectWord={handleWordTap}
-                      onLongPressWord={(idx) => setWordActionsState({ scope: detailsScope, wordIdx: idx })}
+                      onLongPressWord={(idx) => setWordActionsState({ scope: wordActionsScope, wordIdx: idx })}
                       chipRefs={chipRefs}
                       maxHeight="160px"
                       interactive={false}
                       allowClickWhenInactive
                       touchMode={isTouchMode}
                     />
+                    {renderWordActionsMenu()}
                   </div>
                 ) : (() => {
                   const centerIdx = previewWordIdx ?? selectedWordIdx;
@@ -1754,11 +1837,7 @@ const OverlayResultsCard: FC = () => {
                 {selectedChoice && (
                   <button
                     disabled={savingWord || isSaved}
-                    {...dragGuardHandlers}
-                    onClick={() => {
-                      if (wasDragged()) return;
-                      void handleSaveCurrentChoice(selectedChoice, selectedWordIdx);
-                    }}
+                    {...makeSaveTapProps(savingWord || isSaved)}
                     style={{
                       display: "inline-flex",
                       alignItems: "center",
@@ -2169,14 +2248,24 @@ const OverlayResultsCard: FC = () => {
                   glosses={selectedChoice?.sense.glosses}
                   variant="overlay"
                   cacheScopeKey={grammarScope}
-                  cachedWord={session?.explanations[explanationKey(selectedWordIdx, "word")]}
+                  priorHistory={session?.priorDialogue ?? []}
+                  cachedWord={session?.explanations[explanationKey(selectedWordIdx, "word", wordSenseScope)]}
                   cachedSentence={session?.explanations[explanationKey(selectedWordIdx, "sentence")]}
                   focusedAction={focusedExplainAction}
                   touchMode={isTouchMode}
+                  explainWordButtonRef={explainWordBtnRef}
+                  explainSentenceButtonRef={explainSentenceBtnRef}
                   explainTrigger={activeExplainTrigger}
                   onExplainTriggerConsumed={handleExplainTriggerConsumed}
                   onCacheExplanation={(mode, response) =>
-                    shortcutManager.cacheExplanation(sessionId, resultRev, selectedWordIdx, mode, response)
+                    shortcutManager.cacheExplanation(
+                      sessionId,
+                      resultRev,
+                      selectedWordIdx,
+                      mode,
+                      response,
+                      mode === "word" ? wordSenseScope : undefined
+                    )
                   }
                   onExplanationReady={handleExplanationReady}
                   onInteraction={() => shortcutManager.resetAutoDismiss()}
@@ -2199,6 +2288,9 @@ const OverlayResultsCard: FC = () => {
                       return (
                         <button
                           key={pIdx}
+                          ref={(el) => {
+                            particleBtnRefs.current[pIdx] = el;
+                          }}
                           type="button"
                           aria-pressed={isActiveParticle}
                           title={pw.grammar?.summary}
@@ -2292,11 +2384,7 @@ const OverlayResultsCard: FC = () => {
                 <button
                   type="button"
                   disabled={savingWord || isSaved}
-                  {...dragGuardHandlers}
-                  onClick={() => {
-                    if (wasDragged()) return;
-                    void handleSaveCurrentChoice(selectedChoice, selectedWordIdx);
-                  }}
+                  {...makeSaveTapProps(savingWord || isSaved)}
                   style={{
                     flexShrink: 0,
                     width: "100%",

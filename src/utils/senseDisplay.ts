@@ -334,21 +334,21 @@ export function truncatePreviewText(text: string, maxChars = 42): string {
 }
 
 const COMPACT_POS_RULES: Array<[RegExp, string]> = [
-  [/godan verb|ichidan verb|suru verb|kuru verb|verb|動詞/i, "Verb"],
   [/auxiliary verb|助動詞/i, "Aux verb"],
-  [/adjectival nouns|na-adjective|形状詞|形容動詞/i, "Na-adj"],
-  [/adjective \(keiyoushi\)|i-adjective|adjective|形容詞/i, "Adjective"],
-  [/pronoun|代名詞/i, "Pronoun"],
+  [/\badverb\b|副詞/i, "Adverb"],
+  [/adjectival nouns?|na-adjective|形状詞|形容動詞/i, "Na-adj"],
+  [/adjective \(keiyoushi\)|i-adjective|\badjective\b|形容詞/i, "Adjective"],
+  [/interjection|expressions? \(phrases|感動詞/i, "Expression"],
+  [/\bpronoun\b|代名詞/i, "Pronoun"],
   [/proper noun|固有名詞/i, "Proper noun"],
-  [/noun|futsuumeishi|名詞/i, "Noun"],
-  [/adverb|副詞/i, "Adverb"],
-  [/particle|助詞/i, "Particle"],
-  [/conjunction|接続詞/i, "Conjunction"],
-  [/interjection|expressions \(phrases|感動詞/i, "Expression"],
-  [/prefix|接頭辞/i, "Prefix"],
-  [/suffix|接尾辞/i, "Suffix"],
-  [/counter|助数詞/i, "Counter"],
-  [/numeric|数詞/i, "Number"],
+  [/\bnoun\b|futsuumeishi|名詞/i, "Noun"],
+  [/godan verb|ichidan verb|suru verb|kuru verb|\bverb\b|動詞/i, "Verb"],
+  [/\bparticle\b|助詞/i, "Particle"],
+  [/\bconjunction\b|接続詞/i, "Conjunction"],
+  [/\bprefix\b|接頭辞/i, "Prefix"],
+  [/\bsuffix\b|接尾辞/i, "Suffix"],
+  [/\bcounter\b|助数詞/i, "Counter"],
+  [/\bnumeric\b|\bnumber\b|数詞/i, "Number"],
 ];
 
 export function formatCompactPos(posTags: string[], fallbackPos = ""): string {

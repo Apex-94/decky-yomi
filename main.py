@@ -2599,6 +2599,9 @@ class Plugin:
         The main entry point called from the frontend.
         Captures screen → OCR → segments → looks up every word.
         """
+        if app_id and getattr(self, "_dialogue_history_app_id", None) != app_id:
+            self.dialogue_history = []
+            self._dialogue_history_app_id = app_id
         auto = region is None and self._ocr_mode() == "auto"
         cache = self._get_roi_cache() if auto and app_id and self.config.get("enable_roi_cache") else None
         cached = cache.get_roi(app_id) if cache else None
@@ -2787,13 +2790,17 @@ class Plugin:
         glosses: list | None = None,
         grammar: dict | None = None,
         mode: str = "word",
+        history: list | None = None,
     ) -> dict:
         """Explain grammar & nuance in context via configured AI endpoint or deterministic notes."""
         global slm_explainer
         if slm_explainer is None:
             slm_explainer = LocalSlmExplainer()
         endpoint = self.config.get("ai_slm_endpoint", "")
-        history = [h for h in getattr(self, "dialogue_history", []) if h != sentence][-4:]
+        if history is not None:
+            prior_history = [str(h) for h in history if h and str(h) != sentence][-4:]
+        else:
+            prior_history = [h for h in getattr(self, "dialogue_history", []) if h != sentence][-4:]
         try:
             return await asyncio.to_thread(
                 slm_explainer.explain,
@@ -2807,7 +2814,7 @@ class Plugin:
                 self.config.get("ai_slm_model", ""),
                 25.0 if mode == "sentence" else 12.0,
                 self._get_api_key(),
-                history,
+                prior_history,
                 mode,
             )
         except ValueError as e:

@@ -247,13 +247,14 @@ class ShortcutManager {
     resultRev: number,
     wordIdx: number,
     mode: ExplainMode,
-    response: ExplainResponse
+    response: ExplainResponse,
+    senseKey?: string
   ): boolean {
     const active = activeCaptureSession(this.history);
     if (!active || active.id !== sessionId || active.resultRev !== resultRev) return false;
     const nextHistory = updateActiveHistorySession(this.history, (cur) =>
       cur.id === sessionId && cur.resultRev === resultRev
-        ? setSessionExplanation(cur, wordIdx, mode, response)
+        ? setSessionExplanation(cur, wordIdx, mode, response, senseKey)
         : cur
     );
     if (nextHistory === this.history) return false;

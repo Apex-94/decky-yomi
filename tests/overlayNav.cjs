@@ -58,12 +58,16 @@ session = nav.addSessionSavedKey(session, "1/-1/0/2");
 assert.equal(nav.addSessionSavedKey(session, "1/-1/0/2"), session);
 assert.deepEqual(session.savedKeys, ["1/-1/0/2"]);
 
-// Non-error explanations cache; error responses are never cached.
+// Non-error explanations cache; error responses are never cached; word explanations are sense-scoped.
 const exp = { explained: true, text: "テスト", source: "slm" };
+const exp2 = { explained: true, text: "別意味", source: "slm" };
 const errExp = { explained: false, text: "", source: "error", error: "timeout" };
-assert.equal(nav.setSessionExplanation(session, 1, "word", errExp), session);
-session = nav.setSessionExplanation(session, 1, "word", exp);
-assert.deepEqual(session.explanations[nav.explanationKey(1, "word")], exp);
+assert.equal(nav.setSessionExplanation(session, 1, "word", errExp, "1/-1/0/0"), session);
+session = nav.setSessionExplanation(session, 1, "word", exp, "1/-1/0/0");
+session = nav.setSessionExplanation(session, 1, "word", exp2, "1/-1/0/1");
+assert.deepEqual(session.explanations[nav.explanationKey(1, "word", "1/-1/0/0")], exp);
+assert.deepEqual(session.explanations[nav.explanationKey(1, "word", "1/-1/0/1")], exp2);
+assert.equal(nav.explanationKey(1, "sentence", "1/-1/0/0"), "1:sentence");
 
 session = nav.setSessionScrollTop(session, "compact", 42);
 session = nav.setSessionScrollTop(session, "details", 180, "senses");
@@ -178,6 +182,15 @@ for (let i = 1; i <= 7; i++) {
 assert.equal(hist.sessions.length, nav.MAX_CAPTURE_HISTORY);
 assert.deepEqual(hist.sessions.map(s => s.id), [3, 4, 5, 6, 7]);
 assert.equal(hist.index, 4);
+// Each session snapshots only preceding dialogue from the same game (no future lines).
+let priorCheck = nav.emptyCaptureHistory();
+priorCheck = nav.pushCaptureSession(priorCheck, nav.createCaptureSession(1, "42", { raw_text: "s1", words: [], image_path: "", timestamp: "t1" }));
+assert.deepEqual(priorCheck.sessions[0].priorDialogue, []);
+priorCheck = nav.pushCaptureSession(priorCheck, nav.createCaptureSession(2, "42", { raw_text: "s2", words: [], image_path: "", timestamp: "t2" }));
+assert.deepEqual(priorCheck.sessions[1].priorDialogue, ["s1"]);
+assert.deepEqual(hist.sessions[0].priorDialogue, ["s1", "s2"]);
+assert.deepEqual(hist.sessions[1].priorDialogue, ["s1", "s2", "s3"]);
+assert.deepEqual(hist.sessions[4].priorDialogue, ["s3", "s4", "s5", "s6"]);
 assert.equal(nav.stepCaptureHistory(hist, 1), hist);
 const prevHist = nav.stepCaptureHistory(hist, -1);
 assert.equal(prevHist.index, 3);

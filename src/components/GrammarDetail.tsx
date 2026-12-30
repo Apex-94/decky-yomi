@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, FC } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, FC, type MutableRefObject } from "react";
 import { call } from "../utils/diagnostics";
 import { surfaceReading } from "../utils/readings";
 import type { ExplainResponse } from "../utils/rpc";
@@ -12,14 +12,17 @@ interface GrammarDetailProps {
   glosses?: string[];
   variant?: "overlay" | "panel";
   cacheScopeKey?: string;
+  priorHistory?: string[];
   cachedWord?: ExplainResponse;
   cachedSentence?: ExplainResponse;
   focusedAction?: "word" | "sentence" | null;
   touchMode?: boolean;
+  explainWordButtonRef?: MutableRefObject<HTMLButtonElement | null>;
+  explainSentenceButtonRef?: MutableRefObject<HTMLButtonElement | null>;
   explainTrigger?: { seq: number; scope: string; mode: "word" | "sentence" } | null;
   onExplainTriggerConsumed?: (seq: number) => void;
   onCacheExplanation?: (mode: "word" | "sentence", response: ExplainResponse) => void;
-  onExplanationReady?: () => void;
+  onExplanationReady?: (el: HTMLElement | null) => void;
   onInteraction?: () => void;
   onBusyChange?: (busy: boolean) => void;
 }
@@ -31,10 +34,13 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
   glosses,
   variant = "overlay",
   cacheScopeKey,
+  priorHistory,
   cachedWord,
   cachedSentence,
   focusedAction = null,
   touchMode = false,
+  explainWordButtonRef,
+  explainSentenceButtonRef,
   explainTrigger = null,
   onExplainTriggerConsumed,
   onCacheExplanation,
@@ -43,6 +49,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
   onBusyChange,
 }) => {
   const [explainingState, setExplainingState] = useState<{
+    seq: number;
     scope: string;
     mode: "word" | "sentence";
   } | null>(null);
@@ -58,12 +65,20 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
   const lastTriggerSeqRef = useRef(0);
+  const explanationElRef = useRef<HTMLDivElement | null>(null);
+  const pendingRevealRef = useRef(false);
   const handleExplainRef = useRef<(mode: "word" | "sentence") => Promise<void>>(async () => {});
   const scopeKey =
     cacheScopeKey ??
     `${sentence}\u0000${wordResult.word.surface}\u0000${wordResult.grammar?.summary ?? ""}`;
   const activeScopeRef = useRef(scopeKey);
   const prevScopeRef = useRef(scopeKey);
+
+  // Clear pending spinner synchronously when scope changes so returning to a word
+  // before or after an invalidated request settles never leaves buttons disabled.
+  if (explainingState !== null && explainingState.scope !== scopeKey) {
+    setExplainingState(null);
+  }
 
   useEffect(() => {
     onBusyChangeRef.current = onBusyChange;
@@ -124,7 +139,8 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
     const reqScope = scopeKey;
     onInteraction?.();
     onBusyChangeRef.current?.(true);
-    setExplainingState({ scope: reqScope, mode });
+    pendingRevealRef.current = true;
+    setExplainingState({ seq, scope: reqScope, mode });
     setExplanationMode(mode);
     setLocalResult(null);
     try {
@@ -136,7 +152,8 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
         resolvedHeadword,
         resolvedGlosses,
         grammar,
-        mode
+        mode,
+        priorHistory
       );
       if (
         !mountedRef.current ||
@@ -150,7 +167,6 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
       } else {
         setLocalResult({ scope: reqScope, mode, response: res });
       }
-      onExplanationReady?.();
     } catch (e) {
       if (
         !mountedRef.current ||
@@ -170,17 +186,25 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
         },
       });
     } finally {
+      if (mountedRef.current) {
+        setExplainingState((prev) => (prev && prev.seq === seq ? null : prev));
+      }
       if (
         mountedRef.current &&
         seq === requestSeqRef.current &&
         activeScopeRef.current === reqScope
       ) {
-        setExplainingState((prev) => (prev && prev.scope === reqScope ? null : prev));
         onBusyChangeRef.current?.(false);
         onInteraction?.();
       }
     }
   };
+
+  useLayoutEffect(() => {
+    if (!pendingRevealRef.current || !explanation) return;
+    pendingRevealRef.current = false;
+    onExplanationReady?.(explanationElRef.current);
+  }, [explanation, onExplanationReady]);
 
   useEffect(() => {
     handleExplainRef.current = handleExplain;
@@ -239,6 +263,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
         </div>
         <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
           <button
+            ref={explainWordButtonRef}
             type="button"
             disabled={activeExplainingMode !== null}
             aria-current={focusedAction === "word" ? "true" : undefined}
@@ -279,6 +304,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
             <span>{activeExplainingMode === "word" ? "Thinking..." : "Explain Word"}</span>
           </button>
           <button
+            ref={explainSentenceButtonRef}
             type="button"
             disabled={activeExplainingMode !== null || !sentence}
             aria-current={focusedAction === "sentence" ? "true" : undefined}
@@ -364,6 +390,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
 
       {explanation && (
         <div
+          ref={explanationElRef}
           style={{
             marginTop: "6px",
             padding: "8px 10px",

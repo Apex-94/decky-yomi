@@ -13,6 +13,7 @@ export interface CaptureSession {
   resultRev: number;
   appId: string;
   result: AnalysisResult;
+  priorDialogue: string[];
   wordIdx: number;
   senseByWord: Record<number, number>;
   savedKeys: string[];
@@ -61,20 +62,29 @@ export function firstDefinedWordIndex(words: WordResult[]): number {
   return idx >= 0 ? idx : 0;
 }
 
-export function explanationKey(wordIdx: number, mode: ExplainMode): string {
+export function explanationKey(
+  wordIdx: number,
+  mode: ExplainMode,
+  senseKey?: string
+): string {
+  if (mode === "word" && senseKey) {
+    return `${wordIdx}:word:${senseKey}`;
+  }
   return `${wordIdx}:${mode}`;
 }
 
 export function createCaptureSession(
   id: number,
   appId: string,
-  result: AnalysisResult
+  result: AnalysisResult,
+  priorDialogue: string[] = []
 ): CaptureSession {
   return {
     id,
     resultRev: 0,
     appId,
     result,
+    priorDialogue: priorDialogue.slice(-4),
     wordIdx: firstDefinedWordIndex(result.words ?? []),
     senseByWord: {},
     savedKeys: [],
@@ -154,12 +164,13 @@ export function setSessionExplanation(
   session: CaptureSession,
   wordIdx: number,
   mode: ExplainMode,
-  response: ExplainResponse
+  response: ExplainResponse,
+  senseKey?: string
 ): CaptureSession {
   if (response.source === "error") return session;
   const len = session.result.words?.length ?? 0;
   if (len === 0 || wordIdx < 0 || wordIdx >= len) return session;
-  const key = explanationKey(wordIdx, mode);
+  const key = explanationKey(wordIdx, mode, senseKey);
   return {
     ...session,
     explanations: { ...session.explanations, [key]: response },
@@ -306,7 +317,15 @@ export function pushCaptureSession(
   maxLen: number = MAX_CAPTURE_HISTORY
 ): CaptureHistoryState {
   const base = clearHistoryIfDifferentApp(history, session.appId).sessions;
-  const combined = [...base, session];
+  const priorDialogue = base
+    .map((s) => s.result.raw_text)
+    .filter((text) => text && text !== session.result.raw_text)
+    .slice(-4);
+  const stampedSession: CaptureSession = {
+    ...session,
+    priorDialogue,
+  };
+  const combined = [...base, stampedSession];
   const trimmed =
     combined.length > maxLen ? combined.slice(combined.length - maxLen) : combined;
   return { sessions: trimmed, index: trimmed.length - 1 };

@@ -413,6 +413,50 @@ class LocalAITests(unittest.TestCase):
         english_only = [make_box("START", 100, 30, 0.9), make_box("OPTIONS", 150, 30, 0.9)]
         self.assertEqual(len(self.plugin._filter_background_noise(english_only)), 2)
 
+    def test_explain_grammar_ai_uses_explicit_prior_history_without_future_leak(self):
+        captured_histories = []
+
+        class StubExplainer:
+            def explain(
+                self,
+                sentence,
+                surface,
+                reading="",
+                headword="",
+                glosses=None,
+                grammar=None,
+                endpoint="",
+                model_name="",
+                timeout_s=12.0,
+                api_key="",
+                history=None,
+                mode="word",
+            ):
+                captured_histories.append((sentence, list(history or [])))
+                return {"explained": True, "text": "ok", "source": "slm"}
+
+        import main as plugin_main
+
+        orig = plugin_main.slm_explainer
+        plugin_main.slm_explainer = StubExplainer()
+        self.addCleanup(setattr, plugin_main, "slm_explainer", orig)
+
+        self.plugin.dialogue_history = ["line 1", "line 2", "line 3"]
+        # Explicit empty history for historical capture #1 must not leak lines 2 and 3.
+        asyncio.run(self.plugin.explain_grammar_ai("line 1", "line 1", history=[]))
+        # Explicit history for capture #2 keeps only prior lines.
+        asyncio.run(self.plugin.explain_grammar_ai("line 2", "line 2", history=["line 1"]))
+        # Repeating the same sentence should not echo itself in prior history.
+        asyncio.run(self.plugin.explain_grammar_ai("line 2", "line 2", history=["line 1", "line 2"]))
+        self.assertEqual(
+            captured_histories,
+            [
+                ("line 1", []),
+                ("line 2", ["line 1"]),
+                ("line 2", ["line 1"]),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

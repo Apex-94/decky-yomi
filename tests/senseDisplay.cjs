@@ -116,13 +116,32 @@ assert.equal(sd.isSaveTargetDistinctFromSentence(choices[0], "人気", "ニン�
 assert.equal(sd.truncatePreviewText("one two three four five six seven", 15), "one two three…");
 
 // Compact POS formatting replaces verbose classifications with learner-friendly labels.
-assert.equal(sd.formatCompactPos(["noun (common) (futsuumeishi)"]), "Noun");
-assert.equal(sd.formatCompactPos(["Godan verb with 'ku' ending"]), "Verb");
-assert.equal(sd.formatCompactPos(["adjective (keiyoushi)"]), "Adjective");
-assert.equal(sd.formatCompactPos(["adjectival nouns or quasi-adjectives (keiyodoshi)"]), "Na-adj");
-assert.equal(sd.formatCompactPos(["dict:大辞林_第四版"]), "大辞林 第四版");
-assert.equal(sd.formatCompactPos([], "助詞,格助詞"), "Particle");
-assert.equal(sd.formatCompactPos(["unknown"]), "");
+const posCases = [
+  [["noun (common) (futsuumeishi)"], "", "Noun"],
+  [["Godan verb with 'ku' ending"], "", "Verb"],
+  [["Ichidan verb"], "", "Verb"],
+  [["adverb (fukushi)"], "", "Adverb"],
+  [["auxiliary verb"], "", "Aux verb"],
+  [["adjective (keiyoushi)"], "", "Adjective"],
+  [["adjectival nouns or quasi-adjectives (keiyodoshi)"], "", "Na-adj"],
+  [["interjection (kandoushi)"], "", "Expression"],
+  [["dict:大辞林_第四版"], "", "大辞林 第四版"],
+  [[], "助詞,格助詞", "Particle"],
+  [[], "助動詞,助動詞-タ", "Aux verb"],
+  [[], "形状詞,一般", "Na-adj"],
+  [[], "形容動詞", "Na-adj"],
+  [[], "感動詞,一般", "Expression"],
+  [[], "副詞", "Adverb"],
+  [[], "動詞,非自立可能", "Verb"],
+  [["unknown"], "", ""],
+];
+for (const [tags, fallback, expected] of posCases) {
+  assert.equal(
+    sd.formatCompactPos(tags, fallback),
+    expected,
+    `formatCompactPos(${JSON.stringify(tags)}, ${JSON.stringify(fallback)})`
+  );
+}
 
 // Particle context parts distinguish duplicate occurrences with surrounding words.
 const sentenceWords = [

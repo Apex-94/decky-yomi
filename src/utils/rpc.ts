@@ -94,6 +94,7 @@ export interface BackendRPC {
       glosses?: string[],
       grammar?: GrammarInfo,
       mode?: "word" | "sentence",
+      history?: string[],
     ];
     returns: ExplainResponse;
   };
