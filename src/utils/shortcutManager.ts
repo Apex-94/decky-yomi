@@ -38,7 +38,7 @@ export function resolveRegionBox(
     >
   >
 ): { x: number; y: number; w: number; h: number } {
-  const mode = settings.ocr_mode || "bottom_30";
+  const mode = settings.ocr_mode || "auto";
   switch (mode) {
     case "fullscreen":
       return { x: 0, y: 0, w: 100, h: 100 };

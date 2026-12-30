@@ -1,5 +1,5 @@
 {
-  "ocr_mode": "bottom_30",
+  "ocr_mode": "auto",
   "custom_region_x": 0,
   "custom_region_y": 70,
   "custom_region_w": 100,

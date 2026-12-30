@@ -410,7 +410,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
               { label: "Full Screen (100%)", data: "fullscreen" },
             ]}
             selectedOption={
-              settings.ocr_mode === "region" ? "bottom_30" : (settings.ocr_mode || "bottom_30")
+              settings.ocr_mode === "region" ? "bottom_30" : (settings.ocr_mode || "auto")
             }
             onChange={(opt) => updateSetting("ocr_mode", opt.data)}
           />
