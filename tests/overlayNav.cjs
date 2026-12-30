@@ -184,4 +184,38 @@ assert.equal(newGameHist.sessions[0].id, 8);
 assert.equal(nav.clearHistoryIfDifferentApp(newGameHist, "73"), newGameHist);
 assert.equal(nav.clearHistoryIfDifferentApp(newGameHist, "99").sessions.length, 0);
 
+// Container-scoped scroll offset math keeps items visible without scrolling outer hosts.
+assert.equal(nav.computeScrollOffsetForItem(100, 200, 140, 40, 6), 100);
+assert.equal(nav.computeScrollOffsetForItem(100, 200, 80, 40, 6), 74);
+assert.equal(nav.computeScrollOffsetForItem(0, 200, 210, 40, 6), 56);
+assert.equal(nav.computeScrollOffsetForItem(50, 100, 120, 140, 6), 114);
+assert.equal(nav.computeScrollOffsetForItem(-20, 200, 2, 20, 6), 0);
+assert.equal(nav.computeScrollOffsetForItem(40, 0, 120, 20, 6), 40);
+
+// Context sentence window picks a compact slice centered around the selected word.
+assert.deepEqual(nav.buildContextSentenceWindow([], 0, 20), {
+  startIdx: 0,
+  endIdx: -1,
+  hasBefore: false,
+  hasAfter: false,
+});
+const longWords = ["教師", "や", "生徒", "の", "目", "に", "付き", "にくい", "この", "場所", "は", "夏", "に", "なる", "と", "林", "が", "美しい"].map(
+  (s) => makeWord(s, true, false)
+);
+const shortWin = nav.buildContextSentenceWindow(words, 1, 20);
+assert.deepEqual(shortWin, { startIdx: 0, endIdx: 4, hasBefore: false, hasAfter: false });
+const startWin = nav.buildContextSentenceWindow(longWords, 0, 10);
+assert.equal(startWin.startIdx, 0);
+assert.equal(startWin.hasBefore, false);
+assert.equal(startWin.hasAfter, true);
+assert.ok(startWin.endIdx > 0 && startWin.endIdx < longWords.length - 1);
+const midWin = nav.buildContextSentenceWindow(longWords, 9, 10);
+assert.ok(midWin.startIdx <= 9 && midWin.endIdx >= 9);
+assert.equal(midWin.hasBefore, true);
+assert.equal(midWin.hasAfter, true);
+const endWin = nav.buildContextSentenceWindow(longWords, longWords.length - 1, 10);
+assert.equal(endWin.endIdx, longWords.length - 1);
+assert.equal(endWin.hasBefore, true);
+assert.equal(endWin.hasAfter, false);
+
 console.log("OverlayNav state tests passed.");

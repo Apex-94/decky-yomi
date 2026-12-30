@@ -17,6 +17,7 @@ interface GrammarDetailProps {
   explainTrigger?: { seq: number; scope: string; mode: "word" | "sentence" } | null;
   onExplainTriggerConsumed?: (seq: number) => void;
   onCacheExplanation?: (mode: "word" | "sentence", response: ExplainResponse) => void;
+  onExplanationReady?: () => void;
   onInteraction?: () => void;
   onBusyChange?: (busy: boolean) => void;
 }
@@ -34,6 +35,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
   explainTrigger = null,
   onExplainTriggerConsumed,
   onCacheExplanation,
+  onExplanationReady,
   onInteraction,
   onBusyChange,
 }) => {
@@ -145,6 +147,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
       } else {
         setLocalResult({ scope: reqScope, mode, response: res });
       }
+      onExplanationReady?.();
     } catch (e) {
       if (
         !mountedRef.current ||

@@ -339,3 +339,85 @@ export function clearHistoryIfDifferentApp(
   }
   return history;
 }
+
+/**
+ * Compute minimal container-scoped scrollTop so [itemTop, itemTop + itemHeight]
+ * stays visible inside a single scroll container without scrolling outer hosts.
+ */
+export function computeScrollOffsetForItem(
+  currentScrollTop: number,
+  containerHeight: number,
+  itemTop: number,
+  itemHeight: number,
+  padding = 6
+): number {
+  const safeCurrent = Math.max(0, currentScrollTop);
+  if (containerHeight <= 0) return safeCurrent;
+  const viewTop = safeCurrent;
+  const viewBottom = safeCurrent + containerHeight;
+  const targetTop = Math.max(0, itemTop - padding);
+  const targetBottom = itemTop + Math.max(0, itemHeight) + padding;
+
+  if (itemHeight + padding * 2 >= containerHeight) {
+    return targetTop;
+  }
+  if (targetTop < viewTop) {
+    return targetTop;
+  }
+  if (targetBottom > viewBottom) {
+    return Math.max(0, targetBottom - containerHeight);
+  }
+  return safeCurrent;
+}
+
+export interface ContextWindow {
+  startIdx: number;
+  endIdx: number;
+  hasBefore: boolean;
+  hasAfter: boolean;
+}
+
+/**
+ * Pick a compact contiguous slice of words centered around selectedWordIdx
+ * so Details shows a single readable context line before expanding.
+ */
+export function buildContextSentenceWindow(
+  words: WordResult[],
+  selectedWordIdx: number,
+  maxChars = 20
+): ContextWindow {
+  const len = words.length;
+  if (len === 0) {
+    return { startIdx: 0, endIdx: -1, hasBefore: false, hasAfter: false };
+  }
+  const safeIdx = Math.max(0, Math.min(len - 1, Math.trunc(selectedWordIdx)));
+  const safeMax = Math.max(1, maxChars);
+  let startIdx = safeIdx;
+  let endIdx = safeIdx;
+  let used = words[safeIdx].word.surface.length;
+
+  while (startIdx > 0 || endIdx < len - 1) {
+    const prevLen = startIdx > 0 ? words[startIdx - 1].word.surface.length : Infinity;
+    const nextLen = endIdx < len - 1 ? words[endIdx + 1].word.surface.length : Infinity;
+    const canPrev = startIdx > 0 && used + prevLen <= safeMax;
+    const canNext = endIdx < len - 1 && used + nextLen <= safeMax;
+    if (!canPrev && !canNext) break;
+    // Prefer alternating outward symmetrically around the selected word.
+    const leftCount = safeIdx - startIdx;
+    const rightCount = endIdx - safeIdx;
+    if (canPrev && (!canNext || leftCount <= rightCount)) {
+      startIdx -= 1;
+      used += prevLen;
+    } else {
+      endIdx += 1;
+      used += nextLen;
+    }
+  }
+
+  return {
+    startIdx,
+    endIdx,
+    hasBefore: startIdx > 0,
+    hasAfter: endIdx < len - 1,
+  };
+}

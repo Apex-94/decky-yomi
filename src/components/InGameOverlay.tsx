@@ -8,6 +8,8 @@ import { classifyAnalysisError } from "../utils/errors";
 import { senseChoices, senseSaveKey, saveSenseChoice, type SenseChoice } from "../utils/vocabulary";
 import { shortcutManager, resolveRegionBox, OverlayState, OverlayAction } from "../utils/shortcutManager";
 import {
+  buildContextSentenceWindow,
+  computeScrollOffsetForItem,
   explanationKey,
   getAvailableDetailsTabs,
   normalizeDetailsTab,
@@ -61,7 +63,11 @@ interface SentenceStripProps {
   selectedWordIdx: number;
   onSelectWord: (idx: number) => void;
   chipRefs: React.MutableRefObject<(HTMLButtonElement | null)[]>;
+  containerRef?: React.MutableRefObject<HTMLDivElement | null>;
+  onScroll?: (scrollTop: number) => void;
+  maxHeight?: string;
   interactive?: boolean;
+  allowClickWhenInactive?: boolean;
 }
 
 const SentenceStrip: FC<SentenceStripProps> = ({
@@ -71,8 +77,13 @@ const SentenceStrip: FC<SentenceStripProps> = ({
   selectedWordIdx,
   onSelectWord,
   chipRefs,
+  containerRef,
+  onScroll,
+  maxHeight = "230px",
   interactive = true,
+  allowClickWhenInactive = false,
 }) => {
+  const canClick = interactive || allowClickWhenInactive;
   if (!words.length) {
     return (
       <div style={{ fontSize: "19px", fontWeight: 600, color: "#f0f6fc", lineHeight: 1.5, wordBreak: "break-word" }}>
@@ -84,14 +95,19 @@ const SentenceStrip: FC<SentenceStripProps> = ({
   let prevEnd = 0;
   return (
     <div
+      ref={containerRef}
+      onScroll={onScroll ? (e) => onScroll(e.currentTarget.scrollTop) : undefined}
       style={{
         display: "flex",
         flexWrap: "wrap",
         alignItems: "flex-end",
-        gap: "6px 4px",
-        lineHeight: 1.4,
-        maxHeight: "150px",
+        gap: "5px 4px",
+        lineHeight: 1.35,
+        maxHeight,
         overflowY: "auto",
+        touchAction: "pan-y",
+        overscrollBehavior: "contain",
+        WebkitTapHighlightColor: "transparent",
         paddingBottom: "4px",
       }}
     >
@@ -111,7 +127,7 @@ const SentenceStrip: FC<SentenceStripProps> = ({
                   chipRefs.current[idx] = el;
                 }}
                 type="button"
-                disabled={!interactive}
+                disabled={!canClick}
                 aria-pressed={pSelected}
                 onClick={() => onSelectWord(idx)}
                 title={w.grammar.summary}
@@ -123,7 +139,7 @@ const SentenceStrip: FC<SentenceStripProps> = ({
                   borderRadius: "6px",
                   padding: "2px 6px",
                   marginLeft: hasSpaceBefore ? "6px" : undefined,
-                  cursor: interactive ? "pointer" : "default",
+                  cursor: canClick ? "pointer" : "default",
                 }}
               >
                 {w.word.surface}
@@ -157,7 +173,7 @@ const SentenceStrip: FC<SentenceStripProps> = ({
               chipRefs.current[idx] = el;
             }}
             type="button"
-            disabled={!interactive}
+            disabled={!canClick}
             aria-pressed={isSelected}
             onClick={() => onSelectWord(idx)}
             style={{
@@ -181,8 +197,9 @@ const SentenceStrip: FC<SentenceStripProps> = ({
               outline: isSelected ? "2px solid rgba(121, 192, 255, 0.55)" : "none",
               outlineOffset: "1px",
               borderRadius: "8px",
-              padding: "3px 8px",
-              cursor: interactive ? "pointer" : "default",
+              padding: "2px 7px",
+              cursor: canClick ? "pointer" : "default",
+              WebkitTapHighlightColor: "transparent",
               color: isSelected ? "#ffffff" : hasLookup ? "#e6edf3" : "#9ea7b3",
               boxSizing: "border-box",
               maxWidth: "100%",
@@ -238,14 +255,38 @@ function formatHeadword(choice: SenseChoice | undefined, fallbackSurface: string
   return { headword, reading: reading && reading !== headword ? reading : "" };
 }
 
+function scrollItemIntoContainer(container: HTMLElement | null, item: HTMLElement | null, padding = 6) {
+  if (!container || !item) return;
+  const containerRect = container.getBoundingClientRect();
+  const itemRect = item.getBoundingClientRect();
+  const itemTop = itemRect.top - containerRect.top + container.scrollTop;
+  const itemHeight = itemRect.height || item.offsetHeight;
+  const nextTop = computeScrollOffsetForItem(
+    container.scrollTop,
+    container.clientHeight,
+    itemTop,
+    itemHeight,
+    padding
+  );
+  if (nextTop !== container.scrollTop) {
+    container.scrollTop = nextTop;
+  }
+}
+
 const OverlayResultsCard: FC = () => {
   const [state, setState] = useState<OverlayState>(shortcutManager.getState());
   const [savingKeys, setSavingKeys] = useState<Set<string>>(() => new Set());
   const [saveErrorState, setSaveErrorState] = useState<{ scope: string; message: string } | null>(null);
   const [grammarFocusState, setGrammarFocusState] = useState<{ scope: string; idx: number }>({ scope: "", idx: 0 });
   const [explainTrigger, setExplainTrigger] = useState<{ seq: number; scope: string; mode: ExplainMode } | null>(null);
+  const [expandedSentenceKey, setExpandedSentenceKey] = useState<string | null>(null);
+  const [detailsScrollCue, setDetailsScrollCue] = useState<{ above: boolean; below: boolean }>({ above: false, below: false });
+  const [compactScrollCue, setCompactScrollCue] = useState<{ above: boolean; below: boolean }>({ above: false, below: false });
+  const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
   const explainSeqRef = useRef(0);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const sentenceStripRef = useRef<HTMLDivElement | null>(null);
+  const detailsBodyRef = useRef<HTMLDivElement | null>(null);
   const chipRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const detailSenseRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const restoringScrollRef = useRef(false);
@@ -286,6 +327,8 @@ const OverlayResultsCard: FC = () => {
   saveScopeRef.current = saveScope;
 
   const rawText = state.result?.raw_text ?? "";
+  const detailsScope = `${sessionId}:${resultRev}`;
+  const sentenceExpanded = state.detailsOpen && expandedSentenceKey === detailsScope;
   const kanjiList = collectKanji(selectedWord);
   const particleItems = words
     .map((pw, idx) => ({ pw, idx }))
@@ -327,10 +370,54 @@ const OverlayResultsCard: FC = () => {
     setExplainTrigger((prev) => (prev && prev.seq === seq ? null : prev));
   }, []);
 
-  // Restore each view/tab/word's independent scroll offset on navigation changes.
+  const updateDetailsScrollCue = useCallback(() => {
+    const el = detailsBodyRef.current;
+    if (!el) {
+      setDetailsScrollCue((prev) => (prev.above || prev.below ? { above: false, below: false } : prev));
+      return;
+    }
+    const above = el.scrollTop > 4;
+    const below = el.scrollTop + el.clientHeight < el.scrollHeight - 4;
+    setDetailsScrollCue((prev) => (prev.above === above && prev.below === below ? prev : { above, below }));
+  }, []);
+
+  const updateCompactScrollCue = useCallback(() => {
+    const el = sentenceStripRef.current;
+    if (!el) {
+      setCompactScrollCue((prev) => (prev.above || prev.below ? { above: false, below: false } : prev));
+      return;
+    }
+    const above = el.scrollTop > 4;
+    const below = el.scrollTop + el.clientHeight < el.scrollHeight - 4;
+    setCompactScrollCue((prev) => (prev.above === above && prev.below === below ? prev : { above, below }));
+  }, []);
+
+  const handleExplanationReady = useCallback(() => {
+    requestAnimationFrame(() => {
+      const el = detailsBodyRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+        updateDetailsScrollCue();
+      }
+    });
+  }, [updateDetailsScrollCue]);
+
+  const scrollDetailsBy = useCallback(
+    (delta: number) => {
+      shortcutManager.resetAutoDismiss();
+      const el = detailsBodyRef.current;
+      if (!el) return;
+      el.scrollTop += delta;
+      updateDetailsScrollCue();
+    },
+    [updateDetailsScrollCue]
+  );
+
+  // Restore each view/tab/word's independent scroll offset on the active scroll container.
   useLayoutEffect(() => {
-    const card = cardRef.current;
-    if (!card || sessionId === 0) return;
+    if (sessionId === 0) return;
+    const container = state.detailsOpen ? detailsBodyRef.current : sentenceStripRef.current;
+    if (!container) return;
     const viewKey = `${sessionId}:${resultRev}:${selectedWordIdx}:${state.detailsOpen ? `d:${activeTab}` : "c"}`;
     if (prevScrollKeyRef.current === viewKey) return;
     prevScrollKeyRef.current = viewKey;
@@ -338,42 +425,59 @@ const OverlayResultsCard: FC = () => {
       ? scrollTargetRef.current.details
       : scrollTargetRef.current.compact;
     restoringScrollRef.current = true;
-    card.scrollTop = target;
+    container.scrollTop = target;
+    if (state.detailsOpen) updateDetailsScrollCue();
+    else updateCompactScrollCue();
     requestAnimationFrame(() => {
       restoringScrollRef.current = false;
     });
-  }, [state.detailsOpen, sessionId, resultRev, selectedWordIdx, activeTab]);
+  }, [state.detailsOpen, sessionId, resultRev, selectedWordIdx, activeTab, updateDetailsScrollCue, updateCompactScrollCue]);
 
-  // Only scroll word chip / sense row into view when selection changes (or senses list remounts).
-  useEffect(() => {
+  // Synchronously clamp active word chip and sense row inside their single scroll container before paint.
+  useLayoutEffect(() => {
     const viewKey = `${sessionId}:${resultRev}:${state.detailsOpen ? "d" : "c"}`;
     if (!state.detailsOpen) {
       const prev = prevWordScrollRef.current;
       prevWordScrollRef.current = { key: viewKey, idx: selectedWordIdx };
-      if (prev.key !== viewKey && scrollTargetRef.current.compact > 0) return;
-      if (prev.key === viewKey && prev.idx === selectedWordIdx) return;
-      const el = chipRefs.current[selectedWordIdx];
-      if (el && typeof el.scrollIntoView === "function") {
-        el.scrollIntoView({ block: "nearest", inline: "nearest" });
+      if (prev.key !== viewKey && scrollTargetRef.current.compact > 0) {
+        updateCompactScrollCue();
+        return;
       }
+      if (prev.key === viewKey && prev.idx === selectedWordIdx) {
+        updateCompactScrollCue();
+        return;
+      }
+      scrollItemIntoContainer(sentenceStripRef.current, chipRefs.current[selectedWordIdx], 6);
+      updateCompactScrollCue();
     }
-  }, [sessionId, resultRev, selectedWordIdx, state.detailsOpen]);
+  }, [sessionId, resultRev, selectedWordIdx, state.detailsOpen, updateCompactScrollCue]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (state.detailsOpen && activeTab === "senses") {
       const viewKey = `${sessionId}:${resultRev}:${selectedWordIdx}:senses`;
       const prev = prevSenseScrollRef.current;
       prevSenseScrollRef.current = { key: viewKey, idx: safeChoiceIdx };
-      if (prev.key !== viewKey && scrollTargetRef.current.details > 0) return;
-      const el = detailSenseRefs.current[safeChoiceIdx];
-      if (el && typeof el.scrollIntoView === "function") {
-        el.scrollIntoView({ block: "nearest", inline: "nearest" });
+      if (prev.key !== viewKey && scrollTargetRef.current.details > 0) {
+        updateDetailsScrollCue();
+        return;
       }
+      scrollItemIntoContainer(detailsBodyRef.current, detailSenseRefs.current[safeChoiceIdx], 6);
+      updateDetailsScrollCue();
     } else {
-      // Leaving senses unmounts its inner scroll container, so returning must re-scroll the active sense.
+      // Leaving senses unmounts its list items, so returning re-checks visibility.
       prevSenseScrollRef.current = { key: "", idx: -1 };
+      if (state.detailsOpen) updateDetailsScrollCue();
     }
-  }, [sessionId, resultRev, selectedWordIdx, state.detailsOpen, activeTab, safeChoiceIdx]);
+  }, [sessionId, resultRev, selectedWordIdx, state.detailsOpen, activeTab, safeChoiceIdx, updateDetailsScrollCue]);
+
+  useEffect(() => {
+    if (!state.detailsOpen) return;
+    const el = detailsBodyRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => updateDetailsScrollCue());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [state.detailsOpen, activeTab, selectedWordIdx, sentenceExpanded, updateDetailsScrollCue]);
 
   const activeExplainTrigger =
     explainTrigger &&
@@ -527,7 +631,7 @@ const OverlayResultsCard: FC = () => {
             }
           } else if (ctx.detailsOpen && ctx.activeTab === "kanji") {
             shortcutManager.resetAutoDismiss();
-            if (cardRef.current) cardRef.current.scrollTop += dir * 120;
+            if (detailsBodyRef.current) detailsBodyRef.current.scrollTop += dir * 120;
           } else if (ctx.choicesLen > 1) {
             shortcutManager.resetAutoDismiss();
             setSaveErrorState(null);
@@ -584,24 +688,17 @@ const OverlayResultsCard: FC = () => {
       onTouchStart={() => shortcutManager.resetAutoDismiss()}
       onTouchMove={() => shortcutManager.notifyInteraction()}
       onWheel={() => shortcutManager.notifyInteraction()}
-      onScroll={(e) => {
-        if (!restoringScrollRef.current) {
-          shortcutManager.recordScrollTop(
-            state.detailsOpen ? "details" : "compact",
-            e.currentTarget.scrollTop,
-            activeTab
-          );
-        }
-      }}
       onScrollCapture={() => shortcutManager.notifyInteraction()}
       onClickCapture={() => shortcutManager.resetAutoDismiss()}
       onKeyDownCapture={() => shortcutManager.resetAutoDismiss()}
       onFocusCapture={() => shortcutManager.resetAutoDismiss()}
       style={{
-        width: "min(880px, 92vw)",
-        maxWidth: "92vw",
-        maxHeight: "82vh",
-        overflowY: "auto",
+        display: "flex",
+        flexDirection: "column",
+        width: "min(960px, 94vw)",
+        maxWidth: "94vw",
+        maxHeight: "min(82vh, 620px)",
+        overflow: "hidden",
         pointerEvents: "auto",
         touchAction: "pan-y",
         backgroundColor: "rgba(16, 20, 28, 0.96)",
@@ -610,7 +707,7 @@ const OverlayResultsCard: FC = () => {
         border: "1px solid rgba(255, 255, 255, 0.18)",
         boxShadow: "0 16px 40px rgba(0, 0, 0, 0.85)",
         backdropFilter: "blur(14px)",
-        padding: "16px 20px",
+        padding: "14px 18px",
         fontFamily: "'Segoe UI', 'Noto Sans CJK JP', sans-serif",
         boxSizing: "border-box",
       }}
@@ -791,98 +888,38 @@ const OverlayResultsCard: FC = () => {
       })()}
 
       {!state.loading && !state.error && state.result && (
-        <div>
-          {/* Sentence Strip stays visible in both main overlay and Details */}
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "flex-start",
-              gap: "12px",
-              borderBottom: "1px solid rgba(255, 255, 255, 0.12)",
-              paddingBottom: "10px",
-              marginBottom: "12px",
-            }}
-          >
-            <div style={{ flex: 1, minWidth: 0 }}>
-              {state.result.ocr_speaker && <small>Possible speaker · {state.result.ocr_speaker}</small>}
-              <SentenceStrip
-                rawText={state.result.raw_text}
-                words={words}
-                softHints={state.result.soft_hints ?? []}
-                selectedWordIdx={selectedWordIdx}
-                onSelectWord={(idx) => {
-                  shortcutManager.resetAutoDismiss();
-                  shortcutManager.selectWord(idx);
-                }}
-                chipRefs={chipRefs}
-                interactive={!state.detailsOpen}
-              />
-              {!state.detailsOpen && (state.result.soft_hints?.length ?? 0) > 0 && (
-                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "6px" }}>
-                  {state.result.soft_hints!.map((hint, hIdx) => (
-                    <button
-                      key={hIdx}
-                      type="button"
-                      onClick={() => handleFlipHint(hint)}
-                      style={{
-                        fontSize: "11px",
-                        background: "rgba(240, 180, 41, 0.16)",
-                        border: "1px dotted #f0b429",
-                        color: "#f0b429",
-                        borderRadius: "6px",
-                        padding: "2px 8px",
-                        cursor: "pointer",
-                      }}
-                    >
-                      Change {hint.original} to {hint.replacement}
-                    </button>
-                  ))}
+        <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
+          {!state.detailsOpen ? (
+            <div style={{ flexShrink: 0, borderBottom: "1px solid rgba(255, 255, 255, 0.12)", paddingBottom: "10px", marginBottom: "10px" }}>
+              {/* Full-width top utility bar prevents a dead right-hand column next to SentenceStrip */}
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px", marginBottom: "8px" }}>
+                <div style={{ fontSize: "12px", color: "rgba(230, 237, 243, 0.72)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {state.result.ocr_speaker ? `Possible speaker · ${state.result.ocr_speaker}` : "Decky Yomi"}
                 </div>
-              )}
-            </div>
-            <div style={{ display: "flex", gap: "8px", flexShrink: 0, alignItems: "center" }}>
-              {state.historyCount > 1 && (
-                <div style={{ display: "inline-flex", alignItems: "center", gap: "3px", background: "rgba(255, 255, 255, 0.08)", borderRadius: "6px", padding: "2px 4px", fontSize: "11px", color: "#c9d1d9" }}>
-                  <button
-                    type="button"
-                    disabled={state.historyIndex <= 0}
-                    onClick={() => shortcutManager.stepHistory(-1)}
-                    aria-label="Previous capture"
-                    style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex <= 0 ? 0.35 : 1, cursor: state.historyIndex <= 0 ? "default" : "pointer", padding: "2px 4px" }}
-                  >
-                    ◀
-                  </button>
-                  <span>{state.historyIndex + 1}/{state.historyCount}</span>
-                  <button
-                    type="button"
-                    disabled={state.historyIndex >= state.historyCount - 1}
-                    onClick={() => shortcutManager.stepHistory(1)}
-                    aria-label="Next capture"
-                    style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex >= state.historyCount - 1 ? 0.35 : 1, cursor: state.historyIndex >= state.historyCount - 1 ? "default" : "pointer", padding: "2px 4px" }}
-                  >
-                    ▶
-                  </button>
-                </div>
-              )}
-              {state.detailsOpen ? (
-                <button
-                  onClick={() => shortcutManager.closeDetails()}
-                  style={{
-                    background: "rgba(88, 166, 255, 0.2)",
-                    border: "1px solid rgba(88, 166, 255, 0.55)",
-                    color: "#ffffff",
-                    padding: "5px 12px",
-                    borderRadius: "6px",
-                    cursor: "pointer",
-                    fontSize: "12px",
-                    fontWeight: "bold",
-                  }}
-                >
-                  ◀ Back
-                </button>
-              ) : (
-                <>
+                <div style={{ display: "flex", gap: "8px", flexShrink: 0, alignItems: "center" }}>
+                  {state.historyCount > 1 && (
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: "3px", background: "rgba(255, 255, 255, 0.08)", borderRadius: "6px", padding: "2px 4px", fontSize: "11px", color: "#c9d1d9" }}>
+                      <button
+                        type="button"
+                        disabled={state.historyIndex <= 0}
+                        onClick={() => shortcutManager.stepHistory(-1)}
+                        aria-label="Previous capture"
+                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex <= 0 ? 0.35 : 1, cursor: state.historyIndex <= 0 ? "default" : "pointer", padding: "2px 4px" }}
+                      >
+                        ◀
+                      </button>
+                      <span>{state.historyIndex + 1}/{state.historyCount}</span>
+                      <button
+                        type="button"
+                        disabled={state.historyIndex >= state.historyCount - 1}
+                        onClick={() => shortcutManager.stepHistory(1)}
+                        aria-label="Next capture"
+                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex >= state.historyCount - 1 ? 0.35 : 1, cursor: state.historyIndex >= state.historyCount - 1 ? "default" : "pointer", padding: "2px 4px" }}
+                      >
+                        ▶
+                      </button>
+                    </div>
+                  )}
                   <button
                     onClick={() => shortcutManager.triggerCapture()}
                     style={{
@@ -913,10 +950,220 @@ const OverlayResultsCard: FC = () => {
                   >
                     ✕ Close
                   </button>
-                </>
+                </div>
+              </div>
+              <SentenceStrip
+                rawText={state.result.raw_text}
+                words={words}
+                softHints={state.result.soft_hints ?? []}
+                selectedWordIdx={selectedWordIdx}
+                onSelectWord={(idx) => {
+                  shortcutManager.resetAutoDismiss();
+                  shortcutManager.selectWord(idx);
+                }}
+                chipRefs={chipRefs}
+                containerRef={sentenceStripRef}
+                onScroll={(scrollTop) => {
+                  updateCompactScrollCue();
+                  if (!restoringScrollRef.current) {
+                    shortcutManager.recordScrollTop("compact", scrollTop, activeTab);
+                  }
+                }}
+                maxHeight="230px"
+                interactive
+              />
+              {compactScrollCue.below && (
+                <div style={{ textAlign: "center", fontSize: "10px", color: "#79c0ff", opacity: 0.85, marginTop: "2px", lineHeight: 1 }}>
+                  ▼ More words below
+                </div>
+              )}
+              {(state.result.soft_hints?.length ?? 0) > 0 && (
+                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "6px" }}>
+                  {state.result.soft_hints!.map((hint, hIdx) => (
+                    <button
+                      key={hIdx}
+                      type="button"
+                      onClick={() => handleFlipHint(hint)}
+                      style={{
+                        fontSize: "11px",
+                        background: "rgba(240, 180, 41, 0.16)",
+                        border: "1px dotted #f0b429",
+                        color: "#f0b429",
+                        borderRadius: "6px",
+                        padding: "2px 8px",
+                        cursor: "pointer",
+                      }}
+                    >
+                      Change {hint.original} to {hint.replacement}
+                    </button>
+                  ))}
+                </div>
               )}
             </div>
-          </div>
+          ) : (
+            /* Pinned Details top chrome: Back / History / Save + 1-line expandable context sentence */
+            <div style={{ flexShrink: 0, display: "flex", flexDirection: "column", gap: "8px", marginBottom: "8px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "nowrap", minHeight: "36px" }}>
+                <button
+                  onClick={() => shortcutManager.closeDetails()}
+                  style={{
+                    flexShrink: 0,
+                    minHeight: "34px",
+                    background: "rgba(88, 166, 255, 0.2)",
+                    border: "1px solid rgba(88, 166, 255, 0.55)",
+                    color: "#ffffff",
+                    padding: "5px 12px",
+                    borderRadius: "6px",
+                    cursor: "pointer",
+                    fontSize: "12px",
+                    fontWeight: "bold",
+                  }}
+                >
+                  ◀ Back
+                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0, flex: "0 1 auto", justifyContent: "flex-end" }}>
+                  {state.historyCount > 1 && (
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: "3px", background: "rgba(255, 255, 255, 0.08)", borderRadius: "6px", padding: "2px 6px", fontSize: "11px", color: "#c9d1d9" }}>
+                      <button
+                        type="button"
+                        disabled={state.historyIndex <= 0}
+                        onClick={() => shortcutManager.stepHistory(-1)}
+                        aria-label="Previous capture"
+                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex <= 0 ? 0.35 : 1, cursor: state.historyIndex <= 0 ? "default" : "pointer", padding: "2px 4px" }}
+                      >
+                        ◀
+                      </button>
+                      <span>History {state.historyIndex + 1}/{state.historyCount}</span>
+                      <button
+                        type="button"
+                        disabled={state.historyIndex >= state.historyCount - 1}
+                        onClick={() => shortcutManager.stepHistory(1)}
+                        aria-label="Next capture"
+                        style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex >= state.historyCount - 1 ? 0.35 : 1, cursor: state.historyIndex >= state.historyCount - 1 ? "default" : "pointer", padding: "2px 4px" }}
+                      >
+                        ▶
+                      </button>
+                    </div>
+                  )}
+                  {selectedChoice && (
+                    <button
+                      disabled={savingWord || isSaved}
+                      onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
+                      style={{
+                        background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
+                        border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
+                        color: "#FFFFFF",
+                        padding: "6px 12px",
+                        borderRadius: "6px",
+                        fontSize: "12px",
+                        fontWeight: "bold",
+                        cursor: isSaved ? "default" : "pointer",
+                      }}
+                    >
+                      {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save Selected Sense"}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div
+                style={{
+                  background: "rgba(255, 255, 255, 0.04)",
+                  border: "1px solid rgba(255, 255, 255, 0.1)",
+                  borderRadius: "8px",
+                  padding: "6px 10px",
+                }}
+              >
+                {sentenceExpanded ? (
+                  <div>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px" }}>
+                      <span style={{ fontSize: "11px", opacity: 0.7 }}>
+                        {state.result.ocr_speaker ? `Possible speaker · ${state.result.ocr_speaker}` : "Sentence Context"}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setExpandedSentenceKey(null)}
+                        style={{ background: "none", border: "none", color: "#79c0ff", fontSize: "11px", fontWeight: 600, cursor: "pointer", padding: "2px 4px" }}
+                      >
+                        Collapse ▲
+                      </button>
+                    </div>
+                    <SentenceStrip
+                      rawText={state.result.raw_text}
+                      words={words}
+                      softHints={state.result.soft_hints ?? []}
+                      selectedWordIdx={selectedWordIdx}
+                      onSelectWord={(idx) => {
+                        shortcutManager.resetAutoDismiss();
+                        shortcutManager.selectWord(idx);
+                      }}
+                      chipRefs={chipRefs}
+                      maxHeight="160px"
+                      interactive={false}
+                      allowClickWhenInactive
+                    />
+                  </div>
+                ) : (() => {
+                  const win = buildContextSentenceWindow(words, selectedWordIdx, 22);
+                  return (
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
+                      <div style={{ flex: 1, minWidth: 0, fontSize: "14px", color: "rgba(230, 237, 243, 0.85)", overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" }}>
+                        {words.length > 0 ? (
+                          <>
+                            {win.hasBefore && <span style={{ opacity: 0.5 }}>…</span>}
+                            {words.slice(win.startIdx, win.endIdx + 1).map((cw, offset) => {
+                              const idx = win.startIdx + offset;
+                              const isActive = idx === selectedWordIdx;
+                              return (
+                                <span
+                                  key={idx}
+                                  style={
+                                    isActive
+                                      ? {
+                                          background: "rgba(88, 166, 255, 0.28)",
+                                          border: "1px solid rgba(121, 192, 255, 0.65)",
+                                          borderRadius: "4px",
+                                          padding: "0 4px",
+                                          margin: "0 2px",
+                                          color: "#ffffff",
+                                          fontWeight: 700,
+                                        }
+                                      : undefined
+                                  }
+                                >
+                                  {cw.word.surface}
+                                </span>
+                              );
+                            })}
+                            {win.hasAfter && <span style={{ opacity: 0.5 }}>…</span>}
+                          </>
+                        ) : (
+                          rawText
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setExpandedSentenceKey(detailsScope)}
+                        style={{
+                          flexShrink: 0,
+                          background: "rgba(255, 255, 255, 0.08)",
+                          border: "1px solid rgba(255, 255, 255, 0.16)",
+                          color: "#79c0ff",
+                          borderRadius: "5px",
+                          fontSize: "11px",
+                          fontWeight: 600,
+                          padding: "3px 8px",
+                          cursor: "pointer",
+                        }}
+                      >
+                        Expand ▼
+                      </button>
+                    </div>
+                  );
+                })()}
+              </div>
+            </div>
+          )}
 
           {!state.detailsOpen && selectedWord && (() => {
             const surf = selectedWord.word.surface;
@@ -926,6 +1173,12 @@ const OverlayResultsCard: FC = () => {
             return (
             <div
               style={{
+                flex: "0 1 auto",
+                minHeight: 0,
+                overflowY: "auto",
+                touchAction: "pan-y",
+                overscrollBehavior: "contain",
+                WebkitTapHighlightColor: "transparent",
                 background: "rgba(0, 0, 0, 0.35)",
                 borderRadius: "8px",
                 padding: "12px 14px",
@@ -1103,43 +1356,31 @@ const OverlayResultsCard: FC = () => {
           {state.detailsOpen && selectedWord && (
             <div
               style={{
-                background: "rgba(0, 0, 0, 0.38)",
+                flex: 1,
+                minHeight: 0,
+                background: "rgba(0, 0, 0, 0.34)",
                 borderRadius: "8px",
-                padding: "12px 14px",
-                border: "1px solid rgba(255, 255, 255, 0.14)",
+                padding: "10px 14px",
+                border: "1px solid rgba(255, 255, 255, 0.12)",
                 display: "flex",
                 flexDirection: "column",
-                gap: "12px",
+                gap: "8px",
+                overflow: "hidden",
               }}
             >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                <div style={{ fontSize: "14px", fontWeight: "bold", color: "#79c0ff", display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                  <span>
-                    Details — {selectedWord.word.surface}
-                    {surfaceReading(selectedWord.word) && (
-                      <span style={{ fontWeight: "normal", color: "#c9d1d9", marginLeft: "6px" }}>
-                        ({surfaceReading(selectedWord.word)})
-                      </span>
-                    )}
-                  </span>
+              <div style={{ flexShrink: 0, display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "8px", flexWrap: "wrap" }}>
+                <div style={{ fontSize: "17px", fontWeight: "bold", color: "#ffffff" }}>
+                  {selectedWord.word.surface}
+                  {surfaceReading(selectedWord.word) && (
+                    <span style={{ fontSize: "13px", fontWeight: "normal", color: "#c9d1d9", marginLeft: "6px" }}>
+                      ({surfaceReading(selectedWord.word)})
+                    </span>
+                  )}
                 </div>
-                {selectedChoice && (
-                  <button
-                    disabled={savingWord || isSaved}
-                    onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
-                    style={{
-                      background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
-                      border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
-                      color: "#FFFFFF",
-                      padding: "6px 12px",
-                      borderRadius: "6px",
-                      fontSize: "12px",
-                      fontWeight: "bold",
-                      cursor: isSaved ? "default" : "pointer",
-                    }}
-                  >
-                    {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save Selected Sense"}
-                  </button>
+                {activeTab === "senses" && choices.length > 0 && (
+                  <span style={{ fontSize: "11px", color: "rgba(201, 209, 217, 0.8)" }}>
+                    Sense {safeChoiceIdx + 1}/{choices.length}
+                  </span>
                 )}
               </div>
 
@@ -1147,6 +1388,7 @@ const OverlayResultsCard: FC = () => {
                 <div
                   role="alert"
                   style={{
+                    flexShrink: 0,
                     fontSize: "12px",
                     color: "#ff9b9b",
                     background: "rgba(255, 107, 107, 0.14)",
@@ -1158,11 +1400,11 @@ const OverlayResultsCard: FC = () => {
                 </div>
               )}
 
-              {/* Details sub-tabs (switchable via DPAD_LEFT / DPAD_RIGHT or tap) */}
+              {/* Pinned Details sub-tabs (switchable via DPAD_LEFT / DPAD_RIGHT or tap) */}
               {availableTabs.length > 1 && (
                 <div
                   role="tablist"
-                  style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}
+                  style={{ flexShrink: 0, display: "flex", gap: "6px", flexWrap: "wrap", borderBottom: "1px solid rgba(255, 255, 255, 0.1)", paddingBottom: "8px" }}
                 >
                   {availableTabs.map((tab) => {
                     const selected = activeTab === tab;
@@ -1197,13 +1439,69 @@ const OverlayResultsCard: FC = () => {
                 </div>
               )}
 
+              {detailsScrollCue.above && (
+                <button
+                  type="button"
+                  onClick={() => scrollDetailsBy(-160)}
+                  style={{
+                    flexShrink: 0,
+                    minHeight: "26px",
+                    background: "rgba(88, 166, 255, 0.08)",
+                    border: "1px solid rgba(121, 192, 255, 0.2)",
+                    borderRadius: "5px",
+                    color: "#79c0ff",
+                    fontSize: "10px",
+                    fontWeight: 600,
+                    cursor: "pointer",
+                    padding: "2px 8px",
+                    WebkitTapHighlightColor: "transparent",
+                  }}
+                >
+                  ▲ More above
+                </button>
+              )}
+
+              {/* Single scrollable body for whichever Details tab is active */}
+              <div
+                ref={detailsBodyRef}
+                onTouchStart={(e) => {
+                  const t = e.touches[0];
+                  if (t) swipeStartRef.current = { x: t.clientX, y: t.clientY };
+                }}
+                onTouchEnd={(e) => {
+                  const start = swipeStartRef.current;
+                  swipeStartRef.current = null;
+                  const t = e.changedTouches[0];
+                  if (!start || !t || availableTabs.length <= 1) return;
+                  const dx = t.clientX - start.x;
+                  const dy = t.clientY - start.y;
+                  if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+                    shortcutManager.setDetailsTab(stepDetailsTab(availableTabs, activeTab, dx < 0 ? 1 : -1));
+                  }
+                }}
+                onScroll={(e) => {
+                  updateDetailsScrollCue();
+                  if (!restoringScrollRef.current) {
+                    shortcutManager.recordScrollTop("details", e.currentTarget.scrollTop, activeTab);
+                  }
+                }}
+                style={{
+                  flex: 1,
+                  minHeight: 0,
+                  overflowY: "auto",
+                  touchAction: "pan-y",
+                  overscrollBehavior: "contain",
+                  WebkitTapHighlightColor: "transparent",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "8px",
+                  paddingRight: "4px",
+                }}
+              >
               {/* Senses tab */}
               {activeTab === "senses" && (
               <>
-              <div style={{ maxHeight: "220px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "6px" }}>
-                <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px" }}>
-                  Alternate Senses ({choices.length})
-                </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
                 {choices.length > 0 ? (
                   choices.map((choice, cIdx) => {
                     const active = cIdx === safeChoiceIdx;
@@ -1326,6 +1624,7 @@ const OverlayResultsCard: FC = () => {
                   onCacheExplanation={(mode, response) =>
                     shortcutManager.cacheExplanation(sessionId, resultRev, selectedWordIdx, mode, response)
                   }
+                  onExplanationReady={handleExplanationReady}
                   onInteraction={() => shortcutManager.resetAutoDismiss()}
                   onBusyChange={handleGrammarBusyChange}
                 />
@@ -1387,12 +1686,36 @@ const OverlayResultsCard: FC = () => {
 
               {/* Kanji tab */}
               {activeTab === "kanji" && kanjiList.length > 0 && <KanjiDetail kanjiList={kanjiList} />}
+              </div>
+
+              {detailsScrollCue.below && (
+                <button
+                  type="button"
+                  onClick={() => scrollDetailsBy(160)}
+                  style={{
+                    flexShrink: 0,
+                    minHeight: "26px",
+                    background: "rgba(88, 166, 255, 0.08)",
+                    border: "1px solid rgba(121, 192, 255, 0.2)",
+                    borderRadius: "5px",
+                    color: "#79c0ff",
+                    fontSize: "10px",
+                    fontWeight: 600,
+                    cursor: "pointer",
+                    padding: "2px 8px",
+                    WebkitTapHighlightColor: "transparent",
+                  }}
+                >
+                  ▼ More below
+                </button>
+              )}
             </div>
           )}
 
           <div
             style={{
-              marginTop: "10px",
+              flexShrink: 0,
+              marginTop: "8px",
               paddingTop: "8px",
               borderTop: "1px solid rgba(255, 255, 255, 0.08)",
               display: "flex",
@@ -1404,16 +1727,24 @@ const OverlayResultsCard: FC = () => {
           >
             {state.detailsOpen ? (
               <>
+                {(activeTab !== "kanji" || detailsScrollCue.above || detailsScrollCue.below) && (
+                  <span>
+                    {activeTab === "grammar"
+                      ? "▲▼ Select"
+                      : activeTab === "kanji"
+                      ? "▲▼ Scroll"
+                      : "▲▼ Sense"}
+                  </span>
+                )}
                 <span>
                   {activeTab === "grammar"
-                    ? "▲▼ Select"
-                    : activeTab === "kanji"
-                    ? "▲▼ Scroll"
-                    : "▲▼ Sense"}
+                    ? focusedGrammarItem?.kind === "particle"
+                      ? "Ⓐ Pick particle"
+                      : "Ⓐ Run"
+                    : "Ⓐ Save"}
                 </span>
-                <span>{activeTab === "grammar" ? "Ⓐ Run/Pick" : "Ⓐ Save"}</span>
                 {availableTabs.length > 1 && <span>◀▶ Tab</span>}
-                <span>L1/R1 Defined</span>
+                <span>L1/R1 Word</span>
                 {state.historyCount > 1 && <span>L2/R2 History</span>}
                 <span>Ⓧ / Ⓑ Back</span>
               </>
