@@ -34,6 +34,11 @@ import {
   type OverlayView,
 } from "./overlayNav";
 
+import {
+  resolveInputModeTransition,
+  type InputMode,
+} from "./touchInteraction";
+
 export interface RegionPreview {
   visible: boolean;
   x: number;
@@ -56,6 +61,7 @@ export interface OverlayState {
   session: CaptureSession | null;
   historyCount: number;
   historyIndex: number;
+  inputMode: InputMode;
 }
 
 export function resolveRegionBox(
@@ -122,7 +128,9 @@ class ShortcutManager {
   private listeners: Set<StateListener> = new Set();
   private actionListeners: Set<ActionListener> = new Set();
   private autoDismissTimer: ReturnType<typeof setTimeout> | null = null;
-  private autoDismissPaused = false;
+  private explainBusy = false;
+  private touchActive = false;
+  private pendingInputMode: InputMode | null = null;
   private lastInteractionResetAt = 0;
   private previewTimer: ReturnType<typeof setTimeout> | null = null;
   private prevButtons: Set<string> = new Set();
@@ -157,6 +165,7 @@ class ShortcutManager {
     session: null,
     historyCount: 0,
     historyIndex: -1,
+    inputMode: "controller",
   };
 
   private currentTrigger: string = "L4";
@@ -355,13 +364,64 @@ class ShortcutManager {
     this.actionListeners.forEach((fn) => fn(action));
   }
 
+  private isAutoDismissPaused(): boolean {
+    return this.explainBusy || this.touchActive;
+  }
+
+  public setInputMode(mode: InputMode): void {
+    const { next, pending } = resolveInputModeTransition(
+      this.state.inputMode,
+      mode,
+      this.touchActive
+    );
+    this.pendingInputMode = pending;
+    if (next !== this.state.inputMode) {
+      this.updateState({ inputMode: next });
+    }
+  }
+
+  public setTouchActive(active: boolean): void {
+    if (this.touchActive === active) return;
+    const wasPaused = this.isAutoDismissPaused();
+    this.touchActive = active;
+    if (!active && this.pendingInputMode && this.pendingInputMode !== this.state.inputMode) {
+      const next = this.pendingInputMode;
+      this.pendingInputMode = null;
+      this.updateState({ inputMode: next });
+    }
+    const nowPaused = this.isAutoDismissPaused();
+    if (nowPaused && !wasPaused) {
+      if (this.autoDismissTimer) {
+        clearTimeout(this.autoDismissTimer);
+        this.autoDismissTimer = null;
+      }
+    } else if (!nowPaused && wasPaused) {
+      this.resetAutoDismiss();
+    }
+  }
+
+  public openWordDetailsTab(wordIdx: number, tab: DetailsTab): void {
+    let nextHistory = updateActiveHistorySession(this.history, (cur) =>
+      setSessionWord(cur, wordIdx)
+    );
+    nextHistory = updateActiveHistorySession(nextHistory, (cur) =>
+      setSessionDetailsTab(cur, tab)
+    );
+    this.history = nextHistory;
+    this.updateState({
+      detailsOpen: true,
+      session: activeCaptureSession(nextHistory),
+    });
+    this.resetAutoDismiss();
+  }
+
   public resetAutoDismiss(ms?: number): void {
     if (this.autoDismissTimer) {
       clearTimeout(this.autoDismissTimer);
       this.autoDismissTimer = null;
     }
     this.lastInteractionResetAt = Date.now();
-    if (this.state.visible && !this.state.loading && !this.autoDismissPaused) {
+    if (this.state.visible && !this.state.loading && !this.isAutoDismissPaused()) {
       const timeoutMs =
         ms ??
         (this.state.detailsOpen
@@ -382,14 +442,16 @@ class ShortcutManager {
   }
 
   public setAutoDismissPaused(paused: boolean): void {
-    if (this.autoDismissPaused === paused) return;
-    this.autoDismissPaused = paused;
-    if (paused) {
+    if (this.explainBusy === paused) return;
+    const wasPaused = this.isAutoDismissPaused();
+    this.explainBusy = paused;
+    const nowPaused = this.isAutoDismissPaused();
+    if (nowPaused && !wasPaused) {
       if (this.autoDismissTimer) {
         clearTimeout(this.autoDismissTimer);
         this.autoDismissTimer = null;
       }
-    } else {
+    } else if (!nowPaused && wasPaused) {
       this.resetAutoDismiss();
     }
   }
@@ -487,7 +549,7 @@ class ShortcutManager {
 
   public setDetailsOpen(open: boolean): void {
     if (!open) {
-      this.autoDismissPaused = false;
+      this.explainBusy = false;
     } else {
       this.detailsClosedAt = 0;
     }
@@ -519,6 +581,7 @@ class ShortcutManager {
 
   public handleModalCancelDown(): void {
     if (!this.state.visible || this.quickAccessVisible) return;
+    this.setInputMode("controller");
     if (this.bPressTarget === null) {
       this.detailsClosedAt = 0;
       this.bPressTarget = resolveBPressTarget(this.state.detailsOpen, this.state.session !== null);
@@ -604,7 +667,9 @@ class ShortcutManager {
       clearTimeout(this.releaseFallbackTimer);
       this.releaseFallbackTimer = null;
     }
-    this.autoDismissPaused = false;
+    this.explainBusy = false;
+    this.touchActive = false;
+    this.pendingInputMode = null;
     this.bPressTarget = null;
     this.detailsClosedAt = 0;
     this.pendingYRelease = false;
@@ -627,10 +692,12 @@ class ShortcutManager {
       clearTimeout(this.autoDismissTimer);
       this.autoDismissTimer = null;
     }
-    this.autoDismissPaused = false;
 
     // Ensure holding badge & region guide are hidden before taking screenshot
     this.hideRegionPreview();
+    this.explainBusy = false;
+    this.touchActive = false;
+    this.pendingInputMode = null;
     this.bPressTarget = null;
     this.detailsClosedAt = 0;
     this.pendingYRelease = false;
@@ -712,6 +779,7 @@ class ShortcutManager {
 
   public handleModalButton(button: string, repeat = false): void {
     if (!this.modalMounted || !this.evdevFallback || !this.state.visible || this.state.loading || this.quickAccessVisible) return;
+    this.setInputMode("controller");
     if (this.bPressTarget !== null || (repeat && !isRepeatableOverlayButton(button, this.state.detailsOpen))) return;
     if (button === "Y") {
       this.emitAction("recapture");
@@ -758,6 +826,7 @@ class ShortcutManager {
       if (!previous.has(b)) newlyPressed.add(b);
     });
 
+    if (newlyPressed.size > 0) this.setInputMode("controller");
     if (this.handleBButton(buttons, previous)) return;
     if (newlyPressed.size > 0) this.resetAutoDismiss();
     // Re-capture hides the modal to get a clean frame. Wait for Y to be up first.

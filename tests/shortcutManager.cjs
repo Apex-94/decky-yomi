@@ -88,6 +88,7 @@ new Function("exports", "require", "setInterval", "clearInterval", "setTimeout",
   name => {
     if (name === "@decky/ui") return { Router };
     if (name === "./overlayNav") return loadRelativeTs("overlayNav");
+    if (name === "./touchInteraction") return loadRelativeTs("touchInteraction");
     assert.equal(name, "@decky/api");
     return { call };
   },
@@ -609,6 +610,48 @@ async function main() {
   pressed = ["DPAD_RIGHT"];
   await sm.pollButtons();
   assert.deepEqual(actions.splice(0), ["next_word"]);
+  sm.dismiss();
+
+  // Touch mode defers layout change while a finger is active, pauses auto-dismiss
+  // independently of explain busy state, preserves session state, and switches back on controller input.
+  captureOverride = () => ({
+    raw_text: "学校の",
+    words: [
+      { word: { surface: "学校", reading: "がっこう", lemma: "学校", pos: "noun" }, lookup: { query: "学校", entries: [{ kanji: ["学校"], kana: ["がっこう"], senses: [{ glosses: ["school"], pos: [] }], id: 1 }], kanji: [] }, skipped: false },
+      { word: { surface: "の", reading: "の", lemma: "の", pos: "particle" }, lookup: null, skipped: true, grammar: { summary: "の — particle", steps: [], notes: [] } },
+    ],
+    image_path: "",
+    timestamp: "t-touch",
+  });
+  const capTouch = sm.triggerCapture();
+  runCaptureDelay();
+  await capTouch;
+  captureOverride = null;
+  actions.splice(0);
+  assert.equal(sm.getState().inputMode, "controller");
+  sm.openWordDetailsTab(1, "grammar");
+  assert.equal(sm.getState().detailsOpen, true);
+  assert.equal(sm.getState().session.wordIdx, 1);
+  assert.equal(sm.getState().session.detailsTab, "grammar");
+  sm.setTouchActive(true);
+  sm.setInputMode("touch");
+  assert.equal(sm.getState().inputMode, "controller");
+  sm.setTouchActive(false);
+  assert.equal(sm.getState().inputMode, "touch");
+  assert.equal(sm.getState().session.wordIdx, 1);
+  assert.equal(sm.getState().session.detailsTab, "grammar");
+  sm.setAutoDismissPaused(true);
+  sm.setTouchActive(true);
+  sm.setAutoDismissPaused(false);
+  assert.equal(sm.autoDismissTimer, null, "auto-dismiss must stay paused while a finger remains down");
+  sm.setTouchActive(false);
+  pressed = [];
+  await sm.pollButtons();
+  pressed = ["DPAD_RIGHT"];
+  await sm.pollButtons();
+  assert.equal(sm.getState().inputMode, "controller");
+  assert.equal(sm.getState().session.wordIdx, 1);
+  assert.equal(sm.getState().session.detailsTab, "grammar");
   sm.dismiss();
 
   // Switching games clears prior game's history immediately even when the new capture fails.
