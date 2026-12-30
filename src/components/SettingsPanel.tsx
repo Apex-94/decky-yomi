@@ -11,6 +11,7 @@ import {
   TextField,
 } from "@decky/ui";
 import { call } from "../utils/diagnostics";
+import type { ControllerStatus } from "../utils/rpc";
 import { openFilePicker, FileSelectionType, toaster, useQuickAccessVisible } from "@decky/api";
 import { DownloadManager } from "./DownloadManager";
 import { shortcutManager, resolveRegionBox } from "../utils/shortcutManager";
@@ -36,6 +37,7 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
   const [customDicts, setCustomDicts] = useState<CustomDictInfo[]>([]);
   const [pinPreview, setPinPreview] = useState(false);
   const [aiStatus, setAiStatus] = useState<AIStatus | null>(null);
+  const [controllerStatus, setControllerStatus] = useState<ControllerStatus | null>(null);
   const [detectingRegion, setDetectingRegion] = useState(false);
   const [aiActionStatus, setAiActionStatus] = useState<string | null>(null);
   const [slmEndpointDraft, setSlmEndpointDraft] = useState("");
@@ -92,6 +94,25 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
       clearTimeout(stallTimer);
     };
   }, []);
+
+  useEffect(() => {
+    if (!quickAccessVisible) return;
+    let alive = true;
+    const refreshControllerStatus = async () => {
+      try {
+        const res = await call("get_controller_status");
+        if (alive && res?.success) setControllerStatus(res.status);
+      } catch {
+        // backend still starting; next tick retries
+      }
+    };
+    void refreshControllerStatus();
+    const controllerPoll = setInterval(() => void refreshControllerStatus(), 2000);
+    return () => {
+      alive = false;
+      clearInterval(controllerPoll);
+    };
+  }, [quickAccessVisible]);
 
   const updateSettingsBatch = async (patch: Partial<Settings>) => {
     if (!settings) return;
@@ -323,6 +344,41 @@ export const SettingsPanel: FC<SettingsPanelProps> = ({
             onChange={(opt) => updateSetting("hotkey_trigger", opt.data)}
           />
         </PanelSectionRow>
+        {controllerStatus && (() => {
+          const sources: string[] = [];
+          if (controllerStatus.primary.path) {
+            const label =
+              controllerStatus.primary.kind === "inputplumber" ? "Virtual Steam Deck" : "Steam Deck";
+            sources.push(`${label} (${controllerStatus.primary.path})`);
+          }
+          if (controllerStatus.steam_controllers.opened.length > 0) {
+            const active = controllerStatus.steam_controllers.active;
+            sources.push(
+              active.length > 0
+                ? `Steam Controller (${active.join(", ")})`
+                : `Steam Controller ready (${controllerStatus.steam_controllers.opened.length} node(s), waiting for input)`
+            );
+          }
+          if (controllerStatus.evdev.length > 0) {
+            sources.push(`Gamepad: ${controllerStatus.evdev.join(", ")}`);
+          }
+          if (controllerStatus.ring_active) {
+            sources.push("DroidDeck ring");
+          }
+          const hasPaddles =
+            Boolean(controllerStatus.primary.path) ||
+            controllerStatus.steam_controllers.opened.length > 0 ||
+            controllerStatus.ring_active;
+          return (
+            <PanelSectionRow>
+              <small style={{ opacity: hasPaddles ? 0.78 : 0.95, color: hasPaddles ? undefined : "#f6b24c" }}>
+                {sources.length > 0
+                  ? `Active input: ${sources.join(" · ")}`
+                  : "No Steam Deck, Steam Controller, or gamepad detected yet (will auto-connect)."}
+              </small>
+            </PanelSectionRow>
+          );
+        })()}
       </PanelSection>
 
       {/* ── OCR Engine & Processing ── */}

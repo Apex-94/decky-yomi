@@ -2645,6 +2645,23 @@ class Plugin:
             }
         return {"success": False, "buttons": []}
 
+    async def get_controller_status(self) -> dict:
+        """Return live controller monitor diagnostics."""
+        monitor = getattr(self, "controller_monitor", None)
+        if monitor and hasattr(monitor, "get_status"):
+            return {"success": True, "status": monitor.get_status()}
+        return {
+            "success": False,
+            "status": {
+                "running": False,
+                "pressed": [],
+                "primary": {"path": None, "kind": None},
+                "steam_controllers": {"opened": [], "active": [], "errors": 0},
+                "evdev": [],
+                "ring_active": False,
+            },
+        }
+
     @traced
     async def get_latest_result(self) -> dict:
         """Return the most recent analysis result."""
