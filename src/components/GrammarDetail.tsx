@@ -37,7 +37,10 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
   onInteraction,
   onBusyChange,
 }) => {
-  const [explainingMode, setExplainingMode] = useState<"word" | "sentence" | null>(null);
+  const [explainingState, setExplainingState] = useState<{
+    scope: string;
+    mode: "word" | "sentence";
+  } | null>(null);
   const [explanationMode, setExplanationMode] = useState<"word" | "sentence">(() =>
     cachedWord ? "word" : cachedSentence ? "sentence" : "word"
   );
@@ -92,7 +95,9 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
       ? scopedLocal
       : activeCached ?? scopedLocal;
   const activeExplainingMode =
-    activeScopeRef.current === scopeKey ? explainingMode : null;
+    explainingState && explainingState.scope === scopeKey
+      ? explainingState.mode
+      : null;
 
   const firstEntry = wordResult.lookup?.entries?.[0];
   const resolvedHeadword =
@@ -114,7 +119,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
     const reqScope = scopeKey;
     onInteraction?.();
     onBusyChangeRef.current?.(true);
-    setExplainingMode(mode);
+    setExplainingState({ scope: reqScope, mode });
     setExplanationMode(mode);
     setLocalResult(null);
     try {
@@ -164,7 +169,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
         seq === requestSeqRef.current &&
         activeScopeRef.current === reqScope
       ) {
-        setExplainingMode(null);
+        setExplainingState((prev) => (prev && prev.scope === reqScope ? null : prev));
         onBusyChangeRef.current?.(false);
         onInteraction?.();
       }

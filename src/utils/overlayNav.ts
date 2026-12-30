@@ -269,3 +269,73 @@ export function stepFocusIndex(
   if (itemCount <= 0) return 0;
   return wrapIndex(current + dir, itemCount);
 }
+
+export const MAX_CAPTURE_HISTORY = 5;
+
+export interface CaptureHistoryState {
+  sessions: CaptureSession[];
+  index: number;
+}
+
+export function emptyCaptureHistory(): CaptureHistoryState {
+  return { sessions: [], index: -1 };
+}
+
+export function activeCaptureSession(
+  history: CaptureHistoryState
+): CaptureSession | null {
+  if (history.index < 0 || history.index >= history.sessions.length) return null;
+  return history.sessions[history.index];
+}
+
+/**
+ * Append a new CaptureSession to the bounded history ring.
+ * Clears prior entries when appId changes so words from one game never leak into another.
+ */
+export function pushCaptureSession(
+  history: CaptureHistoryState,
+  session: CaptureSession,
+  maxLen: number = MAX_CAPTURE_HISTORY
+): CaptureHistoryState {
+  const base = clearHistoryIfDifferentApp(history, session.appId).sessions;
+  const combined = [...base, session];
+  const trimmed =
+    combined.length > maxLen ? combined.slice(combined.length - maxLen) : combined;
+  return { sessions: trimmed, index: trimmed.length - 1 };
+}
+
+export function updateActiveHistorySession(
+  history: CaptureHistoryState,
+  updater: (session: CaptureSession) => CaptureSession
+): CaptureHistoryState {
+  const current = activeCaptureSession(history);
+  if (!current) return history;
+  const updated = updater(current);
+  if (updated === current) return history;
+  const sessions = history.sessions.slice();
+  sessions[history.index] = updated;
+  return { sessions, index: history.index };
+}
+
+/** Clamp history navigation to [0, len - 1] with no wraparound. */
+export function stepCaptureHistory(
+  history: CaptureHistoryState,
+  dir: 1 | -1
+): CaptureHistoryState {
+  const len = history.sessions.length;
+  if (len === 0) return history;
+  const nextIdx = Math.max(0, Math.min(len - 1, history.index + dir));
+  if (nextIdx === history.index) return history;
+  return { sessions: history.sessions, index: nextIdx };
+}
+
+export function clearHistoryIfDifferentApp(
+  history: CaptureHistoryState,
+  appId: string
+): CaptureHistoryState {
+  const latest = history.sessions[history.sessions.length - 1];
+  if (latest && latest.appId !== appId) {
+    return emptyCaptureHistory();
+  }
+  return history;
+}

@@ -13,8 +13,35 @@ let evdevFallback = false;
 let hidrawSuccess = true;
 const Router = {};
 const capturedApps = [];
+let captureOverride = null;
 async function call(route, region, appId) {
-  if (route === "capture_and_analyze") capturedApps.push(appId);
+  if (route === "capture_and_analyze") {
+    capturedApps.push(appId);
+    if (captureOverride) return captureOverride();
+    return {
+      raw_text: "漢",
+      words: [
+        {
+          word: { surface: "漢", reading: "かん", lemma: "漢", pos: "noun" },
+          lookup: {
+            query: "漢",
+            entries: [
+              {
+                kanji: ["漢"],
+                kana: ["かん"],
+                senses: [{ glosses: ["a"], pos: [] }, { glosses: ["b"], pos: [] }, { glosses: ["c"], pos: [] }],
+                id: 1,
+              },
+            ],
+            kanji: [{ character: "漢", meanings: ["China"], on_readings: ["カン"], kun_readings: [] }],
+          },
+          skipped: false,
+        },
+      ],
+      image_path: "",
+      timestamp: `t-${capturedApps.length}`,
+    };
+  }
   if (route === "get_settings") return { hotkey_trigger: "L4" };
   if (route === "get_hidraw_button_state") {
     return hidrawSuccess
@@ -434,6 +461,123 @@ async function main() {
   sm.dismiss();
   await capture;
   assert.equal(sm.getState().visible, false);
+
+  // Capture history ring: L2/R2 step across captures, preserving per-capture state,
+  // updateResult replaces in place, failed capture preserves prior history, and game switch clears.
+  actions.splice(0);
+  Router.MainRunningApp = { appid: 500 };
+  const cap1 = sm.triggerCapture();
+  runCaptureDelay();
+  await cap1;
+  const s1Id = sm.getState().session.id;
+  sm.selectSense(0, 2);
+  sm.markSaved(s1Id, 0, "0/-1/0/2");
+  sm.setDetailsTab("kanji");
+
+  const cap2 = sm.triggerCapture();
+  runCaptureDelay();
+  await cap2;
+  assert.equal(sm.getState().historyCount, 2);
+  assert.equal(sm.getState().historyIndex, 1);
+  const s2Id = sm.getState().session.id;
+
+  // In-place OCR hint flip updates active slot without duplicating history.
+  sm.updateResult({ raw_text: "flipped", words: [], image_path: "", timestamp: "t-flip" });
+  assert.equal(sm.getState().historyCount, 2);
+  assert.equal(sm.getState().session.id, s2Id);
+  assert.equal(sm.getState().session.resultRev, 1);
+
+  // Failed capture preserves prior history; L2 restores latest valid session even if user was viewing index 0.
+  sm.stepHistory(-1);
+  assert.equal(sm.getState().historyIndex, 0);
+  captureOverride = () => ({ error: "No text detected" });
+  const failedCap = sm.triggerCapture();
+  runCaptureDelay();
+  await failedCap;
+  captureOverride = null;
+  assert.equal(sm.getState().error, "No text detected");
+  assert.equal(sm.getState().historyCount, 2);
+  pressed = [];
+  await sm.pollButtons();
+  // R2 is ignored on error cards; L2 restores latest valid capture (s2Id).
+  pressed = ["R2"];
+  await sm.pollButtons();
+  pressed = [];
+  await sm.pollButtons();
+  pressed = ["L2"];
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), ["prev_capture"]);
+  sm.stepHistory(-1);
+  assert.equal(sm.getState().error, null);
+  assert.equal(sm.getState().session.id, s2Id);
+  assert.equal(sm.getState().historyIndex, 1);
+
+  // R2 at tail is suppressed (does not swallow simultaneous input); L2 -> R2 via pollButtons works.
+  pressed = [];
+  await sm.pollButtons();
+  pressed = ["R2"];
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), []);
+  pressed = [];
+  await sm.pollButtons();
+  pressed = ["L2"];
+  await sm.pollButtons();
+  pressed = [];
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), ["prev_capture"]);
+  sm.stepHistory(-1);
+  assert.equal(sm.getState().session.id, s1Id);
+  assert.equal(sm.getState().session.senseByWord[0], 2);
+  assert.deepEqual(sm.getState().session.savedKeys, ["0/-1/0/2"]);
+  assert.equal(sm.getState().session.detailsTab, "kanji");
+
+  // Clamping at oldest entry does not wrap; L2 at index 0 is suppressed; R2 via pollButtons returns forward.
+  pressed = ["L2"];
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), []);
+  pressed = [];
+  await sm.pollButtons();
+  pressed = ["R2"];
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), ["next_capture"]);
+  sm.stepHistory(1);
+  assert.equal(sm.getState().session.id, s2Id);
+
+  // evdevFallback suppresses L2/R2 repeats while allowing single presses.
+  evdevFallback = true;
+  pressed = [];
+  await sm.pollButtons();
+  sm.handleModalButton("L2", false);
+  sm.handleModalButton("L2", true);
+  assert.deepEqual(actions.splice(0), ["prev_capture"]);
+  evdevFallback = false;
+  await sm.pollButtons();
+
+  // B stays sacred (never steps history — dismisses directly from compact).
+  pressed = [];
+  await sm.pollButtons();
+  pressed = ["B"];
+  await sm.pollButtons();
+  pressed = [];
+  await sm.pollButtons();
+  assert.equal(sm.getState().visible, false);
+  assert.equal(sm.getState().historyCount, 2);
+
+  // Switching games clears prior game's history immediately even when the new capture fails.
+  Router.MainRunningApp = { appid: 600 };
+  captureOverride = () => { throw new Error("boom"); };
+  const capOtherFail = sm.triggerCapture();
+  assert.equal(sm.getState().historyCount, 0);
+  runCaptureDelay();
+  await capOtherFail;
+  captureOverride = null;
+  assert.equal(sm.getState().historyCount, 0);
+  assert.equal(sm.getState().error, "Error: boom");
+
+  const capOtherGame = sm.triggerCapture();
+  runCaptureDelay();
+  await capOtherGame;
+  assert.equal(sm.getState().historyCount, 1);
 
   unsub();
   sm.stop();

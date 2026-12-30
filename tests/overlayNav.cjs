@@ -158,5 +158,30 @@ assert.equal(nav.isRepeatableOverlayButton("DPAD_LEFT", true), false);
 assert.equal(nav.isRepeatableOverlayButton("DPAD_RIGHT", true), false);
 assert.equal(nav.isRepeatableOverlayButton("DPAD_UP", true), true);
 assert.equal(nav.isRepeatableOverlayButton("DPAD_DOWN", true), true);
+assert.equal(nav.isRepeatableOverlayButton("L2", false), false);
+assert.equal(nav.isRepeatableOverlayButton("R2", true), false);
+
+// Bounded capture history ring: caps at MAX_CAPTURE_HISTORY, clamps without wrap, clears on game switch.
+let hist = nav.emptyCaptureHistory();
+assert.equal(nav.activeCaptureSession(hist), null);
+for (let i = 1; i <= 7; i++) {
+  hist = nav.pushCaptureSession(hist, nav.createCaptureSession(i, "42", { raw_text: `s${i}`, words: [], image_path: "", timestamp: `t${i}` }));
+}
+assert.equal(hist.sessions.length, nav.MAX_CAPTURE_HISTORY);
+assert.deepEqual(hist.sessions.map(s => s.id), [3, 4, 5, 6, 7]);
+assert.equal(hist.index, 4);
+assert.equal(nav.stepCaptureHistory(hist, 1), hist);
+const prevHist = nav.stepCaptureHistory(hist, -1);
+assert.equal(prevHist.index, 3);
+assert.equal(nav.activeCaptureSession(prevHist).id, 6);
+const updatedHist = nav.updateActiveHistorySession(prevHist, s => nav.addSessionSavedKey(s, "0/-1/0/0"));
+assert.deepEqual(updatedHist.sessions[3].savedKeys, ["0/-1/0/0"]);
+assert.deepEqual(updatedHist.sessions[4].savedKeys, []);
+const newGameHist = nav.pushCaptureSession(updatedHist, nav.createCaptureSession(8, "73", { raw_text: "new", words: [], image_path: "", timestamp: "t8" }));
+assert.equal(newGameHist.sessions.length, 1);
+assert.equal(newGameHist.index, 0);
+assert.equal(newGameHist.sessions[0].id, 8);
+assert.equal(nav.clearHistoryIfDifferentApp(newGameHist, "73"), newGameHist);
+assert.equal(nav.clearHistoryIfDifferentApp(newGameHist, "99").sessions.length, 0);
 
 console.log("OverlayNav state tests passed.");

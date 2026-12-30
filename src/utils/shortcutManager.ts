@@ -10,9 +10,13 @@ const call = <K extends BackendRoute>(
 import type { AnalysisResult, Settings } from "./types";
 import type { ExplainResponse } from "./rpc";
 import {
+  activeCaptureSession,
   addSessionSavedKey,
+  clearHistoryIfDifferentApp,
   createCaptureSession,
+  emptyCaptureHistory,
   isRepeatableOverlayButton,
+  pushCaptureSession,
   replaceSessionResult,
   resolveBPressTarget,
   setSessionDetailsTab,
@@ -20,7 +24,10 @@ import {
   setSessionScrollTop,
   setSessionSense,
   setSessionWord,
+  stepCaptureHistory,
+  updateActiveHistorySession,
   type BPressTarget,
+  type CaptureHistoryState,
   type CaptureSession,
   type DetailsTab,
   type ExplainMode,
@@ -47,6 +54,8 @@ export interface OverlayState {
   detailsOpen: boolean;
   regionPreview: RegionPreview;
   session: CaptureSession | null;
+  historyCount: number;
+  historyIndex: number;
 }
 
 export function resolveRegionBox(
@@ -90,6 +99,8 @@ export type OverlayAction =
   | "next_entry"
   | "prev_tab"
   | "next_tab"
+  | "prev_capture"
+  | "next_capture"
   | "save_word"
   | "toggle_details"
   | "back"
@@ -127,6 +138,7 @@ class ShortcutManager {
   private modalMounted = false;
   private captureId = 0;
   private closeOnRelease = false;
+  private history: CaptureHistoryState = emptyCaptureHistory();
 
   private state: OverlayState = {
     visible: false,
@@ -139,41 +151,77 @@ class ShortcutManager {
     detailsOpen: false,
     regionPreview: { visible: false, x: 0, y: 70, w: 100, h: 30, pinned: false },
     session: null,
+    historyCount: 0,
+    historyIndex: -1,
   };
 
   private currentTrigger: string = "L4";
   private isRunning = false;
 
   public updateResult(result: AnalysisResult): void {
-    const nextSession = this.state.session
-      ? replaceSessionResult(this.state.session, result)
-      : createCaptureSession(++this.captureId, String((Router as { MainRunningApp?: { appid?: unknown } })?.MainRunningApp?.appid ?? ""), result);
-    this.updateState({ result, error: null, session: nextSession });
+    const active = activeCaptureSession(this.history);
+    if (this.state.session && active) {
+      const nextHistory = updateActiveHistorySession(this.history, (s) =>
+        replaceSessionResult(s, result)
+      );
+      this.history = nextHistory;
+      this.updateState({ error: null, session: activeCaptureSession(nextHistory) });
+    } else {
+      const appId = String((Router as { MainRunningApp?: { appid?: unknown } })?.MainRunningApp?.appid ?? "");
+      const session = createCaptureSession(++this.captureId, appId, result);
+      this.history = pushCaptureSession(this.history, session);
+      this.updateState({ error: null, session });
+    }
     this.resetAutoDismiss(30000);
   }
 
-  public selectWord(wordIdx: number): void {
-    if (!this.state.session) return;
-    const next = setSessionWord(this.state.session, wordIdx);
-    if (next !== this.state.session) {
-      this.updateState({ session: next });
+  public stepHistory(dir: 1 | -1): void {
+    if (this.history.sessions.length === 0) return;
+    // From an error card, L2 always restores the latest valid capture before walking further back.
+    if (this.state.error && dir === -1) {
+      const latestIdx = this.history.sessions.length - 1;
+      this.history = { sessions: this.history.sessions, index: latestIdx };
+      const restored = activeCaptureSession(this.history);
+      if (restored) {
+        this.updateState({ error: null, session: restored, detailsOpen: false });
+        this.resetAutoDismiss();
+      }
+      return;
     }
+    if (this.state.error) return;
+    const nextHistory = stepCaptureHistory(this.history, dir);
+    if (nextHistory === this.history) return;
+    this.history = nextHistory;
+    const session = activeCaptureSession(nextHistory);
+    this.updateState({ error: null, session });
+    this.resetAutoDismiss();
+  }
+
+  public selectWord(wordIdx: number): void {
+    const nextHistory = updateActiveHistorySession(this.history, (s) => setSessionWord(s, wordIdx));
+    if (nextHistory === this.history) return;
+    this.history = nextHistory;
+    this.updateState({ session: activeCaptureSession(nextHistory) });
   }
 
   public selectSense(wordIdx: number, senseIdx: number): void {
-    if (!this.state.session) return;
-    const next = setSessionSense(this.state.session, wordIdx, senseIdx);
-    if (next !== this.state.session) {
-      this.updateState({ session: next });
-    }
+    const nextHistory = updateActiveHistorySession(this.history, (s) =>
+      setSessionSense(s, wordIdx, senseIdx)
+    );
+    if (nextHistory === this.history) return;
+    this.history = nextHistory;
+    this.updateState({ session: activeCaptureSession(nextHistory) });
   }
 
   public markSaved(sessionId: number, resultRev: number, key: string): boolean {
-    const s = this.state.session;
-    if (!s || s.id !== sessionId || s.resultRev !== resultRev) return false;
-    const next = addSessionSavedKey(s, key);
-    if (next !== s) {
-      this.updateState({ session: next });
+    const active = activeCaptureSession(this.history);
+    if (!active || active.id !== sessionId || active.resultRev !== resultRev) return false;
+    const nextHistory = updateActiveHistorySession(this.history, (cur) =>
+      cur.id === sessionId && cur.resultRev === resultRev ? addSessionSavedKey(cur, key) : cur
+    );
+    if (nextHistory !== this.history) {
+      this.history = nextHistory;
+      this.updateState({ session: activeCaptureSession(nextHistory) });
     }
     return true;
   }
@@ -185,30 +233,41 @@ class ShortcutManager {
     mode: ExplainMode,
     response: ExplainResponse
   ): boolean {
-    const s = this.state.session;
-    if (!s || s.id !== sessionId || s.resultRev !== resultRev) return false;
-    const next = setSessionExplanation(s, wordIdx, mode, response);
-    if (next !== s) {
-      this.updateState({ session: next });
-    }
-    return next !== s;
+    const active = activeCaptureSession(this.history);
+    if (!active || active.id !== sessionId || active.resultRev !== resultRev) return false;
+    const nextHistory = updateActiveHistorySession(this.history, (cur) =>
+      cur.id === sessionId && cur.resultRev === resultRev
+        ? setSessionExplanation(cur, wordIdx, mode, response)
+        : cur
+    );
+    if (nextHistory === this.history) return false;
+    this.history = nextHistory;
+    this.updateState({ session: activeCaptureSession(nextHistory) });
+    return true;
   }
 
   /** Record scroll offset quietly without triggering a React re-render per frame. */
   public recordScrollTop(view: OverlayView, scrollTop: number, tab?: DetailsTab): void {
-    if (!this.state.session) return;
-    const next = setSessionScrollTop(this.state.session, view, scrollTop, tab);
-    if (next !== this.state.session) {
-      this.state = { ...this.state, session: next };
-    }
+    const nextHistory = updateActiveHistorySession(this.history, (cur) =>
+      setSessionScrollTop(cur, view, scrollTop, tab)
+    );
+    if (nextHistory === this.history) return;
+    this.history = nextHistory;
+    this.state = {
+      ...this.state,
+      session: activeCaptureSession(nextHistory),
+      historyCount: nextHistory.sessions.length,
+      historyIndex: nextHistory.index,
+    };
   }
 
   public setDetailsTab(tab: DetailsTab): void {
-    const s = this.state.session;
-    if (!s) return;
-    const next = setSessionDetailsTab(s, tab);
-    if (next === s) return;
-    this.updateState({ session: next });
+    const nextHistory = updateActiveHistorySession(this.history, (cur) =>
+      setSessionDetailsTab(cur, tab)
+    );
+    if (nextHistory === this.history) return;
+    this.history = nextHistory;
+    this.updateState({ session: activeCaptureSession(nextHistory) });
     this.resetAutoDismiss();
   }
 
@@ -320,14 +379,21 @@ class ShortcutManager {
 
   private updateState(partial: Partial<OverlayState>): void {
     let next: OverlayState = { ...this.state, ...partial };
-    // Keep session and result aligned as a single source of truth even if tests patch result directly.
+    // Keep session, result, and history metadata aligned as a single source of truth.
     if (partial.session !== undefined) {
       next.result = partial.session ? partial.session.result : null;
     } else if (partial.result !== undefined) {
-      next.session = partial.result
-        ? createCaptureSession(++this.captureId, String((Router as { MainRunningApp?: { appid?: unknown } })?.MainRunningApp?.appid ?? ""), partial.result)
-        : null;
+      if (partial.result) {
+        const appId = String((Router as { MainRunningApp?: { appid?: unknown } })?.MainRunningApp?.appid ?? "");
+        const session = createCaptureSession(++this.captureId, appId, partial.result);
+        this.history = pushCaptureSession(this.history, session);
+        next.session = session;
+      } else {
+        next.session = null;
+      }
     }
+    next.historyCount = this.history.sessions.length;
+    next.historyIndex = this.history.index;
     if (next.detailsOpen && !next.session) {
       next = { ...next, detailsOpen: false };
     }
@@ -537,6 +603,8 @@ class ShortcutManager {
     this.pendingYRelease = false;
     this.navRepeatState = null;
     const appId = String((Router as { MainRunningApp?: { appid?: unknown } })?.MainRunningApp?.appid ?? "");
+    // Clear history immediately on game switch so an error card never links to the prior game.
+    this.history = clearHistoryIfDifferentApp(this.history, appId);
     this.updateState({
       visible: false,
       holding: false,
@@ -581,6 +649,7 @@ class ShortcutManager {
         });
       } else {
         const session = createCaptureSession(captureId, appId, result);
+        this.history = pushCaptureSession(this.history, session);
         this.updateState({
           visible: true,
           loading: false,
@@ -662,6 +731,20 @@ class ShortcutManager {
     if (this.pendingYRelease && !buttons.has("Y")) {
       this.pendingYRelease = false;
       this.emitAction("recapture");
+      return;
+    }
+    // History stepping respects bounds so edge triggers never swallow simultaneous inputs.
+    const canStepBack = this.state.error
+      ? this.history.sessions.length > 0
+      : this.history.index > 0;
+    const canStepForward =
+      !this.state.error && this.history.index < this.history.sessions.length - 1;
+    if (newlyPressed.has("L2") && canStepBack) {
+      this.emitAction("prev_capture");
+      return;
+    }
+    if (newlyPressed.has("R2") && canStepForward) {
+      this.emitAction("next_capture");
       return;
     }
     if (this.state.error || !this.state.result) return;

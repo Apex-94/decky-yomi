@@ -240,7 +240,7 @@ function formatHeadword(choice: SenseChoice | undefined, fallbackSurface: string
 
 const OverlayResultsCard: FC = () => {
   const [state, setState] = useState<OverlayState>(shortcutManager.getState());
-  const [savingWord, setSavingWord] = useState<boolean>(false);
+  const [savingKeys, setSavingKeys] = useState<Set<string>>(() => new Set());
   const [saveErrorState, setSaveErrorState] = useState<{ scope: string; message: string } | null>(null);
   const [grammarFocusState, setGrammarFocusState] = useState<{ scope: string; idx: number }>({ scope: "", idx: 0 });
   const [explainTrigger, setExplainTrigger] = useState<{ seq: number; scope: string; mode: ExplainMode } | null>(null);
@@ -273,6 +273,8 @@ const OverlayResultsCard: FC = () => {
   const selectedChoice = choices[safeChoiceIdx];
   const savedSet = new Set(session?.savedKeys ?? []);
   const saveKey = selectedChoice ? senseSaveKey(selectedChoice, selectedWordIdx) : "";
+  const savingEntryKey = saveKey ? `${sessionId}:${resultRev}:${saveKey}` : "";
+  const savingWord = savingEntryKey !== "" && savingKeys.has(savingEntryKey);
   const isSaved = saveKey !== "" && savedSet.has(saveKey);
   const saveScope = `${sessionId}:${resultRev}:${selectedWordIdx}:${safeChoiceIdx}`;
   const saveError = saveErrorState?.scope === saveScope ? saveErrorState.message : "";
@@ -389,7 +391,8 @@ const OverlayResultsCard: FC = () => {
       const reqScope = saveScopeRef.current;
       shortcutManager.resetAutoDismiss();
       const key = senseSaveKey(choice, wordIdx);
-      setSavingWord(true);
+      const entryKey = `${reqSessionId}:${reqResultRev}:${key}`;
+      setSavingKeys((prev) => new Set(prev).add(entryKey));
       setSaveErrorState(null);
       try {
         await saveSenseChoice(choice, rawText);
@@ -398,13 +401,17 @@ const OverlayResultsCard: FC = () => {
         if (saveScopeRef.current === reqScope) {
           setSaveErrorState({ scope: reqScope, message: String(error) });
         }
+      } finally {
+        setSavingKeys((prev) => {
+          if (!prev.has(entryKey)) return prev;
+          const next = new Set(prev);
+          next.delete(entryKey);
+          return next;
+        });
       }
       const latest = shortcutManager.getState().session;
       if (latest && latest.id === reqSessionId && latest.resultRev === reqResultRev) {
-        setSavingWord(false);
         shortcutManager.resetAutoDismiss();
-      } else if (!latest) {
-        setSavingWord(false);
       }
     },
     [rawText, sessionId, resultRev]
@@ -469,6 +476,14 @@ const OverlayResultsCard: FC = () => {
       }
       if (action === "recapture") {
         shortcutManager.triggerCapture();
+        return;
+      }
+      if (action === "prev_capture") {
+        shortcutManager.stepHistory(-1);
+        return;
+      }
+      if (action === "next_capture") {
+        shortcutManager.stepHistory(1);
         return;
       }
       if (action === "toggle_details" || action === "back") {
@@ -735,6 +750,24 @@ const OverlayResultsCard: FC = () => {
                   📐 Adjust Region
                 </button>
               )}
+              {state.historyCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => shortcutManager.stepHistory(-1)}
+                  style={{
+                    background: "rgba(255, 255, 255, 0.12)",
+                    border: "1px solid rgba(255, 255, 255, 0.25)",
+                    color: "#FFFFFF",
+                    padding: "6px 12px",
+                    borderRadius: "6px",
+                    cursor: "pointer",
+                    fontSize: "12px",
+                    fontWeight: "bold",
+                  }}
+                >
+                  ◀ Previous
+                </button>
+              )}
               <button
                 onClick={() => shortcutManager.dismiss()}
                 style={{
@@ -750,7 +783,7 @@ const OverlayResultsCard: FC = () => {
                 ✕ Close
               </button>
               <span style={{ marginLeft: "auto", fontSize: "11px", color: "rgba(255, 255, 255, 0.65)" }}>
-                Ⓨ Retry · Ⓑ Close
+                {state.historyCount > 0 ? "L2 Previous · " : ""}Ⓨ Retry · Ⓑ Close
               </span>
             </div>
           </div>
@@ -808,7 +841,30 @@ const OverlayResultsCard: FC = () => {
                 </div>
               )}
             </div>
-            <div style={{ display: "flex", gap: "8px", flexShrink: 0 }}>
+            <div style={{ display: "flex", gap: "8px", flexShrink: 0, alignItems: "center" }}>
+              {state.historyCount > 1 && (
+                <div style={{ display: "inline-flex", alignItems: "center", gap: "3px", background: "rgba(255, 255, 255, 0.08)", borderRadius: "6px", padding: "2px 4px", fontSize: "11px", color: "#c9d1d9" }}>
+                  <button
+                    type="button"
+                    disabled={state.historyIndex <= 0}
+                    onClick={() => shortcutManager.stepHistory(-1)}
+                    aria-label="Previous capture"
+                    style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex <= 0 ? 0.35 : 1, cursor: state.historyIndex <= 0 ? "default" : "pointer", padding: "2px 4px" }}
+                  >
+                    ◀
+                  </button>
+                  <span>{state.historyIndex + 1}/{state.historyCount}</span>
+                  <button
+                    type="button"
+                    disabled={state.historyIndex >= state.historyCount - 1}
+                    onClick={() => shortcutManager.stepHistory(1)}
+                    aria-label="Next capture"
+                    style={{ background: "none", border: "none", color: "inherit", opacity: state.historyIndex >= state.historyCount - 1 ? 0.35 : 1, cursor: state.historyIndex >= state.historyCount - 1 ? "default" : "pointer", padding: "2px 4px" }}
+                  >
+                    ▶
+                  </button>
+                </div>
+              )}
               {state.detailsOpen ? (
                 <button
                   onClick={() => shortcutManager.closeDetails()}
@@ -1358,6 +1414,7 @@ const OverlayResultsCard: FC = () => {
                 <span>{activeTab === "grammar" ? "Ⓐ Run/Pick" : "Ⓐ Save"}</span>
                 {availableTabs.length > 1 && <span>◀▶ Tab</span>}
                 <span>L1/R1 Defined</span>
+                {state.historyCount > 1 && <span>L2/R2 History</span>}
                 <span>Ⓧ / Ⓑ Back</span>
               </>
             ) : (
@@ -1365,6 +1422,7 @@ const OverlayResultsCard: FC = () => {
                 <span>◀▶ Word</span>
                 <span>L1/R1 Defined</span>
                 <span>▲▼ Sense</span>
+                {state.historyCount > 1 && <span>L2/R2 History</span>}
                 <span>Ⓐ Save</span>
                 <span>Ⓧ Details</span>
                 <span>Ⓨ Re-read</span>
@@ -1407,6 +1465,8 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
             [GamepadButton.DIR_RIGHT]: "DPAD_RIGHT",
             [GamepadButton.BUMPER_LEFT]: "L1",
             [GamepadButton.BUMPER_RIGHT]: "R1",
+            [GamepadButton.TRIGGER_LEFT]: "L2",
+            [GamepadButton.TRIGGER_RIGHT]: "R2",
             [GamepadButton.OK]: "A",
             [GamepadButton.SECONDARY]: "X",
           };
