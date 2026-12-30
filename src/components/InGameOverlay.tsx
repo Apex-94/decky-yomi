@@ -6,6 +6,16 @@ import { toaster } from "@decky/api";
 import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { senseChoices, senseSaveKey, saveSenseChoice, type SenseChoice } from "../utils/vocabulary";
+import {
+  formatDictSourceLabel,
+  findGroupedSenseIndex,
+  groupSenseChoices,
+  isSaveTargetDistinctFromSentence,
+  senseGroupCounterLabel,
+  truncatePreviewText,
+  type GroupedSense,
+  type SenseGroupKind,
+} from "../utils/senseDisplay";
 import { shortcutManager, resolveRegionBox, OverlayState, OverlayAction } from "../utils/shortcutManager";
 import {
   buildContextSentenceWindow,
@@ -280,6 +290,10 @@ const OverlayResultsCard: FC = () => {
   const [grammarFocusState, setGrammarFocusState] = useState<{ scope: string; idx: number }>({ scope: "", idx: 0 });
   const [explainTrigger, setExplainTrigger] = useState<{ seq: number; scope: string; mode: ExplainMode } | null>(null);
   const [expandedSentenceKey, setExpandedSentenceKey] = useState<string | null>(null);
+  const [expandedGroupsState, setExpandedGroupsState] = useState<{ scope: string; groups: SenseGroupKind[] }>({
+    scope: "",
+    groups: [],
+  });
   const [detailsScrollCue, setDetailsScrollCue] = useState<{ above: boolean; below: boolean }>({ above: false, below: false });
   const [compactScrollCue, setCompactScrollCue] = useState<{ above: boolean; below: boolean }>({ above: false, below: false });
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -308,16 +322,27 @@ const OverlayResultsCard: FC = () => {
   const words = state.result?.words || [];
   const selectedWordIdx = session ? Math.min(session.wordIdx, Math.max(0, words.length - 1)) : 0;
   const selectedWord = words[selectedWordIdx];
+  const rawText = state.result?.raw_text ?? "";
+  const selectedSurf = selectedWord?.word.surface || "";
+  const selectedSurfRead = selectedWord ? surfaceReading(selectedWord.word) : "";
   const choices = senseChoices(selectedWord);
-  const rawChoiceIdx = session?.senseByWord[selectedWordIdx] ?? 0;
-  const safeChoiceIdx = Math.min(rawChoiceIdx, Math.max(0, choices.length - 1));
-  const selectedChoice = choices[safeChoiceIdx];
+  const groupedSenses = groupSenseChoices(choices, selectedSurf, selectedSurfRead);
+  const orderedSenses = groupedSenses.ordered;
+  const rawChoiceIdx = session?.senseByWord[selectedWordIdx];
+  const safeChoiceIdx =
+    rawChoiceIdx !== undefined
+      ? Math.min(rawChoiceIdx, Math.max(0, choices.length - 1))
+      : (orderedSenses[0]?.canonicalIndex ?? 0);
+  const activeGroupedIdx = findGroupedSenseIndex(orderedSenses, safeChoiceIdx);
+  const activeGroupedSense = orderedSenses[activeGroupedIdx];
+  const effectiveChoiceIdx = activeGroupedSense?.canonicalIndex ?? safeChoiceIdx;
+  const selectedChoice = activeGroupedSense?.choice ?? choices[effectiveChoiceIdx];
   const savedSet = new Set(session?.savedKeys ?? []);
   const saveKey = selectedChoice ? senseSaveKey(selectedChoice, selectedWordIdx) : "";
   const savingEntryKey = saveKey ? `${sessionId}:${resultRev}:${saveKey}` : "";
   const savingWord = savingEntryKey !== "" && savingKeys.has(savingEntryKey);
   const isSaved = saveKey !== "" && savedSet.has(saveKey);
-  const saveScope = `${sessionId}:${resultRev}:${selectedWordIdx}:${safeChoiceIdx}`;
+  const saveScope = `${sessionId}:${resultRev}:${selectedWordIdx}:${effectiveChoiceIdx}`;
   const saveError = saveErrorState?.scope === saveScope ? saveErrorState.message : "";
   const setSaveError = useCallback(
     (message: string) => setSaveErrorState(message ? { scope: saveScopeRef.current, message } : null),
@@ -326,8 +351,23 @@ const OverlayResultsCard: FC = () => {
 
   saveScopeRef.current = saveScope;
 
-  const rawText = state.result?.raw_text ?? "";
   const detailsScope = `${sessionId}:${resultRev}`;
+  const wordGroupScope = `${detailsScope}:${selectedWordIdx}`;
+  const expandedGroups =
+    expandedGroupsState.scope === wordGroupScope ? expandedGroupsState.groups : [];
+  const toggleSenseGroup = useCallback(
+    (group: SenseGroupKind) => {
+      shortcutManager.resetAutoDismiss();
+      setExpandedGroupsState((prev) => {
+        const current = prev.scope === wordGroupScope ? prev.groups : [];
+        const next = current.includes(group)
+          ? current.filter((g) => g !== group)
+          : [...current, group];
+        return { scope: wordGroupScope, groups: next };
+      });
+    },
+    [wordGroupScope]
+  );
   const sentenceExpanded = state.detailsOpen && expandedSentenceKey === detailsScope;
   const kanjiList = collectKanji(selectedWord);
   const particleItems = words
@@ -335,6 +375,7 @@ const OverlayResultsCard: FC = () => {
     .filter(({ pw }) => pw.skipped && pw.grammar);
   const hasGrammarSection = Boolean(selectedWord?.grammar || rawText);
   const availableTabs = getAvailableDetailsTabs({
+    hasSenses: choices.length > 0,
     hasGrammarOrSentence: hasGrammarSection,
     hasParticles: particleItems.length > 0,
     hasKanji: kanjiList.length > 0,
@@ -456,19 +497,19 @@ const OverlayResultsCard: FC = () => {
     if (state.detailsOpen && activeTab === "senses") {
       const viewKey = `${sessionId}:${resultRev}:${selectedWordIdx}:senses`;
       const prev = prevSenseScrollRef.current;
-      prevSenseScrollRef.current = { key: viewKey, idx: safeChoiceIdx };
+      prevSenseScrollRef.current = { key: viewKey, idx: effectiveChoiceIdx };
       if (prev.key !== viewKey && scrollTargetRef.current.details > 0) {
         updateDetailsScrollCue();
         return;
       }
-      scrollItemIntoContainer(detailsBodyRef.current, detailSenseRefs.current[safeChoiceIdx], 6);
+      scrollItemIntoContainer(detailsBodyRef.current, detailSenseRefs.current[activeGroupedIdx], 6);
       updateDetailsScrollCue();
     } else {
       // Leaving senses unmounts its list items, so returning re-checks visibility.
       prevSenseScrollRef.current = { key: "", idx: -1 };
       if (state.detailsOpen) updateDetailsScrollCue();
     }
-  }, [sessionId, resultRev, selectedWordIdx, state.detailsOpen, activeTab, safeChoiceIdx, updateDetailsScrollCue]);
+  }, [sessionId, resultRev, selectedWordIdx, state.detailsOpen, activeTab, effectiveChoiceIdx, activeGroupedIdx, expandedGroupsState, updateDetailsScrollCue]);
 
   useEffect(() => {
     if (!state.detailsOpen) return;
@@ -540,9 +581,9 @@ const OverlayResultsCard: FC = () => {
   const navContextRef = useRef({
     words,
     selectedWordIdx,
-    safeChoiceIdx,
+    activeGroupedIdx,
+    orderedSenses,
     selectedChoice,
-    choicesLen: choices.length,
     savingWord,
     savedSet,
     detailsOpen: state.detailsOpen,
@@ -556,9 +597,9 @@ const OverlayResultsCard: FC = () => {
   navContextRef.current = {
     words,
     selectedWordIdx,
-    safeChoiceIdx,
+    activeGroupedIdx,
+    orderedSenses,
     selectedChoice,
-    choicesLen: choices.length,
     savingWord,
     savedSet,
     detailsOpen: state.detailsOpen,
@@ -632,13 +673,13 @@ const OverlayResultsCard: FC = () => {
           } else if (ctx.detailsOpen && ctx.activeTab === "kanji") {
             shortcutManager.resetAutoDismiss();
             if (detailsBodyRef.current) detailsBodyRef.current.scrollTop += dir * 120;
-          } else if (ctx.choicesLen > 1) {
+          } else if (ctx.orderedSenses.length > 1) {
             shortcutManager.resetAutoDismiss();
             setSaveErrorState(null);
-            shortcutManager.selectSense(
-              ctx.selectedWordIdx,
-              (ctx.safeChoiceIdx + dir + ctx.choicesLen) % ctx.choicesLen
-            );
+            const nextRow = ctx.orderedSenses[
+              (ctx.activeGroupedIdx + dir + ctx.orderedSenses.length) % ctx.orderedSenses.length
+            ];
+            shortcutManager.selectSense(ctx.selectedWordIdx, nextRow.canonicalIndex);
           }
           break;
         }
@@ -677,7 +718,7 @@ const OverlayResultsCard: FC = () => {
 
   const { headword, reading } = formatHeadword(selectedChoice, selectedWord?.word.surface || "");
   const activePos = selectedChoice?.sense.pos?.length
-    ? selectedChoice.sense.pos.join(", ")
+    ? selectedChoice.sense.pos.map(formatDictSourceLabel).join(", ")
     : selectedChoice?.word.pos || selectedWord?.word.pos || "";
 
   return (
@@ -1045,24 +1086,60 @@ const OverlayResultsCard: FC = () => {
                       </button>
                     </div>
                   )}
-                  {selectedChoice && (
-                    <button
-                      disabled={savingWord || isSaved}
-                      onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
-                      style={{
-                        background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
-                        border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
-                        color: "#FFFFFF",
-                        padding: "6px 12px",
-                        borderRadius: "6px",
-                        fontSize: "12px",
-                        fontWeight: "bold",
-                        cursor: isSaved ? "default" : "pointer",
-                      }}
-                    >
-                      {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save Selected Sense"}
-                    </button>
-                  )}
+                  {selectedChoice && (() => {
+                    const isDistinctTarget = isSaveTargetDistinctFromSentence(
+                      selectedChoice,
+                      selectedSurf,
+                      selectedSurfRead
+                    );
+                    const targetPreview = activeGroupedSense
+                      ? `${activeGroupedSense.headword}${activeGroupedSense.reading ? ` (${activeGroupedSense.reading})` : ""} · ${truncatePreviewText(activeGroupedSense.glossText, 30)}`
+                      : "";
+                    return (
+                      <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "nowrap", minWidth: 0, flex: "0 1 auto", justifyContent: "flex-end" }}>
+                        {targetPreview && (
+                          <span
+                            title={`${activeGroupedSense?.headword ?? ""} ${activeGroupedSense?.reading ? `(${activeGroupedSense.reading})` : ""} — ${activeGroupedSense?.glossText ?? ""}`}
+                            style={{
+                              flex: "0 1 auto",
+                              minWidth: 0,
+                              fontSize: "11px",
+                              color: isDistinctTarget ? "#ffd866" : "rgba(201, 209, 217, 0.8)",
+                              background: isDistinctTarget ? "rgba(240, 180, 41, 0.14)" : "rgba(255, 255, 255, 0.06)",
+                              border: isDistinctTarget ? "1px solid rgba(240, 180, 41, 0.4)" : "1px solid rgba(255, 255, 255, 0.1)",
+                              borderRadius: "5px",
+                              padding: "3px 7px",
+                              maxWidth: "280px",
+                              overflow: "hidden",
+                              whiteSpace: "nowrap",
+                              textOverflow: "ellipsis",
+                            }}
+                          >
+                            {isDistinctTarget ? "Save target: " : "Saving: "}
+                            {targetPreview}
+                          </span>
+                        )}
+                        <button
+                          disabled={savingWord || isSaved}
+                          onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
+                          style={{
+                            flexShrink: 0,
+                            whiteSpace: "nowrap",
+                            background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
+                            border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
+                            color: "#FFFFFF",
+                            padding: "6px 12px",
+                            borderRadius: "6px",
+                            fontSize: "12px",
+                            fontWeight: "bold",
+                            cursor: isSaved ? "default" : "pointer",
+                          }}
+                        >
+                          {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save Selected Sense"}
+                        </button>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -1225,7 +1302,7 @@ const OverlayResultsCard: FC = () => {
                       {activePos}
                     </span>
                   )}
-                  {choices.length > 1 && (
+                  {orderedSenses.length > 1 && (
                     <span
                       style={{
                         display: "inline-flex",
@@ -1242,17 +1319,19 @@ const OverlayResultsCard: FC = () => {
                       <button
                         onClick={() => {
                           setSaveError("");
-                          shortcutManager.selectSense(selectedWordIdx, (safeChoiceIdx - 1 + choices.length) % choices.length);
+                          const nextRow = orderedSenses[(activeGroupedIdx - 1 + orderedSenses.length) % orderedSenses.length];
+                          shortcutManager.selectSense(selectedWordIdx, nextRow.canonicalIndex);
                         }}
                         style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "0 2px" }}
                       >
                         ▲
                       </button>
-                      Sense {safeChoiceIdx + 1}/{choices.length}
+                      {senseGroupCounterLabel(activeGroupedSense, groupedSenses)}
                       <button
                         onClick={() => {
                           setSaveError("");
-                          shortcutManager.selectSense(selectedWordIdx, (safeChoiceIdx + 1) % choices.length);
+                          const nextRow = orderedSenses[(activeGroupedIdx + 1) % orderedSenses.length];
+                          shortcutManager.selectSense(selectedWordIdx, nextRow.canonicalIndex);
                         }}
                         style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "0 2px" }}
                       >
@@ -1282,7 +1361,7 @@ const OverlayResultsCard: FC = () => {
                   {selectedChoice ? (
                     <div>
                       <span style={{ opacity: 0.65, marginRight: "6px" }}>
-                        {selectedChoice.senseIndex + 1}.
+                        {activeGroupedSense ? activeGroupedSense.groupPosition : selectedChoice.senseIndex + 1}.
                       </span>
                       <span>{selectedChoice.sense.glosses.join(", ")}</span>
                     </div>
@@ -1376,10 +1455,17 @@ const OverlayResultsCard: FC = () => {
                       ({surfaceReading(selectedWord.word)})
                     </span>
                   )}
+                  {isSaveTargetDistinctFromSentence(selectedChoice, selectedSurf, selectedSurfRead) && activeGroupedSense && (
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "#ffd866", marginLeft: "10px" }}>
+                      Selected entry: {activeGroupedSense.headword}
+                      {activeGroupedSense.reading ? ` (${activeGroupedSense.reading})` : ""}
+                    </span>
+                  )}
                 </div>
-                {activeTab === "senses" && choices.length > 0 && (
+                {activeTab === "senses" && activeGroupedSense && (
                   <span style={{ fontSize: "11px", color: "rgba(201, 209, 217, 0.8)" }}>
-                    Sense {safeChoiceIdx + 1}/{choices.length}
+                    {senseGroupCounterLabel(activeGroupedSense, groupedSenses)}
+                    {groupedSenses.collapsedCount > 0 ? ` · ${groupedSenses.collapsedCount} dup merged` : ""}
                   </span>
                 )}
               </div>
@@ -1410,7 +1496,7 @@ const OverlayResultsCard: FC = () => {
                     const selected = activeTab === tab;
                     const label =
                       tab === "senses"
-                        ? `Senses (${choices.length})`
+                        ? `Senses (${groupedSenses.primary.length})`
                         : tab === "grammar"
                         ? "Grammar & AI"
                         : `Kanji (${kanjiList.length})`;
@@ -1502,24 +1588,27 @@ const OverlayResultsCard: FC = () => {
               {activeTab === "senses" && (
               <>
               <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-                {choices.length > 0 ? (
-                  choices.map((choice, cIdx) => {
-                    const active = cIdx === safeChoiceIdx;
-                    const choiceSaved = savedSet.has(senseSaveKey(choice, selectedWordIdx));
-                    const chHead = formatHeadword(choice, selectedWord.word.surface);
-                    const chPos = choice.sense.pos?.join(", ") || choice.word.pos;
+                {orderedSenses.length > 0 ? (() => {
+                  const renderSenseRow = (row: GroupedSense, flatIdx: number) => {
+                    const active = row.canonicalIndex === effectiveChoiceIdx;
+                    const choiceSaved = savedSet.has(senseSaveKey(row.choice, selectedWordIdx));
+                    const readingDisplay = [row.reading, ...row.alternateReadings]
+                      .filter(Boolean)
+                      .filter((r) => r !== row.headword)
+                      .join(" / ");
+                    const shouldClamp = row.isCustomDict && row.glossText.length > 140 && !active;
                     return (
                       <button
-                        key={cIdx}
+                        key={`${row.group}-${row.canonicalIndex}`}
                         ref={(el) => {
-                          detailSenseRefs.current[cIdx] = el;
+                          detailSenseRefs.current[flatIdx] = el;
                         }}
                         type="button"
                         aria-pressed={active}
                         onClick={() => {
                           shortcutManager.resetAutoDismiss();
                           setSaveError("");
-                          shortcutManager.selectSense(selectedWordIdx, cIdx);
+                          shortcutManager.selectSense(selectedWordIdx, row.canonicalIndex);
                         }}
                         style={{
                           textAlign: "left",
@@ -1537,17 +1626,37 @@ const OverlayResultsCard: FC = () => {
                         <div style={{ display: "flex", alignItems: "baseline", gap: "8px", flexWrap: "wrap" }}>
                           {active && <span aria-hidden="true">▶</span>}
                           <span style={{ fontWeight: "bold", fontSize: "14px", color: "#79c0ff" }}>
-                            {chHead.headword}
-                            {chHead.reading ? `【${chHead.reading}】` : ""}
+                            {row.headword}
+                            {readingDisplay ? `【${readingDisplay}】` : ""}
                           </span>
-                          {choice.componentIndex >= 0 && (
-                            <span style={{ fontSize: "11px", opacity: 0.75 }}>
-                              ({choice.word.surface})
+                          {row.choice.componentIndex >= 0 && (
+                            <span style={{ fontSize: "11px", opacity: 0.78 }}>
+                              ({row.choice.word.surface})
                             </span>
                           )}
-                          {chPos && chPos !== "unknown" && (
+                          {row.posTags.length > 0 && (
                             <span style={{ fontSize: "10px", background: "rgba(255,255,255,0.12)", padding: "1px 5px", borderRadius: "3px", overflowWrap: "anywhere" }}>
-                              {chPos}
+                              {row.posTags.join(", ")}
+                            </span>
+                          )}
+                          {row.isCustomDict && row.sources.map((src) => (
+                            <span
+                              key={src}
+                              style={{
+                                fontSize: "10px",
+                                color: "#d2e5ff",
+                                background: "rgba(88, 166, 255, 0.16)",
+                                border: "1px solid rgba(121, 192, 255, 0.28)",
+                                padding: "1px 6px",
+                                borderRadius: "999px",
+                              }}
+                            >
+                              {formatDictSourceLabel(src)}
+                            </span>
+                          ))}
+                          {row.alternateReadings.length > 0 && (
+                            <span style={{ fontSize: "10px", opacity: 0.72 }}>
+                              ({row.alternateReadings.length + 1} readings merged)
                             </span>
                           )}
                           {choiceSaved && (
@@ -1556,52 +1665,96 @@ const OverlayResultsCard: FC = () => {
                             </span>
                           )}
                         </div>
-                        <div style={{ marginTop: "4px", fontSize: "13px", color: "#e6edf3", lineHeight: 1.4, whiteSpace: "pre-line", overflowWrap: "anywhere", wordBreak: "break-word" }}>
-                          {choice.senseIndex + 1}. {choice.sense.glosses.join(", ")}
+                        <div
+                          style={{
+                            marginTop: "4px",
+                            fontSize: "13px",
+                            color: "#e6edf3",
+                            lineHeight: 1.4,
+                            whiteSpace: "pre-line",
+                            overflowWrap: "anywhere",
+                            wordBreak: "break-word",
+                            ...(shouldClamp
+                              ? {
+                                  display: "-webkit-box",
+                                  WebkitLineClamp: 3,
+                                  WebkitBoxOrient: "vertical" as const,
+                                  overflow: "hidden",
+                                }
+                              : {}),
+                          }}
+                        >
+                          {row.groupPosition}. {row.glossText}
                         </div>
+                        {shouldClamp && (
+                          <div style={{ marginTop: "3px", fontSize: "10px", color: "#79c0ff", opacity: 0.85 }}>
+                            Select to expand full entry
+                          </div>
+                        )}
                       </button>
                     );
-                  })
-                ) : (
+                  };
+
+                  const sections: Array<{ kind: SenseGroupKind; title: string; rows: GroupedSense[]; collapsible: boolean }> = [
+                    { kind: "primary", title: "", rows: groupedSenses.primary, collapsible: false },
+                    { kind: "other_reading", title: "Other readings", rows: groupedSenses.otherReadings, collapsible: true },
+                    { kind: "dictionary", title: "Dictionary sources", rows: groupedSenses.dictionarySources, collapsible: true },
+                    { kind: "word_part", title: "Word parts", rows: groupedSenses.wordParts, collapsible: true },
+                  ];
+                  let runningIdx = 0;
+                  return sections.map((sec) => {
+                    if (sec.rows.length === 0) return null;
+                    const startIdx = runningIdx;
+                    runningIdx += sec.rows.length;
+                    const isOpen =
+                      !sec.collapsible ||
+                      expandedGroups.includes(sec.kind) ||
+                      activeGroupedSense?.group === sec.kind;
+                    return (
+                      <div key={sec.kind} style={{ display: "flex", flexDirection: "column", gap: "6px", marginTop: sec.collapsible ? "4px" : 0 }}>
+                        {sec.collapsible && (
+                          <button
+                            type="button"
+                            aria-expanded={isOpen}
+                            onClick={() => toggleSenseGroup(sec.kind)}
+                            style={{
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              width: "100%",
+                              background: "rgba(255, 255, 255, 0.04)",
+                              border: "1px solid rgba(255, 255, 255, 0.1)",
+                              borderRadius: "6px",
+                              padding: "6px 10px",
+                              color: "#c9d1d9",
+                              fontSize: "12px",
+                              fontWeight: 600,
+                              cursor: "pointer",
+                            }}
+                          >
+                            <span>
+                              {sec.title} ({sec.rows.length})
+                              {sec.kind === "word_part" && selectedWord.components?.length ? (
+                                <span style={{ fontWeight: 400, opacity: 0.72, marginLeft: "6px" }}>
+                                  · {selectedWord.components.map((p) => p.word.surface).join(", ")}
+                                </span>
+                              ) : null}
+                            </span>
+                            <span aria-hidden="true" style={{ fontSize: "12px", opacity: 0.8 }}>
+                              {isOpen ? "▾" : "›"}
+                            </span>
+                          </button>
+                        )}
+                        {isOpen && sec.rows.map((row, offset) => renderSenseRow(row, startIdx + offset))}
+                      </div>
+                    );
+                  });
+                })() : (
                   <div style={{ fontSize: "12px", opacity: 0.65, fontStyle: "italic" }}>
                     No dictionary senses available for this word.
                   </div>
                 )}
               </div>
-
-              {/* Word Components */}
-              {selectedWord.components && selectedWord.components.length > 0 && (
-                <div style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)", paddingTop: "8px" }}>
-                  <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "6px" }}>
-                    Word Components
-                  </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                    {selectedWord.components.map((part, pIdx) => {
-                      const partReading = surfaceReading(part.word);
-                      const partGloss = part.lookup?.entries?.[0]?.senses?.[0]?.glosses?.slice(0, 2).join(", ");
-                      return (
-                        <div
-                          key={pIdx}
-                          style={{
-                            background: "rgba(255, 255, 255, 0.05)",
-                            border: "1px solid rgba(255, 255, 255, 0.12)",
-                            borderRadius: "6px",
-                            padding: "4px 8px",
-                            fontSize: "12px",
-                            maxWidth: "100%",
-                            overflowWrap: "anywhere",
-                          }}
-                        >
-                          <strong>{part.word.surface}</strong>
-                          {partReading ? ` (${partReading})` : ""}
-                          {part.word.pos ? ` · ${part.word.pos.split(",")[0]}` : ""}
-                          {partGloss ? `: ${partGloss}` : ""}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
               </>
               )}
 

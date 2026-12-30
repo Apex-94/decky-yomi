@@ -142,6 +142,14 @@ assert.deepEqual(
   nav.getAvailableDetailsTabs({ hasGrammarOrSentence: true, hasParticles: false, hasKanji: true }),
   ["senses", "grammar", "kanji"]
 );
+assert.deepEqual(
+  nav.getAvailableDetailsTabs({ hasSenses: false, hasGrammarOrSentence: true, hasParticles: true, hasKanji: false }),
+  ["grammar"]
+);
+assert.deepEqual(
+  nav.getAvailableDetailsTabs({ hasSenses: false, hasGrammarOrSentence: false, hasParticles: false, hasKanji: false }),
+  ["senses"]
+);
 assert.equal(nav.stepDetailsTab([], "kanji", 1), "senses");
 assert.equal(nav.stepDetailsTab(["senses"], "senses", 1), "senses");
 assert.equal(nav.stepDetailsTab(["senses", "grammar"], "kanji", 1), "grammar");

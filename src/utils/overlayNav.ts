@@ -43,7 +43,11 @@ export function getAvailableDetailsTabsForWord(
   const words = result.words ?? [];
   const selectedWord = words[wordIdx];
   const hasParticles = words.some((w) => w.skipped && w.grammar);
+  const hasSenses =
+    (selectedWord?.lookup?.entries?.length ?? 0) > 0 ||
+    (selectedWord?.components ?? []).some((p) => (p.lookup?.entries?.length ?? 0) > 0);
   return getAvailableDetailsTabs({
+    hasSenses,
     hasGrammarOrSentence: Boolean(selectedWord?.grammar || result.raw_text),
     hasParticles,
     hasKanji: wordHasKanji(selectedWord),
@@ -229,18 +233,22 @@ export function isRepeatableOverlayButton(
 }
 
 export function getAvailableDetailsTabs(options: {
+  hasSenses?: boolean;
   hasGrammarOrSentence: boolean;
   hasParticles: boolean;
   hasKanji: boolean;
 }): DetailsTab[] {
-  const tabs: DetailsTab[] = ["senses"];
+  const tabs: DetailsTab[] = [];
+  if (options.hasSenses !== false) {
+    tabs.push("senses");
+  }
   if (options.hasGrammarOrSentence || options.hasParticles) {
     tabs.push("grammar");
   }
   if (options.hasKanji) {
     tabs.push("kanji");
   }
-  return tabs;
+  return tabs.length > 0 ? tabs : ["senses"];
 }
 
 export function normalizeDetailsTab(
