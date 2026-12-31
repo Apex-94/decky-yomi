@@ -168,6 +168,48 @@ function walk(dir, results = []) {
   return results;
 }
 
+export function findButtonsMissingType(source) {
+  const missing = [];
+  let pos = 0;
+  while (pos < source.length) {
+    const idx = source.indexOf('<button', pos);
+    if (idx === -1) break;
+    const nextChar = source[idx + 7];
+    if (nextChar && /[A-Za-z0-9_$]/.test(nextChar)) {
+      pos = idx + 7;
+      continue;
+    }
+    let i = idx + 7;
+    let depth = 0;
+    let quote = null;
+    while (i < source.length) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+      } else if (ch === '{') {
+        depth++;
+      } else if (ch === '}') {
+        depth = Math.max(0, depth - 1);
+      } else if (ch === '>' && depth === 0) {
+        break;
+      }
+      i++;
+    }
+    const tag = source.slice(idx, i + 1);
+    if (!/\btype\s*=/.test(tag)) {
+      missing.push(source.slice(0, idx).split('\n').length);
+    }
+    pos = i + 1;
+  }
+  return missing;
+}
+
 function runCli() {
   const failures = [];
   function check(name, fn) {
@@ -254,6 +296,22 @@ function runCli() {
       .filter(f => f.toLowerCase().endsWith('.md'))
       .map(f => path.relative(root, f));
     assert.deepEqual(mdFiles, [], `Move markdown docs out of src/: ${mdFiles.join(', ')}`);
+  });
+
+  check('overlay <button> elements inside ModalRoot form declare explicit type', () => {
+    const overlayFiles = [
+      'src/components/InGameOverlay.tsx',
+      'src/components/GrammarDetail.tsx',
+      'src/components/KanjiDetail.tsx',
+    ];
+    const offending = [];
+    for (const rel of overlayFiles) {
+      const full = path.join(root, rel);
+      if (!existsSync(full)) continue;
+      const lines = findButtonsMissingType(readFileSync(full, 'utf8'));
+      if (lines.length) offending.push(`${rel}: line(s) ${lines.join(', ')}`);
+    }
+    assert.deepEqual(offending, [], `Missing type="button" on: ${offending.join('; ')}`);
   });
 
   if (failures.length) {

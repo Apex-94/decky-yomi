@@ -61,6 +61,20 @@ export interface BackendRPC {
     /helper_only.*neither declared in BackendRPC nor listed in BACKEND_ONLY_RPC_METHODS/
   );
 
+  // Modal button type invariant (brace-aware across arrow functions)
+  assert.deepEqual(
+    mod.findButtonsMissingType('<button type="button" onClick={() => run()}>OK</button>'),
+    []
+  );
+  assert.deepEqual(
+    mod.findButtonsMissingType('<button onClick={() => run()}>Save</button>'),
+    [1]
+  );
+  assert.deepEqual(
+    mod.findButtonsMissingType('<button ref={(el) => { arr[0] = el; }} type="button">Word</button>'),
+    []
+  );
+
   console.log("Invariant negative regression tests passed.");
 }
 

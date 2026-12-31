@@ -1,15 +1,17 @@
 import { flipOcrHint } from "../utils/ocrHints";
-import { surfaceReading } from "../utils/readings";
-import { FC, useState, useEffect, useRef, useCallback } from "react";
+import { displayPartOfSpeech, surfaceReading } from "../utils/readings";
+import { FC, useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { findModuleChild, showModal, ModalRoot, Focusable, GamepadButton, findSP } from "@decky/ui";
 import { toaster } from "@decky/api";
 import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { senseChoices, senseSaveKey, saveSenseChoice, type SenseChoice } from "../utils/vocabulary";
+import { exceedsTapThreshold } from "../utils/touchInteraction";
+import { useOverlayGestures } from "./useOverlayGestures";
 import { shortcutManager, resolveRegionBox, OverlayState, OverlayAction } from "../utils/shortcutManager";
 import { KanjiDetail } from "./KanjiDetail";
 import { GrammarDetail } from "./GrammarDetail";
-import type { AnalysisResult, KanjiInfo, OcrHint, Settings, WordResult } from "../utils/types";
+import type { KanjiInfo, OcrHint, WordResult } from "../utils/types";
 
 enum UIComposition {
   Hidden = 0,
@@ -51,6 +53,7 @@ interface SentenceStripProps {
   selectedWordIdx: number;
   onSelectWord: (idx: number) => void;
   chipRefs: React.MutableRefObject<(HTMLButtonElement | null)[]>;
+  maxHeight?: string;
   interactive?: boolean;
 }
 
@@ -61,11 +64,12 @@ const SentenceStrip: FC<SentenceStripProps> = ({
   selectedWordIdx,
   onSelectWord,
   chipRefs,
+  maxHeight = "180px",
   interactive = true,
 }) => {
   if (!words.length) {
     return (
-      <div style={{ fontSize: "19px", fontWeight: 600, color: "#f0f6fc", lineHeight: 1.5, wordBreak: "break-word" }}>
+      <div style={{ fontSize: "16px", fontWeight: 600, color: "#f0f6fc", lineHeight: 1.4, wordBreak: "break-word" }}>
         {rawText}
       </div>
     );
@@ -74,15 +78,19 @@ const SentenceStrip: FC<SentenceStripProps> = ({
   let prevEnd = 0;
   return (
     <div
+      data-overlay-scroll=""
       style={{
         display: "flex",
         flexWrap: "wrap",
         alignItems: "flex-end",
-        gap: "6px 4px",
-        lineHeight: 1.4,
-        maxHeight: "150px",
+        gap: "4px 3px",
+        lineHeight: 1.3,
+        maxHeight,
         overflowY: "auto",
-        paddingBottom: "4px",
+        touchAction: "pan-y",
+        overscrollBehavior: "contain",
+        WebkitTapHighlightColor: "transparent",
+        paddingBottom: "2px",
       }}
     >
       {words.map((w, idx) => {
@@ -101,19 +109,19 @@ const SentenceStrip: FC<SentenceStripProps> = ({
                   chipRefs.current[idx] = el;
                 }}
                 type="button"
-                disabled={!interactive}
                 aria-pressed={pSelected}
                 onClick={() => onSelectWord(idx)}
                 title={w.grammar.summary}
                 style={{
-                  fontSize: "16px",
+                  fontSize: "13px",
                   color: pSelected ? "#ffffff" : "rgba(230, 237, 243, 0.78)",
                   background: pSelected ? "rgba(88, 166, 255, 0.28)" : "transparent",
-                  border: pSelected ? "2px solid #ffffff" : "1px dashed rgba(255, 255, 255, 0.22)",
-                  borderRadius: "6px",
-                  padding: "2px 6px",
-                  marginLeft: hasSpaceBefore ? "6px" : undefined,
-                  cursor: interactive ? "pointer" : "default",
+                  border: pSelected && interactive ? "2px solid #ffffff" : pSelected ? "2px solid #79c0ff" : "2px dashed rgba(255, 255, 255, 0.22)",
+                  borderRadius: "5px",
+                  padding: "2px 5px",
+                  marginLeft: hasSpaceBefore ? "5px" : undefined,
+                  cursor: "pointer",
+                  WebkitTapHighlightColor: "transparent",
                 }}
               >
                 {w.word.surface}
@@ -124,10 +132,10 @@ const SentenceStrip: FC<SentenceStripProps> = ({
             <span
               key={idx}
               style={{
-                fontSize: "17px",
+                fontSize: "14px",
                 color: "rgba(230, 237, 243, 0.72)",
-                padding: "4px 2px",
-                marginLeft: hasSpaceBefore ? "6px" : undefined,
+                padding: "2px 1px",
+                marginLeft: hasSpaceBefore ? "5px" : undefined,
               }}
             >
               {w.word.surface}
@@ -136,6 +144,9 @@ const SentenceStrip: FC<SentenceStripProps> = ({
         }
 
         const isSelected = selectedWordIdx === idx;
+        const chipBorder = isSelected && interactive
+          ? "2px solid #ffffff"
+          : isSelected ? "2px solid #79c0ff" : "2px solid rgba(255, 255, 255, 0.16)";
         const hasLookup = (w.lookup?.entries?.length ?? 0) > 0;
         const reading = surfaceReading(w.word);
         const hasSoftHint = softHints.some((h) => h.start < end && h.end > start);
@@ -147,53 +158,58 @@ const SentenceStrip: FC<SentenceStripProps> = ({
               chipRefs.current[idx] = el;
             }}
             type="button"
-            disabled={!interactive}
             aria-pressed={isSelected}
             onClick={() => onSelectWord(idx)}
             style={{
               display: "inline-flex",
               flexDirection: "column",
               alignItems: "center",
-              marginLeft: hasSpaceBefore ? "6px" : undefined,
+              justifyContent: "center",
+              marginLeft: hasSpaceBefore ? "5px" : undefined,
               background: isSelected
                 ? "rgba(88, 166, 255, 0.28)"
                 : hasLookup
                 ? "rgba(255, 255, 255, 0.08)"
                 : "rgba(255, 255, 255, 0.03)",
-              border: isSelected ? "2px solid #ffffff" : "1px solid rgba(255, 255, 255, 0.16)",
+              borderTop: chipBorder,
+              borderRight: chipBorder,
+              borderLeft: chipBorder,
               borderBottom: isSelected
-                ? "3px solid #79c0ff"
+                ? "2px solid #79c0ff"
                 : hasSoftHint
                 ? "2px dotted #f0b429"
                 : hasLookup
                 ? "2px dotted rgba(255, 255, 255, 0.45)"
-                : "1px solid rgba(255, 255, 255, 0.14)",
-              outline: isSelected ? "2px solid rgba(121, 192, 255, 0.55)" : "none",
+                : "2px solid rgba(255, 255, 255, 0.14)",
+              outline: isSelected && interactive ? "1px solid rgba(121, 192, 255, 0.55)" : "none",
               outlineOffset: "1px",
-              borderRadius: "8px",
-              padding: "3px 8px",
-              cursor: interactive ? "pointer" : "default",
+              borderRadius: "6px",
+              padding: "2px 6px",
+              cursor: "pointer",
+              WebkitTapHighlightColor: "transparent",
               color: isSelected ? "#ffffff" : hasLookup ? "#e6edf3" : "#9ea7b3",
               boxSizing: "border-box",
               maxWidth: "100%",
             }}
           >
             {reading && (
-              <span style={{ fontSize: "10px", opacity: 0.9, lineHeight: 1.1, marginBottom: "1px" }}>
+              <span style={{ fontSize: "9px", opacity: 0.9, lineHeight: 1.05, marginBottom: "1px" }}>
                 {reading}
               </span>
             )}
             <span
               style={{
-                fontSize: "17px",
-                fontWeight: isSelected ? 700 : 500,
+                fontSize: "14px",
+                fontWeight: 600,
                 display: "inline-flex",
                 alignItems: "center",
-                gap: "4px",
+                position: "relative",
                 wordBreak: "break-word",
               }}
             >
-              {isSelected && <span aria-hidden="true" style={{ fontSize: "11px" }}>▸</span>}
+              {isSelected && (
+                <span aria-hidden="true" style={{ position: "absolute", right: "100%", fontSize: "9px" }}>▸</span>
+              )}
               {w.word.surface}
             </span>
           </button>
@@ -241,6 +257,7 @@ const OverlayResultsCard: FC = () => {
   selectedWordIdxRef.current = selectedWordIdx;
   const chipRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const detailSenseRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const gestures = useOverlayGestures(state.visible);
 
   useEffect(() => {
     return shortcutManager.subscribe((newState) => {
@@ -371,7 +388,7 @@ const OverlayResultsCard: FC = () => {
           const candidate = (ctx.selectedWordIdx + dir * offset + len) % len;
           const w = ctx.words[candidate];
           const hasLookup = !w.skipped && (w.lookup?.entries?.length ?? 0) > 0;
-          if (requireLookup ? hasLookup : !w.skipped) {
+          if (requireLookup ? hasLookup : !w.skipped || w.grammar) {
             setSelectedWordIdx(candidate);
             return;
           }
@@ -422,38 +439,50 @@ const OverlayResultsCard: FC = () => {
   if (!state.visible) return null;
 
   const { headword, reading } = formatHeadword(selectedChoice, selectedWord?.word.surface || "");
-  const activePos = selectedChoice?.sense.pos?.length
-    ? selectedChoice.sense.pos.join(", ")
-    : selectedChoice?.word.pos || selectedWord?.word.pos || "";
+  const activePos = displayPartOfSpeech(
+    selectedChoice?.sense.pos ?? [], selectedChoice?.word.pos || selectedWord?.word.pos || ""
+  );
   const kanjiList = collectKanji(selectedWord);
 
   return (
     <div
-      onPointerDown={() => shortcutManager.resetAutoDismiss()}
-      onPointerMove={() => shortcutManager.notifyInteraction()}
-      onTouchStart={() => shortcutManager.resetAutoDismiss()}
+      data-yomi-overlay=""
+      {...gestures}
       onTouchMove={() => shortcutManager.notifyInteraction()}
       onWheel={() => shortcutManager.notifyInteraction()}
       onScrollCapture={() => shortcutManager.notifyInteraction()}
-      onClickCapture={() => shortcutManager.resetAutoDismiss()}
       onKeyDownCapture={() => shortcutManager.resetAutoDismiss()}
       onFocusCapture={() => shortcutManager.resetAutoDismiss()}
       style={{
-        width: "min(880px, 92vw)",
-        maxWidth: "92vw",
-        maxHeight: "82vh",
-        overflowY: "auto",
+        display: "flex",
+        flexDirection: "column",
+        width: "min(1080px, 95vw)",
+        maxWidth: "95vw",
+        maxHeight: "min(88vh, 660px)",
+        overflow: "hidden",
+        pointerEvents: "auto",
+        touchAction: "pan-y",
         backgroundColor: "rgba(16, 20, 28, 0.96)",
         color: "#FFFFFF",
-        borderRadius: "14px",
+        borderRadius: "12px",
         border: "1px solid rgba(255, 255, 255, 0.18)",
         boxShadow: "0 16px 40px rgba(0, 0, 0, 0.85)",
         backdropFilter: "blur(14px)",
-        padding: "16px 20px",
+        padding: "10px 14px",
         fontFamily: "'Segoe UI', 'Noto Sans CJK JP', sans-serif",
         boxSizing: "border-box",
       }}
     >
+      <style>{`
+        [data-yomi-overlay] button {
+          min-width: 44px;
+          min-height: 44px;
+          user-select: none;
+          -webkit-user-select: none;
+          touch-action: pan-y;
+        }
+        [data-yomi-overlay] button:enabled:active { filter: brightness(1.35); }
+      `}</style>
       {state.loading && (
         <div
           style={{
@@ -473,15 +502,16 @@ const OverlayResultsCard: FC = () => {
             </div>
           </div>
           <button
+            type="button"
             onClick={() => shortcutManager.dismiss()}
             style={{
               background: "rgba(255, 255, 255, 0.1)",
               border: "none",
               color: "#FFFFFF",
-              padding: "6px 14px",
+              padding: "5px 12px",
               borderRadius: "6px",
               cursor: "pointer",
-              fontSize: "13px",
+              fontSize: "11.5px",
             }}
           >
             Cancel
@@ -522,12 +552,13 @@ const OverlayResultsCard: FC = () => {
                 {title}
               </div>
               <button
+                type="button"
                 onClick={() => shortcutManager.dismiss()}
                 style={{
                   background: "transparent",
                   border: "none",
                   color: "#FFFFFF",
-                  fontSize: "16px",
+                  fontSize: "15px",
                   cursor: "pointer",
                 }}
               >
@@ -558,15 +589,16 @@ const OverlayResultsCard: FC = () => {
             </div>
             <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
               <button
+                type="button"
                 onClick={() => shortcutManager.triggerCapture()}
                 style={{
                   background: "rgba(88, 166, 255, 0.22)",
                   border: "1px solid rgba(88, 166, 255, 0.5)",
                   color: "#79c0ff",
-                  padding: "6px 12px",
+                  padding: "5px 10px",
                   borderRadius: "6px",
                   cursor: "pointer",
-                  fontSize: "12px",
+                  fontSize: "11px",
                   fontWeight: "bold",
                 }}
               >
@@ -574,15 +606,16 @@ const OverlayResultsCard: FC = () => {
               </button>
               {failureKind === "empty_text" && (
                 <button
+                  type="button"
                   onClick={() => { void handleAdjustRegion(); }}
                   style={{
                     background: "rgba(255, 255, 255, 0.12)",
                     border: "1px solid rgba(255, 255, 255, 0.25)",
                     color: "#FFFFFF",
-                    padding: "6px 12px",
+                    padding: "5px 10px",
                     borderRadius: "6px",
                     cursor: "pointer",
-                    fontSize: "12px",
+                    fontSize: "11px",
                     fontWeight: "bold",
                   }}
                 >
@@ -590,20 +623,21 @@ const OverlayResultsCard: FC = () => {
                 </button>
               )}
               <button
+                type="button"
                 onClick={() => shortcutManager.dismiss()}
                 style={{
                   background: "rgba(255, 255, 255, 0.1)",
                   border: "none",
                   color: "#FFFFFF",
-                  padding: "6px 12px",
+                  padding: "5px 10px",
                   borderRadius: "6px",
                   cursor: "pointer",
-                  fontSize: "12px",
+                  fontSize: "11px",
                 }}
               >
                 ✕ Close
               </button>
-              <span style={{ marginLeft: "auto", fontSize: "11px", color: "rgba(255, 255, 255, 0.65)" }}>
+              <span style={{ marginLeft: "auto", fontSize: "10px", color: "rgba(255, 255, 255, 0.65)" }}>
                 Ⓨ Retry · Ⓑ Close
               </span>
             </div>
@@ -612,108 +646,148 @@ const OverlayResultsCard: FC = () => {
       })()}
 
       {!state.loading && !state.error && state.result && (
-        <div>
-          {/* Sentence Strip stays visible in both main overlay and Details */}
+        <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
+          {/* Slim full-width top bar above SentenceStrip eliminates the dead right-hand column */}
           <div
             style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "flex-start",
-              gap: "12px",
+              flexShrink: 0,
               borderBottom: "1px solid rgba(255, 255, 255, 0.12)",
-              paddingBottom: "10px",
-              marginBottom: "12px",
+              paddingBottom: "7px",
+              marginBottom: "8px",
             }}
           >
-            <div style={{ flex: 1, minWidth: 0 }}>
-              {state.result.ocr_speaker && <small>Possible speaker · {state.result.ocr_speaker}</small>}
-              <SentenceStrip
-                rawText={state.result.raw_text}
-                words={words}
-                softHints={state.result.soft_hints ?? []}
-                selectedWordIdx={selectedWordIdx}
-                onSelectWord={(idx) => {
-                  shortcutManager.resetAutoDismiss();
-                  setSelectedWordIdx(idx);
-                }}
-                chipRefs={chipRefs}
-                interactive={!state.detailsOpen}
-              />
-              {!state.detailsOpen && (state.result.soft_hints?.length ?? 0) > 0 && (
-                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "6px" }}>
-                  {state.result.soft_hints!.map((hint, hIdx) => (
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", marginBottom: "5px" }}>
+              <div style={{ fontSize: "11px", color: "rgba(230, 237, 243, 0.72)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {state.result.ocr_speaker ? `Possible speaker · ${state.result.ocr_speaker}` : "Decky Yomi"}
+              </div>
+              <div style={{ display: "flex", gap: "6px", flexShrink: 0, alignItems: "center" }}>
+                {state.detailsOpen ? (
+                  <>
                     <button
-                      key={hIdx}
                       type="button"
-                      onClick={() => handleFlipHint(hint)}
+                      onClick={() => shortcutManager.closeDetails()}
                       style={{
-                        fontSize: "11px",
-                        background: "rgba(240, 180, 41, 0.16)",
-                        border: "1px dotted #f0b429",
-                        color: "#f0b429",
-                        borderRadius: "6px",
-                        padding: "2px 8px",
+                        background: "rgba(88, 166, 255, 0.2)",
+                        border: "1px solid rgba(88, 166, 255, 0.55)",
+                        color: "#ffffff",
+                        padding: "3px 9px",
+                        borderRadius: "5px",
                         cursor: "pointer",
+                        fontSize: "11px",
+                        fontWeight: "bold",
                       }}
                     >
-                      Change {hint.original} to {hint.replacement}
+                      ◀ Back
                     </button>
-                  ))}
-                </div>
-              )}
+                    {selectedChoice && (
+                      <button
+                        type="button"
+                        disabled={savingWord || isSaved}
+                        onClick={() => void handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
+                        style={{
+                          background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
+                          border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
+                          color: "#FFFFFF",
+                          padding: "3px 9px",
+                          borderRadius: "5px",
+                          fontSize: "11px",
+                          fontWeight: "bold",
+                          cursor: isSaved ? "default" : "pointer",
+                        }}
+                      >
+                        {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save Selected Sense"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => shortcutManager.dismiss()}
+                      style={{
+                        background: "rgba(255, 255, 255, 0.12)",
+                        border: "none",
+                        color: "#FFFFFF",
+                        padding: "3px 9px",
+                        borderRadius: "5px",
+                        cursor: "pointer",
+                        fontSize: "11px",
+                        fontWeight: "bold",
+                      }}
+                    >
+                      ✕ Close
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => shortcutManager.triggerCapture()}
+                      style={{
+                        background: "rgba(88, 166, 255, 0.18)",
+                        border: "1px solid rgba(88, 166, 255, 0.45)",
+                        color: "#79c0ff",
+                        padding: "3px 9px",
+                        borderRadius: "5px",
+                        cursor: "pointer",
+                        fontSize: "11px",
+                        fontWeight: "bold",
+                      }}
+                    >
+                      🔄 Re-read
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => shortcutManager.dismiss()}
+                      style={{
+                        background: "rgba(255, 255, 255, 0.12)",
+                        border: "none",
+                        color: "#FFFFFF",
+                        padding: "3px 9px",
+                        borderRadius: "5px",
+                        cursor: "pointer",
+                        fontSize: "11px",
+                        fontWeight: "bold",
+                      }}
+                    >
+                      ✕ Close
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
-            <div style={{ display: "flex", gap: "8px", flexShrink: 0 }}>
-              {state.detailsOpen ? (
-                <button
-                  onClick={() => shortcutManager.closeDetails()}
-                  style={{
-                    background: "rgba(88, 166, 255, 0.2)",
-                    border: "1px solid rgba(88, 166, 255, 0.55)",
-                    color: "#ffffff",
-                    padding: "5px 12px",
-                    borderRadius: "6px",
-                    cursor: "pointer",
-                    fontSize: "12px",
-                    fontWeight: "bold",
-                  }}
-                >
-                  ◀ Back
-                </button>
-              ) : (
-                <>
+            <SentenceStrip
+              rawText={state.result.raw_text}
+              words={words}
+              softHints={state.result.soft_hints ?? []}
+              selectedWordIdx={selectedWordIdx}
+              onSelectWord={(idx) => {
+                shortcutManager.resetAutoDismiss();
+                setSelectedWordIdx(idx);
+              }}
+              chipRefs={chipRefs}
+              maxHeight={state.detailsOpen ? "92px" : "180px"}
+              interactive={!state.detailsOpen}
+            />
+            {!state.detailsOpen && (state.result.soft_hints?.length ?? 0) > 0 && (
+              <div style={{ display: "flex", gap: "5px", flexWrap: "wrap", marginTop: "5px" }}>
+                {state.result.soft_hints!.map((hint, hIdx) => (
                   <button
-                    onClick={() => shortcutManager.triggerCapture()}
+                    key={hIdx}
+                    type="button"
+                    onClick={() => handleFlipHint(hint)}
                     style={{
-                      background: "rgba(88, 166, 255, 0.18)",
-                      border: "1px solid rgba(88, 166, 255, 0.45)",
-                      color: "#79c0ff",
-                      padding: "4px 10px",
-                      borderRadius: "6px",
+                      fontSize: "10px",
+                      background: "rgba(240, 180, 41, 0.16)",
+                      border: "1px dotted #f0b429",
+                      color: "#f0b429",
+                      borderRadius: "5px",
+                      padding: "2px 6px",
                       cursor: "pointer",
-                      fontSize: "12px",
-                      fontWeight: "bold",
                     }}
                   >
-                    🔄 Re-read
+                    Change {hint.original} to {hint.replacement}
                   </button>
-                  <button
-                    onClick={() => shortcutManager.dismiss()}
-                    style={{
-                      background: "rgba(255, 255, 255, 0.12)",
-                      border: "none",
-                      color: "#FFFFFF",
-                      padding: "4px 10px",
-                      borderRadius: "6px",
-                      cursor: "pointer",
-                      fontSize: "12px",
-                      fontWeight: "bold",
-                    }}
-                  >
-                    ✕ Close
-                  </button>
-                </>
-              )}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {!state.detailsOpen && selectedWord && (() => {
@@ -723,44 +797,45 @@ const OverlayResultsCard: FC = () => {
               headword !== surf || (reading !== "" && reading !== surfRead);
             return (
             <div
+              data-overlay-scroll=""
               style={{
+                flex: "0 1 auto",
+                minHeight: 0,
+                overflowY: "auto",
+                touchAction: "pan-y",
+                overscrollBehavior: "contain",
                 background: "rgba(0, 0, 0, 0.35)",
                 borderRadius: "8px",
-                padding: "12px 14px",
+                padding: "8px 11px",
                 display: "flex",
                 justifyContent: "space-between",
                 alignItems: "flex-start",
-                gap: "16px",
+                gap: "12px",
                 border: "1px solid rgba(255, 255, 255, 0.1)",
               }}
             >
               <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ display: "flex", alignItems: "baseline", gap: "8px", flexWrap: "wrap" }}>
-                  <span style={{ fontSize: "19px", fontWeight: "bold", color: "#ffffff", wordBreak: "break-word" }}>
+                <div style={{ display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap" }}>
+                  <span style={{ fontSize: "16px", fontWeight: "bold", color: "#ffffff", wordBreak: "break-word" }}>
                     {surf}
                   </span>
                   {surfRead && (
-                    <span style={{ fontSize: "14px", color: "#c9d1d9" }}>
+                    <span style={{ fontSize: "12px", color: "#c9d1d9" }}>
                       ({surfRead})
                     </span>
                   )}
                   {showDistinctHeadword && (
-                    <span style={{ fontSize: "17px", fontWeight: "bold", color: "#58a6ff", wordBreak: "break-word" }}>
+                    <span style={{ fontSize: "14px", fontWeight: "bold", color: "#58a6ff", wordBreak: "break-word" }}>
                       → {headword}
                       {reading ? `【${reading}】` : ""}
-                    </span>
-                  )}
-                  {!showDistinctHeadword && reading && (
-                    <span style={{ fontSize: "14px", opacity: 0.9 }}>
-                      【{reading}】
                     </span>
                   )}
                   {activePos && activePos !== "unknown" && (
                     <span
                       style={{
-                        fontSize: "11px",
+                        fontSize: "10px",
                         background: "rgba(255, 255, 255, 0.12)",
-                        padding: "2px 6px",
+                        padding: "1px 5px",
                         borderRadius: "4px",
                         color: "#c9d1d9",
                         maxWidth: "100%",
@@ -776,30 +851,32 @@ const OverlayResultsCard: FC = () => {
                         display: "inline-flex",
                         alignItems: "center",
                         gap: "4px",
-                        fontSize: "11px",
+                        fontSize: "10px",
                         color: "#79c0ff",
                         background: "rgba(88, 166, 255, 0.15)",
-                        padding: "1px 6px",
+                        padding: "1px 5px",
                         borderRadius: "4px",
                         border: "1px solid rgba(121, 192, 255, 0.35)",
                       }}
                     >
                       <button
+                        type="button"
                         onClick={() => {
                           setSaveError("");
                           setSelectedChoiceIdx((safeChoiceIdx - 1 + choices.length) % choices.length);
                         }}
-                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "0 2px" }}
+                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "1px 4px" }}
                       >
                         ▲
                       </button>
                       Sense {safeChoiceIdx + 1}/{choices.length}
                       <button
+                        type="button"
                         onClick={() => {
                           setSaveError("");
                           setSelectedChoiceIdx((safeChoiceIdx + 1) % choices.length);
                         }}
-                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "0 2px" }}
+                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "1px 4px" }}
                       >
                         ▼
                       </button>
@@ -808,17 +885,17 @@ const OverlayResultsCard: FC = () => {
                 </div>
 
                 {selectedChoice && selectedChoice.componentIndex >= 0 && (
-                  <div style={{ fontSize: "12px", opacity: 0.78, marginTop: "2px" }}>
+                  <div style={{ fontSize: "10.5px", opacity: 0.78, marginTop: "2px" }}>
                     Part: {selectedChoice.word.surface}
                   </div>
                 )}
 
                 <div
                   style={{
-                    marginTop: "6px",
-                    fontSize: "14px",
+                    marginTop: "5px",
+                    fontSize: "12.5px",
                     color: "#e6edf3",
-                    lineHeight: 1.45,
+                    lineHeight: 1.38,
                     whiteSpace: "pre-line",
                     overflowWrap: "anywhere",
                     wordBreak: "break-word",
@@ -833,7 +910,9 @@ const OverlayResultsCard: FC = () => {
                     </div>
                   ) : selectedWord.grammar ? (
                     <div style={{ color: "#d2e5ff" }}>
-                      {selectedWord.grammar.summary || selectedWord.grammar.notes?.[0]}
+                      {selectedWord.skipped
+                        ? selectedWord.grammar.notes?.[0] || selectedWord.grammar.summary
+                        : selectedWord.grammar.summary || selectedWord.grammar.notes?.[0]}
                     </div>
                   ) : (
                     <span style={{ fontStyle: "italic", opacity: 0.65 }}>
@@ -859,18 +938,19 @@ const OverlayResultsCard: FC = () => {
                 )}
               </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: "6px", flexShrink: 0 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: "5px", flexShrink: 0 }}>
                 {selectedChoice && (
                   <button
+                    type="button"
                     disabled={savingWord || isSaved}
-                    onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
+                    onClick={() => void handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
                     style={{
                       background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
                       border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
                       color: "#FFFFFF",
-                      padding: "8px 14px",
+                      padding: "5px 11px",
                       borderRadius: "6px",
-                      fontSize: "13px",
+                      fontSize: "11.5px",
                       fontWeight: "bold",
                       cursor: isSaved ? "default" : "pointer",
                     }}
@@ -879,14 +959,15 @@ const OverlayResultsCard: FC = () => {
                   </button>
                 )}
                 <button
+                  type="button"
                   onClick={() => shortcutManager.setDetailsOpen(true)}
                   style={{
                     background: "rgba(255, 255, 255, 0.1)",
                     border: "1px solid rgba(255, 255, 255, 0.22)",
                     color: "#FFFFFF",
-                    padding: "6px 12px",
+                    padding: "4px 10px",
                     borderRadius: "6px",
-                    fontSize: "12px",
+                    fontSize: "11px",
                     fontWeight: 600,
                     cursor: "pointer",
                   }}
@@ -900,55 +981,47 @@ const OverlayResultsCard: FC = () => {
 
           {state.detailsOpen && selectedWord && (
             <div
+              key={selectedWordIdx}
+              data-overlay-scroll=""
               style={{
+                flex: 1,
+                minHeight: 0,
+                overflowY: "auto",
+                touchAction: "pan-y",
+                overscrollBehavior: "contain",
                 background: "rgba(0, 0, 0, 0.38)",
                 borderRadius: "8px",
-                padding: "12px 14px",
+                padding: "8px 11px",
                 border: "1px solid rgba(255, 255, 255, 0.14)",
                 display: "flex",
                 flexDirection: "column",
-                gap: "12px",
+                gap: "8px",
               }}
             >
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                <div style={{ fontSize: "14px", fontWeight: "bold", color: "#79c0ff", display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                <div style={{ fontSize: "12.5px", fontWeight: "bold", color: "#79c0ff", display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
                   <span>
                     Details — {selectedWord.word.surface}
                     {surfaceReading(selectedWord.word) && (
-                      <span style={{ fontWeight: "normal", color: "#c9d1d9", marginLeft: "6px" }}>
+                      <span style={{ fontWeight: "normal", color: "#c9d1d9", marginLeft: "5px" }}>
                         ({surfaceReading(selectedWord.word)})
                       </span>
                     )}
                   </span>
                 </div>
-                {selectedChoice && (
-                  <button
-                    disabled={savingWord || isSaved}
-                    onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
-                    style={{
-                      background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
-                      border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
-                      color: "#FFFFFF",
-                      padding: "6px 12px",
-                      borderRadius: "6px",
-                      fontSize: "12px",
-                      fontWeight: "bold",
-                      cursor: isSaved ? "default" : "pointer",
-                    }}
-                  >
-                    {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save Selected Sense"}
-                  </button>
-                )}
+                <span style={{ fontSize: "10px", color: "rgba(201, 209, 217, 0.72)" }}>
+                  {choices.length > 0 ? `Sense ${safeChoiceIdx + 1}/${choices.length}` : ""}
+                </span>
               </div>
 
               {saveError && (
                 <div
                   role="alert"
                   style={{
-                    fontSize: "12px",
+                    fontSize: "11px",
                     color: "#ff9b9b",
                     background: "rgba(255, 107, 107, 0.14)",
-                    padding: "6px 8px",
+                    padding: "4px 7px",
                     borderRadius: "4px",
                   }}
                 >
@@ -956,17 +1029,16 @@ const OverlayResultsCard: FC = () => {
                 </div>
               )}
 
-              {/* Alternate senses */}
-              <div style={{ maxHeight: "220px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "6px" }}>
-                <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px" }}>
-                  Alternate Senses ({choices.length})
-                </div>
-                {choices.length > 0 ? (
-                  choices.map((choice, cIdx) => {
+              {choices.length > 0 ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
+                  <div style={{ fontSize: "10px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px" }}>
+                    Dictionary senses ({choices.length})
+                  </div>
+                  {choices.map((choice, cIdx) => {
                     const active = cIdx === safeChoiceIdx;
                     const choiceSaved = savedSet.has(senseSaveKey(choice, selectedWordIdx));
                     const chHead = formatHeadword(choice, selectedWord.word.surface);
-                    const chPos = choice.sense.pos?.join(", ") || choice.word.pos;
+                    const chPos = displayPartOfSpeech(choice.sense.pos, choice.word.pos);
                     return (
                       <button
                         key={cIdx}
@@ -984,57 +1056,59 @@ const OverlayResultsCard: FC = () => {
                           textAlign: "left",
                           width: "100%",
                           background: active ? "rgba(88, 166, 255, 0.22)" : "rgba(255, 255, 255, 0.04)",
-                          border: active ? "2px solid #ffffff" : "1px solid rgba(255, 255, 255, 0.1)",
-                          borderLeft: active ? "4px solid #79c0ff" : "1px solid rgba(255, 255, 255, 0.1)",
-                          borderRadius: "6px",
-                          padding: "8px 10px",
+                          borderStyle: "solid",
+                          borderWidth: "2px 2px 2px 4px",
+                          borderColor: active ? "#fff #fff #fff #79c0ff" : "rgba(255, 255, 255, 0.1)",
+                          borderRadius: "5px",
+                          padding: "5px 8px",
                           color: "#ffffff",
                           cursor: "pointer",
                           boxSizing: "border-box",
+                          WebkitTapHighlightColor: "transparent",
                         }}
                       >
-                        <div style={{ display: "flex", alignItems: "baseline", gap: "8px", flexWrap: "wrap" }}>
-                          {active && <span aria-hidden="true">▶</span>}
-                          <span style={{ fontWeight: "bold", fontSize: "14px", color: "#79c0ff" }}>
+                        <div style={{ display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap" }}>
+                          {active && <span aria-hidden="true" style={{ fontSize: "10px" }}>▶</span>}
+                          <span style={{ fontWeight: "bold", fontSize: "12px", color: "#79c0ff" }}>
                             {chHead.headword}
                             {chHead.reading ? `【${chHead.reading}】` : ""}
                           </span>
                           {choice.componentIndex >= 0 && (
-                            <span style={{ fontSize: "11px", opacity: 0.75 }}>
+                            <span style={{ fontSize: "10px", opacity: 0.75 }}>
                               ({choice.word.surface})
                             </span>
                           )}
                           {chPos && chPos !== "unknown" && (
-                            <span style={{ fontSize: "10px", background: "rgba(255,255,255,0.12)", padding: "1px 5px", borderRadius: "3px", overflowWrap: "anywhere" }}>
+                            <span style={{ fontSize: "9.5px", background: "rgba(255,255,255,0.12)", padding: "1px 4px", borderRadius: "3px", overflowWrap: "anywhere" }}>
                               {chPos}
                             </span>
                           )}
                           {choiceSaved && (
-                            <span style={{ marginLeft: "auto", fontSize: "11px", fontWeight: "bold", color: "#3fb950" }}>
+                            <span style={{ marginLeft: "auto", fontSize: "10px", fontWeight: "bold", color: "#3fb950" }}>
                               ✓ Saved
                             </span>
                           )}
                         </div>
-                        <div style={{ marginTop: "4px", fontSize: "13px", color: "#e6edf3", lineHeight: 1.4, whiteSpace: "pre-line", overflowWrap: "anywhere", wordBreak: "break-word" }}>
+                        <div style={{ marginTop: "2px", fontSize: "11.5px", color: "#e6edf3", lineHeight: 1.35, whiteSpace: "pre-line", overflowWrap: "anywhere", wordBreak: "break-word" }}>
                           {choice.senseIndex + 1}. {choice.sense.glosses.join(", ")}
                         </div>
                       </button>
                     );
-                  })
-                ) : (
-                  <div style={{ fontSize: "12px", opacity: 0.65, fontStyle: "italic" }}>
-                    No dictionary senses available for this word.
-                  </div>
-                )}
-              </div>
+                  })}
+                </div>
+              ) : !selectedWord.grammar && (
+                <div style={{ fontSize: "11px", opacity: 0.65, fontStyle: "italic" }}>
+                  No dictionary senses available for this word.
+                </div>
+              )}
 
               {/* Word Components */}
               {selectedWord.components && selectedWord.components.length > 0 && (
-                <div style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)", paddingTop: "8px" }}>
-                  <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "6px" }}>
+                <div style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)", paddingTop: "6px" }}>
+                  <div style={{ fontSize: "10px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "4px" }}>
                     Word Components
                   </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "5px" }}>
                     {selectedWord.components.map((part, pIdx) => {
                       const partReading = surfaceReading(part.word);
                       const partGloss = part.lookup?.entries?.[0]?.senses?.[0]?.glosses?.slice(0, 2).join(", ");
@@ -1044,9 +1118,9 @@ const OverlayResultsCard: FC = () => {
                           style={{
                             background: "rgba(255, 255, 255, 0.05)",
                             border: "1px solid rgba(255, 255, 255, 0.12)",
-                            borderRadius: "6px",
-                            padding: "4px 8px",
-                            fontSize: "12px",
+                            borderRadius: "5px",
+                            padding: "3px 7px",
+                            fontSize: "11px",
                             maxWidth: "100%",
                             overflowWrap: "anywhere",
                           }}
@@ -1075,46 +1149,6 @@ const OverlayResultsCard: FC = () => {
                 />
               )}
 
-              {/* Particles in Sentence (selectable even when skipped in Left/Right) */}
-              {words.some((w) => w.skipped && w.grammar) && (
-                <div style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)", paddingTop: "8px" }}>
-                  <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "6px" }}>
-                    Particles in Sentence
-                  </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                    {words.map((pw, pIdx) => {
-                      if (!pw.skipped || !pw.grammar) return null;
-                      const isActiveParticle = pIdx === selectedWordIdx;
-                      return (
-                        <button
-                          key={pIdx}
-                          type="button"
-                          aria-pressed={isActiveParticle}
-                          onClick={() => {
-                            shortcutManager.resetAutoDismiss();
-                            setSelectedWordIdx(pIdx);
-                          }}
-                          style={{
-                            background: isActiveParticle ? "rgba(88, 166, 255, 0.25)" : "rgba(255, 255, 255, 0.05)",
-                            border: isActiveParticle ? "1.5px solid #ffffff" : "1px solid rgba(255, 255, 255, 0.14)",
-                            borderRadius: "6px",
-                            padding: "4px 8px",
-                            color: "#ffffff",
-                            fontSize: "12px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <strong>{pw.word.surface}</strong>
-                          <span style={{ opacity: 0.78, marginLeft: "4px" }}>
-                            ({pw.grammar.summary})
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
               {/* Kanji Breakdown */}
               {kanjiList.length > 0 && <KanjiDetail kanjiList={kanjiList} />}
             </div>
@@ -1122,28 +1156,29 @@ const OverlayResultsCard: FC = () => {
 
           <div
             style={{
-              marginTop: "10px",
-              paddingTop: "8px",
+              flexShrink: 0,
+              marginTop: "6px",
+              paddingTop: "5px",
               borderTop: "1px solid rgba(255, 255, 255, 0.08)",
               display: "flex",
               flexWrap: "wrap",
-              gap: "12px",
-              fontSize: "11px",
+              gap: "10px",
+              fontSize: "10px",
               color: "rgba(255, 255, 255, 0.7)",
             }}
           >
             {state.detailsOpen ? (
               <>
-                <span>▲▼ Sense</span>
-                <span>Ⓐ Save</span>
+                {choices.length > 1 && <span>▲▼ Sense</span>}
+                {selectedChoice && <span>Ⓐ Save</span>}
                 <span>Ⓧ / Ⓑ Back</span>
               </>
             ) : (
               <>
                 <span>◀▶ Word</span>
                 <span>L1/R1 Defined</span>
-                <span>▲▼ Sense</span>
-                <span>Ⓐ Save</span>
+                {choices.length > 1 && <span>▲▼ Sense</span>}
+                {selectedChoice && <span>Ⓐ Save</span>}
                 <span>Ⓧ Details</span>
                 <span>Ⓨ Re-read</span>
                 <span>Ⓑ Close</span>
@@ -1157,7 +1192,9 @@ const OverlayResultsCard: FC = () => {
 };
 
 const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
-  useEffect(() => {
+  const backdropTapRef = useRef<{ pointerId: number; x: number; y: number; moved: boolean } | null>(null);
+  // The first controller poll after paint must see the same modal the user sees.
+  useLayoutEffect(() => {
     shortcutManager.setModalMounted(true);
     return () => shortcutManager.setModalMounted(false);
   }, []);
@@ -1168,7 +1205,7 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
   };
 
   return (
-    <ModalRoot onCancel={handleCancel} closeModal={closeModal} bAllowFullSize bHideCloseIcon>
+    <ModalRoot onCancel={handleCancel} closeModal={closeModal} bAllowFullSize bHideCloseIcon bDisableBackgroundDismiss>
       <Focusable
         preferredFocus
         onCancelButton={handleCancel}
@@ -1198,7 +1235,34 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
           shortcutManager.resetAutoDismiss();
           evt.stopPropagation();
         }}
-        style={{ display: "flex", justifyContent: "center" }}
+        onPointerDown={(e) => {
+          if (e.target === e.currentTarget && e.isPrimary && e.button === 0) {
+            backdropTapRef.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+            e.stopPropagation();
+          } else {
+            backdropTapRef.current = null;
+          }
+        }}
+        onPointerMove={(e) => {
+          const cur = backdropTapRef.current;
+          if (cur && cur.pointerId === e.pointerId && !cur.moved && exceedsTapThreshold(cur.x, cur.y, e.clientX, e.clientY)) {
+            cur.moved = true;
+          }
+        }}
+        onPointerUp={(e) => {
+          const cur = backdropTapRef.current;
+          if (!cur || cur.pointerId !== e.pointerId) return;
+          backdropTapRef.current = null;
+          if (e.target === e.currentTarget && !cur.moved && !exceedsTapThreshold(cur.x, cur.y, e.clientX, e.clientY)) {
+            e.stopPropagation();
+            e.preventDefault();
+            shortcutManager.dismiss();
+          }
+        }}
+        onPointerCancel={(e) => {
+          if (backdropTapRef.current?.pointerId === e.pointerId) backdropTapRef.current = null;
+        }}
+        style={{ position: "fixed", inset: 0, display: "flex", alignItems: "center", justifyContent: "center" }}
       >
         <OverlayResultsCard />
       </Focusable>

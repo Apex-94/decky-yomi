@@ -90,6 +90,7 @@ class ShortcutManager {
   private actionListeners: Set<ActionListener> = new Set();
   private autoDismissTimer: ReturnType<typeof setTimeout> | null = null;
   private autoDismissPaused = false;
+  private touchActive = false;
   private lastInteractionResetAt = 0;
   private previewTimer: ReturnType<typeof setTimeout> | null = null;
   private prevButtons: Set<string> = new Set();
@@ -201,7 +202,7 @@ class ShortcutManager {
       this.autoDismissTimer = null;
     }
     this.lastInteractionResetAt = Date.now();
-    if (this.state.visible && !this.state.loading && !this.autoDismissPaused) {
+    if (this.state.visible && !this.state.loading && !this.autoDismissPaused && !this.touchActive) {
       const timeoutMs =
         ms ??
         (this.state.detailsOpen
@@ -218,6 +219,12 @@ class ShortcutManager {
     if (now - this.lastInteractionResetAt < ShortcutManager.INTERACTION_THROTTLE_MS) {
       return;
     }
+    this.resetAutoDismiss();
+  }
+
+  public setTouchActive(active: boolean): void {
+    if (this.touchActive === active) return;
+    this.touchActive = active;
     this.resetAutoDismiss();
   }
 
@@ -373,6 +380,7 @@ class ShortcutManager {
       this.releaseFallbackTimer = null;
     }
     this.autoDismissPaused = false;
+    this.touchActive = false;
     this.pendingBRelease = false;
     this.pendingYRelease = false;
     this.updateState({
@@ -392,6 +400,7 @@ class ShortcutManager {
       this.autoDismissTimer = null;
     }
     this.autoDismissPaused = false;
+    this.touchActive = false;
 
     // Ensure holding badge & region guide are hidden before taking screenshot
     this.hideRegionPreview();
