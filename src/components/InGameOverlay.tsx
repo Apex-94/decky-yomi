@@ -1,5 +1,5 @@
 import { flipOcrHint } from "../utils/ocrHints";
-import { surfaceReading } from "../utils/readings";
+import { displayPartOfSpeech, surfaceReading } from "../utils/readings";
 import { FC, useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { findModuleChild, showModal, ModalRoot, Focusable, GamepadButton, findSP } from "@decky/ui";
 import { toaster } from "@decky/api";
@@ -388,7 +388,7 @@ const OverlayResultsCard: FC = () => {
           const candidate = (ctx.selectedWordIdx + dir * offset + len) % len;
           const w = ctx.words[candidate];
           const hasLookup = !w.skipped && (w.lookup?.entries?.length ?? 0) > 0;
-          if (requireLookup ? hasLookup : !w.skipped) {
+          if (requireLookup ? hasLookup : !w.skipped || w.grammar) {
             setSelectedWordIdx(candidate);
             return;
           }
@@ -439,9 +439,9 @@ const OverlayResultsCard: FC = () => {
   if (!state.visible) return null;
 
   const { headword, reading } = formatHeadword(selectedChoice, selectedWord?.word.surface || "");
-  const activePos = selectedChoice?.sense.pos?.length
-    ? selectedChoice.sense.pos.join(", ")
-    : selectedChoice?.word.pos || selectedWord?.word.pos || "";
+  const activePos = displayPartOfSpeech(
+    selectedChoice?.sense.pos ?? [], selectedChoice?.word.pos || selectedWord?.word.pos || ""
+  );
   const kanjiList = collectKanji(selectedWord);
 
   return (
@@ -830,11 +830,6 @@ const OverlayResultsCard: FC = () => {
                       {reading ? `【${reading}】` : ""}
                     </span>
                   )}
-                  {!showDistinctHeadword && reading && (
-                    <span style={{ fontSize: "12px", opacity: 0.9 }}>
-                      【{reading}】
-                    </span>
-                  )}
                   {activePos && activePos !== "unknown" && (
                     <span
                       style={{
@@ -915,7 +910,9 @@ const OverlayResultsCard: FC = () => {
                     </div>
                   ) : selectedWord.grammar ? (
                     <div style={{ color: "#d2e5ff" }}>
-                      {selectedWord.grammar.summary || selectedWord.grammar.notes?.[0]}
+                      {selectedWord.skipped
+                        ? selectedWord.grammar.notes?.[0] || selectedWord.grammar.summary
+                        : selectedWord.grammar.summary || selectedWord.grammar.notes?.[0]}
                     </div>
                   ) : (
                     <span style={{ fontStyle: "italic", opacity: 0.65 }}>
@@ -984,6 +981,7 @@ const OverlayResultsCard: FC = () => {
 
           {state.detailsOpen && selectedWord && (
             <div
+              key={selectedWordIdx}
               data-overlay-scroll=""
               style={{
                 flex: 1,
@@ -1031,17 +1029,16 @@ const OverlayResultsCard: FC = () => {
                 </div>
               )}
 
-              {/* Alternate senses */}
-              <div style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
-                <div style={{ fontSize: "10px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px" }}>
-                  Alternate Senses ({choices.length})
-                </div>
-                {choices.length > 0 ? (
-                  choices.map((choice, cIdx) => {
+              {choices.length > 0 ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
+                  <div style={{ fontSize: "10px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px" }}>
+                    Dictionary senses ({choices.length})
+                  </div>
+                  {choices.map((choice, cIdx) => {
                     const active = cIdx === safeChoiceIdx;
                     const choiceSaved = savedSet.has(senseSaveKey(choice, selectedWordIdx));
                     const chHead = formatHeadword(choice, selectedWord.word.surface);
-                    const chPos = choice.sense.pos?.join(", ") || choice.word.pos;
+                    const chPos = displayPartOfSpeech(choice.sense.pos, choice.word.pos);
                     return (
                       <button
                         key={cIdx}
@@ -1097,13 +1094,13 @@ const OverlayResultsCard: FC = () => {
                         </div>
                       </button>
                     );
-                  })
-                ) : (
-                  <div style={{ fontSize: "11px", opacity: 0.65, fontStyle: "italic" }}>
-                    No dictionary senses available for this word.
-                  </div>
-                )}
-              </div>
+                  })}
+                </div>
+              ) : !selectedWord.grammar && (
+                <div style={{ fontSize: "11px", opacity: 0.65, fontStyle: "italic" }}>
+                  No dictionary senses available for this word.
+                </div>
+              )}
 
               {/* Word Components */}
               {selectedWord.components && selectedWord.components.length > 0 && (
@@ -1152,46 +1149,6 @@ const OverlayResultsCard: FC = () => {
                 />
               )}
 
-              {/* Particles in Sentence (selectable even when skipped in Left/Right) */}
-              {words.some((w) => w.skipped && w.grammar) && (
-                <div style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)", paddingTop: "6px" }}>
-                  <div style={{ fontSize: "10px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "4px" }}>
-                    Particles in Sentence
-                  </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: "5px" }}>
-                    {words.map((pw, pIdx) => {
-                      if (!pw.skipped || !pw.grammar) return null;
-                      const isActiveParticle = pIdx === selectedWordIdx;
-                      return (
-                        <button
-                          key={pIdx}
-                          type="button"
-                          aria-pressed={isActiveParticle}
-                          onClick={() => {
-                            shortcutManager.resetAutoDismiss();
-                            setSelectedWordIdx(pIdx);
-                          }}
-                          style={{
-                            background: isActiveParticle ? "rgba(88, 166, 255, 0.25)" : "rgba(255, 255, 255, 0.05)",
-                            border: isActiveParticle ? "1.5px solid #ffffff" : "1px solid rgba(255, 255, 255, 0.14)",
-                            borderRadius: "5px",
-                            padding: "3px 7px",
-                            color: "#ffffff",
-                            fontSize: "11px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <strong>{pw.word.surface}</strong>
-                          <span style={{ opacity: 0.78, marginLeft: "4px" }}>
-                            ({pw.grammar.summary})
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
               {/* Kanji Breakdown */}
               {kanjiList.length > 0 && <KanjiDetail kanjiList={kanjiList} />}
             </div>
@@ -1212,16 +1169,16 @@ const OverlayResultsCard: FC = () => {
           >
             {state.detailsOpen ? (
               <>
-                <span>▲▼ Sense</span>
-                <span>Ⓐ Save</span>
+                {choices.length > 1 && <span>▲▼ Sense</span>}
+                {selectedChoice && <span>Ⓐ Save</span>}
                 <span>Ⓧ / Ⓑ Back</span>
               </>
             ) : (
               <>
                 <span>◀▶ Word</span>
                 <span>L1/R1 Defined</span>
-                <span>▲▼ Sense</span>
-                <span>Ⓐ Save</span>
+                {choices.length > 1 && <span>▲▼ Sense</span>}
+                {selectedChoice && <span>Ⓐ Save</span>}
                 <span>Ⓧ Details</span>
                 <span>Ⓨ Re-read</span>
                 <span>Ⓑ Close</span>

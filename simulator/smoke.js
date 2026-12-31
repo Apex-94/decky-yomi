@@ -110,7 +110,12 @@ await until(
   "Overlay did not recognize full Katawa sample text"
 );
 
+// The sentence is the only particle picker. Check selection by occurrence,
+// including controller access when dictionary lookup skips particles.
+const sentenceButtons = () => [...deck.querySelectorAll('dialog [data-overlay-scroll]')[0].querySelectorAll('button')];
+const firstParticle = sentenceButtons().find(el => el.textContent.trim() === "が");
 await tap("ArrowRight");
+if (firstParticle?.getAttribute("aria-pressed") !== "true") throw new Error("D-pad skipped particle grammar");
 await tap("BracketRight");
 if (host("scene").value !== "0") throw new Error("Overlay navigation reached the game");
 await tap("KeyX");
@@ -133,6 +138,18 @@ async function touchButton(el, { distance = 0, cancel = false, click = true, blu
     await sleep(25);
   }
 }
+if (/particles in sentence/i.test(dialogText())) throw new Error("Duplicate particle picker");
+const selectedBefore = sentenceButtons().find(el => el.getAttribute("aria-pressed") === "true");
+const repeated = sentenceButtons().filter(el => el.textContent.trim() === "の");
+if (repeated.length < 2) throw new Error("Missing repeated particles");
+for (const particle of repeated.slice(0, 2)) {
+  await touchButton(particle);
+  if (particle.getAttribute("aria-pressed") !== "true" || !dialogText().includes("の — particle") ||
+      /dictionary senses|Ⓐ Save/i.test(dialogText())) {
+    throw new Error("Particle must open grammar without dictionary controls");
+  }
+}
+await touchButton(selectedBefore);
 const save = overlayButton("Save");
 const saveRect = save.getBoundingClientRect();
 for (const options of [{ distance: 24 }, { cancel: true }, { blur: true }]) {

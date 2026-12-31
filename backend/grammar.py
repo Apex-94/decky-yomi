@@ -9,7 +9,7 @@ PARTICLE_ROLES = {
     "へ": "direction marker — indicates movement toward a target",
     "と": "quotation / 'with' / exhaustive 'and' marker",
     "も": "inclusive particle — 'also', 'too', 'even'",
-    "の": "possessive / nominalizing / noun-linking particle",
+    "の": "Can link nouns, turn a clause into a noun, or mark the subject of a clause that describes a noun.",
     "から": "'from' / 'because' marker",
     "まで": "'until' / 'up to' limit marker",
     "より": "comparison marker ('than') or formal 'from'",

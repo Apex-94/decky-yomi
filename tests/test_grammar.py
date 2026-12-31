@@ -39,6 +39,10 @@ class GrammarTests(unittest.TestCase):
         self.assertIsNotNone(ga)
         self.assertIn("subject", " ".join([ga["summary"], *ga["notes"]]).lower())
 
+        no = explain_particle({"surface": "の", "base": "の", "pos": "助詞,格助詞"})
+        self.assertIsNotNone(no)
+        self.assertIn("subject", no["notes"][0])
+
         self.use_japanese_engines()
         words = self.analyze("田中さんが来ます。")
         surfaces = [w["word"]["surface"] for w in words]
