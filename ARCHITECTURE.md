@@ -159,7 +159,7 @@ sequenceDiagram
 - **`vocab.db`**:
   - `vocabulary(id INTEGER PRIMARY KEY AUTOINCREMENT, word TEXT NOT NULL, reading TEXT, meaning TEXT, pos TEXT, context_sentence TEXT, game_name TEXT, created_at TEXT, review_count INTEGER, last_reviewed TEXT)` with `idx_vocab_word`.
   - Deduplicated in `save_word` on `(word, reading, meaning)`; exported to `vocab_export.tsv` or formula-escaped `vocab_export_safe.tsv` (`spreadsheet_safe_export`).
-- **`custom_dicts.db`**: Each imported Yomitan `.zip` (enforcing `512 MiB` archive, `1,000` entry, `32 MiB` member, `4 GiB` total, and `1,500,000` term limits) creates table `dict_<safe_name>(expression, reading, tags, rules, score, glossary, sequence, extra)` indexed on `expression` and `reading`. Also populated via one-click `download_pixiv_dict`.
+- **`custom_dicts.db`**: Each imported Yomitan `.zip` (streamed via `backend/yomitan.py`, enforcing `2 GiB` local archive / `512 MiB` remote Pixiv download, `100,000` zip entry, `2,000` term bank, `2 MiB` `index.json`, `512 MiB` member, `4 GiB` total, `1,500,000` term, and `1 MiB` glossary limits) creates table `dict_<safe_name>(expression, reading, tags, rules, score, glossary, sequence, extra)` indexed on `expression` and `reading` after bulk insert. Also populated via one-click `download_pixiv_dict`.
 - **`diagnostics.jsonl`**: `RotatingFileHandler` (`2 MB`, `3` backups) recording backend `@traced` spans, worker stderr, and batched frontend breadcrumbs. `get_hidraw_button_state` is intentionally untraced to prevent poll log rotation, and OCR text snippets are omitted unless `log_ocr_text` or `DECKY_YOMI_LOG_OCR_TEXT=1` is set.
 
 ### 2.4 Backend RPC Surface (`Plugin` in `main.py`)

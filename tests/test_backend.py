@@ -492,10 +492,12 @@ class TestDeckyYomiBackend(unittest.TestCase):
             many_zip = os.path.join(self.test_dir, "many.zip")
             with zipfile.ZipFile(many_zip, "w") as zf:
                 zf.writestr("index.json", json.dumps({"title": "Many Dict"}))
-                for idx in range(main.YOMITAN_MAX_ZIP_ENTRIES + 5):
+                for idx in range(55):
                     zf.writestr(f"extra_{idx}.txt", "x")
-            res_many = await self.plugin.import_yomitan_dict(many_zip)
+            with patch.object(main, "YOMITAN_MAX_ZIP_ENTRIES", 50):
+                res_many = await self.plugin.import_yomitan_dict(many_zip)
             self.assertFalse(res_many.get("imported"))
+            self.assertIn("entries", res_many.get("error", "").lower())
 
             # Verify import runs via asyncio.to_thread (off event loop)
             good_zip = os.path.join(self.test_dir, "good.zip")
@@ -533,6 +535,90 @@ class TestDeckyYomiBackend(unittest.TestCase):
             ]
             self.assertEqual(self.plugin._select_pixiv_asset(assets, "full")["name"], "Pixiv_2026.zip")
             self.assertEqual(self.plugin._select_pixiv_asset(assets, "light")["name"], "PixivLight_2026.zip")
+        asyncio.run(run())
+
+    def test_yomitan_import_supports_large_dictionaries(self):
+        from unittest.mock import patch
+        import main
+
+        async def run():
+            # 1. >1,000 ignored media/gaiji entries (common in Daijirin/Koujien archives)
+            media_zip = os.path.join(self.test_dir, "koujien_media.zip")
+            with zipfile.ZipFile(media_zip, "w") as zf:
+                zf.writestr("index.json", json.dumps({"title": "Koujien Media"}))
+                zf.writestr("term_bank_1.json", json.dumps([
+                    ["広辞苑", "こうじえん", "n", "", 100, ["国語辞典"], 1, ""]
+                ]))
+                for idx in range(1_200):
+                    zf.writestr(f"img/gaiji_{idx}.png", b"")
+            media_res = await self.plugin.import_yomitan_dict(media_zip)
+            self.assertTrue(media_res.get("imported"), media_res.get("error"))
+            self.assertEqual(media_res.get("terms"), 1)
+
+            # 2. Single term_bank_*.json larger than 32 MiB uncompressed (streamed without full buffering)
+            big_bank_zip = os.path.join(self.test_dir, "daijirin_big_bank.zip")
+            big_payload = "[" + (" " * (33 * 1024 * 1024)) + json.dumps(
+                ["大辞林", "だいじりん", "n", "", 100, ["国語辞典"], 1, ""],
+                ensure_ascii=False,
+            ) + "]"
+            with zipfile.ZipFile(big_bank_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("index.json", json.dumps({"title": "Daijirin Big Bank"}))
+                zf.writestr("term_bank_1.json", big_payload)
+            big_res = await self.plugin.import_yomitan_dict(big_bank_zip)
+            self.assertTrue(big_res.get("imported"), big_res.get("error"))
+            self.assertEqual(big_res.get("terms"), 1)
+
+            # 3. Large encyclopedic glossary (>128 KiB JSON, <1 MiB JSON)
+            long_gloss_zip = os.path.join(self.test_dir, "daijirin_long_gloss.zip")
+            long_gloss_text = "あ" * 200_000
+            with zipfile.ZipFile(long_gloss_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("index.json", json.dumps({"title": "Daijirin Long Gloss"}))
+                zf.writestr("term_bank_1.json", json.dumps([
+                    ["日本", "にほん", "n", "", 50, [long_gloss_text], 1, ""]
+                ], ensure_ascii=False))
+            gloss_res = await self.plugin.import_yomitan_dict(long_gloss_zip)
+            self.assertTrue(gloss_res.get("imported"), gloss_res.get("error"))
+
+            # 4. Local archive >512 MiB (<=2 GiB) is allowed, while remote Pixiv download stays capped at 512 MiB
+            local_zip = os.path.join(self.test_dir, "large_local.zip")
+            with zipfile.ZipFile(local_zip, "w") as zf:
+                zf.writestr("index.json", json.dumps({"title": "Large Local"}))
+                zf.writestr("term_bank_1.json", json.dumps([["辞書", "じしょ", "n", "", 1, ["dictionary"], 1, ""]]))
+            real_getsize = os.path.getsize
+            with patch("main.os.path.getsize", side_effect=lambda p: 700 * 1024 * 1024 if p == local_zip else real_getsize(p)):
+                local_res = await self.plugin.import_yomitan_dict(local_zip)
+            self.assertTrue(local_res.get("imported"), local_res.get("error"))
+
+            # Remote Pixiv download still rejects >512 MiB release archives
+            import io
+            class _FakeResp(io.BytesIO):
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+            fake_release = json.dumps({
+                "assets": [{
+                    "name": "Pixiv_huge.zip",
+                    "browser_download_url": "https://example.com/Pixiv_huge.zip",
+                    "size": 700 * 1024 * 1024,
+                }]
+            }).encode("utf-8")
+            with patch("main.urllib.request.urlopen", return_value=_FakeResp(fake_release)):
+                pixiv_res = await self.plugin.download_pixiv_dict("full")
+            self.assertFalse(pixiv_res.get("imported"))
+            self.assertIn("512 mib", pixiv_res.get("error", "").lower())
+
+            # 5. Excessive term_bank_*.json count is still rejected
+            many_banks_zip = os.path.join(self.test_dir, "many_banks.zip")
+            with zipfile.ZipFile(many_banks_zip, "w") as zf:
+                zf.writestr("index.json", json.dumps({"title": "Many Banks"}))
+                for idx in range(5):
+                    zf.writestr(f"term_bank_{idx + 1}.json", json.dumps([["語", "ご", "", "", 0, ["word"], idx, ""]]))
+            with patch.object(main, "YOMITAN_MAX_TERM_BANKS", 3):
+                banks_res = await self.plugin.import_yomitan_dict(many_banks_zip)
+            self.assertFalse(banks_res.get("imported"))
+            self.assertIn("term bank", banks_res.get("error", "").lower())
+
         asyncio.run(run())
 
     def test_ocr_text_logging_is_opt_in(self):

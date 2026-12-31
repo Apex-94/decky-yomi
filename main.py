@@ -35,6 +35,23 @@ if os.path.exists(PY_MODULES) and PY_MODULES not in sys.path:
     sys.path.insert(0, PY_MODULES)
 
 from backend.japanese import JapaneseLookup, custom_dictionaries
+from backend.yomitan import (
+    YOMITAN_INSERT_BATCH_SIZE,
+    YOMITAN_MAX_ARCHIVE_BYTES,
+    YOMITAN_MAX_ENTRY_BYTES,
+    YOMITAN_MAX_FIELD_CHARS,
+    YOMITAN_MAX_GLOSSARY_CHARS,
+    YOMITAN_MAX_INDEX_BYTES,
+    YOMITAN_MAX_LOCAL_ARCHIVE_BYTES,
+    YOMITAN_MAX_TERM_BANKS,
+    YOMITAN_MAX_TERM_RAW_CHARS,
+    YOMITAN_MAX_TERMS,
+    YOMITAN_MAX_TOTAL_BYTES,
+    YOMITAN_MAX_ZIP_ENTRIES,
+    format_bytes,
+    iter_json_array_items,
+    parse_term_entry,
+)
 from backend.local_ai import (
     LocalSlmExplainer,
     boxes_to_ocr_crops,
@@ -114,14 +131,6 @@ PORTABLE_PYTHON_ARCHIVES = {
     },
 }
 
-YOMITAN_MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
-YOMITAN_MAX_ZIP_ENTRIES = 1_000
-YOMITAN_MAX_INDEX_BYTES = 512 * 1024
-YOMITAN_MAX_ENTRY_BYTES = 32 * 1024 * 1024
-YOMITAN_MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
-YOMITAN_MAX_TERMS = 1_500_000
-YOMITAN_MAX_FIELD_CHARS = 1_024
-YOMITAN_MAX_GLOSSARY_CHARS = 131_072
 PIXIV_YOMITAN_RELEASE_API = "https://api.github.com/repos/MarvNC/pixiv-yomitan/releases/latest"
 
 TORCH_CPU_WHEELS = {
@@ -164,11 +173,13 @@ def _sanitize_tsv_cell(value) -> str:
 def _read_zip_entry_limited(zf: zipfile.ZipFile, info: zipfile.ZipInfo, max_bytes: int) -> bytes:
     """Read a zip member bounded to max_bytes even if central directory metadata lies."""
     if info.file_size > max_bytes:
-        raise ValueError(f"Archive entry '{info.filename}' exceeds {max_bytes} byte limit")
+        raise ValueError(f"Archive entry '{info.filename}' exceeds {format_bytes(max_bytes)} limit")
     with zf.open(info, "r") as fp:
         data = fp.read(max_bytes + 1)
     if len(data) > max_bytes:
-        raise ValueError(f"Archive entry '{info.filename}' decompressed size exceeds {max_bytes} byte limit")
+        raise ValueError(
+            f"Archive entry '{info.filename}' decompressed size exceeds {format_bytes(max_bytes)} limit"
+        )
     return data
 
 
@@ -3083,17 +3094,25 @@ class Plugin:
     # ════════════════════════════════════════════════════════════
 
     def _import_yomitan_dict_sync(self, zip_path: str) -> dict:
-        """Synchronous bounded Yomitan .zip importer (run off the asyncio event loop)."""
+        """Synchronous bounded streaming Yomitan .zip importer (run off the asyncio event loop)."""
         if not os.path.isfile(zip_path):
             raise FileNotFoundError(f"Dictionary archive not found: {zip_path}")
         archive_size = os.path.getsize(zip_path)
-        if archive_size > YOMITAN_MAX_ARCHIVE_BYTES:
-            raise ValueError(f"Dictionary archive exceeds {YOMITAN_MAX_ARCHIVE_BYTES} byte limit")
+        if archive_size > YOMITAN_MAX_LOCAL_ARCHIVE_BYTES:
+            raise ValueError(
+                f"Dictionary archive ({format_bytes(archive_size)}) exceeds "
+                f"{format_bytes(YOMITAN_MAX_LOCAL_ARCHIVE_BYTES)} limit"
+            )
 
         custom_db_path = os.path.join(self.data_dir, "custom_dicts.db")
         total_bytes = 0
         count = 0
+        term_bank_count = 0
         conn = None
+
+        def _add_bytes(n: int) -> None:
+            nonlocal total_bytes
+            total_bytes += n
 
         try:
             with zipfile.ZipFile(zip_path, "r") as zf:
@@ -3118,7 +3137,7 @@ class Plugin:
                 )[:32] or "custom"
                 table = f"dict_{safe_name}"
 
-                conn = sqlite3.connect(custom_db_path)
+                conn = sqlite3.connect(custom_db_path, timeout=30.0)
                 conn.execute("BEGIN")
                 conn.execute(f"""
                     CREATE TABLE IF NOT EXISTS [{table}] (
@@ -3133,71 +3152,76 @@ class Plugin:
                     )
                 """)
                 conn.execute(f"DELETE FROM [{table}]")
-                conn.execute(
-                    f"CREATE INDEX IF NOT EXISTS idx_{safe_name}_expr "
-                    f"ON [{table}](expression)"
-                )
 
-                conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{safe_name}_reading ON [{table}](reading)")
                 ignored_banks = set()
                 for info in infos:
+                    if info.is_dir():
+                        continue
                     if not (info.filename.startswith("term_bank_") and info.filename.endswith(".json")):
                         if "_bank_" in info.filename:
                             ignored_banks.add(info.filename.split("_bank_")[0])
                         continue
+                    term_bank_count += 1
+                    if term_bank_count > YOMITAN_MAX_TERM_BANKS:
+                        raise ValueError(
+                            f"Dictionary archive exceeds {YOMITAN_MAX_TERM_BANKS} term bank file limit"
+                        )
                     remaining = YOMITAN_MAX_TOTAL_BYTES - total_bytes
                     if remaining <= 0:
-                        raise ValueError(f"Total uncompressed size exceeds {YOMITAN_MAX_TOTAL_BYTES} byte limit")
-                    raw_entry = _read_zip_entry_limited(zf, info, min(YOMITAN_MAX_ENTRY_BYTES, remaining))
-                    total_bytes += len(raw_entry)
-
-                    terms = json.loads(raw_entry)
-                    if not isinstance(terms, list):
-                        raise ValueError(f"Invalid term bank format in '{info.filename}'")
+                        raise ValueError(
+                            f"Total uncompressed size exceeds {format_bytes(YOMITAN_MAX_TOTAL_BYTES)} limit"
+                        )
+                    max_entry_bytes = min(YOMITAN_MAX_ENTRY_BYTES, remaining)
+                    if info.file_size > max_entry_bytes:
+                        raise ValueError(
+                            f"Archive entry '{info.filename}' ({format_bytes(info.file_size)}) exceeds "
+                            f"{format_bytes(max_entry_bytes)} limit"
+                        )
 
                     batch = []
-                    for t in terms:
-                        if count >= YOMITAN_MAX_TERMS:
-                            raise ValueError(f"Dictionary exceeds {YOMITAN_MAX_TERMS} term limit")
-                        if not isinstance(t, list) or len(t) < 7:
-                            raise ValueError(f"Malformed term entry in '{info.filename}'")
-
-                        expr = str(t[0])
-                        reading = str(t[1])
-                        tags = str(t[2])
-                        rules = str(t[3])
-                        extra = str(t[7]) if len(t) > 7 and t[7] is not None else ""
-                        for field_name, val in (
-                            ("expression", expr), ("reading", reading),
-                            ("tags", tags), ("rules", rules), ("extra", extra),
+                    with zf.open(info, "r") as fp:
+                        for t in iter_json_array_items(
+                            fp,
+                            max_bytes=max_entry_bytes,
+                            max_item_chars=YOMITAN_MAX_TERM_RAW_CHARS,
+                            entry_name=info.filename,
+                            on_bytes=_add_bytes,
                         ):
-                            if len(val) > YOMITAN_MAX_FIELD_CHARS:
-                                raise ValueError(
-                                    f"Field '{field_name}' exceeds {YOMITAN_MAX_FIELD_CHARS} char limit"
+                            if count >= YOMITAN_MAX_TERMS:
+                                raise ValueError(f"Dictionary exceeds {YOMITAN_MAX_TERMS:,} term limit")
+                            batch.append(
+                                parse_term_entry(
+                                    t,
+                                    info.filename,
+                                    max_field_chars=YOMITAN_MAX_FIELD_CHARS,
+                                    max_glossary_chars=YOMITAN_MAX_GLOSSARY_CHARS,
                                 )
-
-                        glossary_json = json.dumps(t[5], ensure_ascii=False)
-                        if len(glossary_json) > YOMITAN_MAX_GLOSSARY_CHARS:
-                            raise ValueError(
-                                f"Glossary entry exceeds {YOMITAN_MAX_GLOSSARY_CHARS} char limit"
                             )
-
-                        score = int(t[4]) if isinstance(t[4], (int, float)) else 0
-                        sequence = int(t[6]) if isinstance(t[6], (int, float)) else 0
-                        batch.append((expr, reading, tags, rules, score, glossary_json, sequence, extra))
-                        count += 1
+                            count += 1
+                            if len(batch) >= YOMITAN_INSERT_BATCH_SIZE:
+                                conn.executemany(
+                                    f"INSERT INTO [{table}] VALUES (?,?,?,?,?,?,?,?)",
+                                    batch,
+                                )
+                                batch.clear()
 
                     if batch:
                         conn.executemany(
                             f"INSERT INTO [{table}] VALUES (?,?,?,?,?,?,?,?)",
                             batch,
                         )
-                    del raw_entry, terms, batch
+                        batch.clear()
 
             if count == 0:
                 raise ValueError("No terms to import. Supported bank type: term_bank. Found: "
                                  + (", ".join(sorted(ignored_banks)) or "no term banks"))
             if conn is not None:
+                # Build lookup indexes after bulk inserts for faster imports on large dictionaries.
+                conn.execute(
+                    f"CREATE INDEX IF NOT EXISTS idx_{safe_name}_expr "
+                    f"ON [{table}](expression)"
+                )
+                conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{safe_name}_reading ON [{table}](reading)")
                 conn.commit()
             decky.logger.info(f"Imported Yomitan dict '{dict_title}': {count} terms")
             return {"imported": True, "title": dict_title, "terms": count, "ignored_banks": sorted(ignored_banks)}
@@ -3261,7 +3285,10 @@ class Plugin:
 
         asset_size = int(asset.get("size") or 0)
         if asset_size > YOMITAN_MAX_ARCHIVE_BYTES:
-            raise ValueError(f"Release archive exceeds {YOMITAN_MAX_ARCHIVE_BYTES} byte limit")
+            raise ValueError(
+                f"Release archive ({format_bytes(asset_size)}) exceeds "
+                f"{format_bytes(YOMITAN_MAX_ARCHIVE_BYTES)} limit"
+            )
 
         os.makedirs(self.data_dir, exist_ok=True)
         tmp_path = os.path.join(self.data_dir, f".pixiv_{uuid.uuid4().hex}.zip")
@@ -3278,7 +3305,9 @@ class Plugin:
                         break
                     written += len(chunk)
                     if written > YOMITAN_MAX_ARCHIVE_BYTES:
-                        raise ValueError(f"Downloaded archive exceeds {YOMITAN_MAX_ARCHIVE_BYTES} byte limit")
+                        raise ValueError(
+                            f"Downloaded archive exceeds {format_bytes(YOMITAN_MAX_ARCHIVE_BYTES)} limit"
+                        )
                     out.write(chunk)
             result = self._import_yomitan_dict_sync(tmp_path)
             result["asset"] = asset.get("name", "")
