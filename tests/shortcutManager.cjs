@@ -181,6 +181,18 @@ async function main() {
   [timerEntry] = [...scheduledTimers.values()];
   assert.equal(timerEntry.ms, 120000);
 
+  // AI and touch may finish in either order without resuming dismissal early.
+  sm.setTouchActive(true);
+  sm.setAutoDismissPaused(true);
+  sm.setTouchActive(false);
+  assert.equal(scheduledTimers.size, 0);
+  sm.setTouchActive(true);
+  sm.setAutoDismissPaused(false);
+  sm.resetAutoDismiss();
+  assert.equal(scheduledTimers.size, 0);
+  sm.setTouchActive(false);
+  assert.equal(scheduledTimers.size, 1);
+
   // Closing Details reverts timeout back to 30s
   sm.setDetailsOpen(false);
   assert.equal(scheduledTimers.size, 1);

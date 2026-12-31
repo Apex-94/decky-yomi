@@ -25,9 +25,4 @@ assert.equal(ti.shouldActivateOnPointerUp({ moved: false, pointerType: "mouse", 
 assert.equal(ti.shouldActivateOnPointerUp({ moved: false, pointerType: "mouse", button: 2 }), false);
 assert.equal(ti.shouldActivateOnPointerUp({ moved: true, pointerType: "touch" }), false);
 
-assert.equal(ti.isDuplicateTargetClick(null, "word:1", 1000), false);
-assert.equal(ti.isDuplicateTargetClick({ key: "word:1", at: 1000 }, "word:1", 1100), true);
-assert.equal(ti.isDuplicateTargetClick({ key: "word:1", at: 1000 }, "word:2", 1100), false);
-assert.equal(ti.isDuplicateTargetClick({ key: "word:1", at: 1000 }, "word:1", 1500), false);
-
 console.log("Touch interaction tests passed.");

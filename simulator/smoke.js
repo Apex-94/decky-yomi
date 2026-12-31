@@ -115,6 +115,49 @@ await tap("BracketRight");
 if (host("scene").value !== "0") throw new Error("Overlay navigation reached the game");
 await tap("KeyX");
 await until(() => dialogText().includes("Back"), "Details did not open");
+// Controller and touch must share one layout. Reproduce the pointer sequence before
+// the compatibility click, including a drag that must never activate Save.
+const overlayButton = label => [...deck.querySelectorAll("dialog button")].find(b => b.textContent.includes(label));
+async function touchButton(el, { distance = 0, cancel = false, click = true, blur = false } = {}) {
+  if (!el) throw new Error("Missing overlay touch target");
+  const { x, y } = el.getBoundingClientRect();
+  const events = ["pointerdown", "pointermove", cancel ? "pointercancel" : "pointerup"];
+  if (click) events.push("click");
+  for (const type of events) {
+    el.dispatchEvent(new frame.PointerEvent(type, {
+      bubbles: true, cancelable: true, pointerType: "touch", pointerId: 12,
+      isPrimary: true, detail: type === "click" ? 1 : 0,
+      clientX: x + 5, clientY: y + 5 + (type === "pointerdown" ? 0 : distance),
+    }));
+    if (blur && type === "pointerdown") frame.dispatchEvent(new frame.Event("blur"));
+    await sleep(25);
+  }
+}
+const save = overlayButton("Save");
+const saveRect = save.getBoundingClientRect();
+for (const options of [{ distance: 24 }, { cancel: true }, { blur: true }]) {
+  await touchButton(save, options);
+  if (trace().includes("save_word")) throw new Error("Interrupted press activated Save " + JSON.stringify(options));
+}
+if (save !== overlayButton("Save") || save.getBoundingClientRect().top !== saveRect.top ||
+    !dialogText().includes("Ⓑ Back")) throw new Error("Touch changed the controller layout");
+const back = overlayButton("Back");
+await touchButton(back, { distance: 32 });
+if (!back.isConnected) throw new Error("Drag across Back closed Details");
+await touchButton(back, { click: false });
+await until(() => !dialogText().includes("Back"), "Pointer-only Back tap was lost");
+// A word stays mounted through its click, so the follow-up click can reach
+// the same element. Details itself is removed as soon as its action runs.
+const chip = deck.querySelector('dialog button[aria-pressed="true"]');
+let activations = 0;
+const countTap = () => activations++;
+chip.addEventListener("click", countTap);
+await touchButton(chip);
+await touchButton(chip);
+chip.removeEventListener("click", countTap);
+if (!chip.isConnected || activations !== 2) throw new Error("Two word taps gave " + activations + " activations");
+await touchButton(overlayButton("Details"));
+await until(() => dialogText().includes("Back"), "Touch did not reopen Details");
 await tap("KeyB");
 await until(() => dialogText().includes("風") && !dialogText().includes("Back"), "Back skipped the word view");
 await tap("KeyA");

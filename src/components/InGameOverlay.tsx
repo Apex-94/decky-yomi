@@ -1,20 +1,17 @@
 import { flipOcrHint } from "../utils/ocrHints";
 import { surfaceReading } from "../utils/readings";
-import { FC, useState, useEffect, useRef, useCallback } from "react";
+import { FC, useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { findModuleChild, showModal, ModalRoot, Focusable, GamepadButton, findSP } from "@decky/ui";
 import { toaster } from "@decky/api";
 import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { senseChoices, senseSaveKey, saveSenseChoice, type SenseChoice } from "../utils/vocabulary";
-import {
-  exceedsTapThreshold,
-  isDuplicateTargetClick,
-  shouldActivateOnPointerUp,
-} from "../utils/touchInteraction";
+import { exceedsTapThreshold } from "../utils/touchInteraction";
+import { useOverlayGestures } from "./useOverlayGestures";
 import { shortcutManager, resolveRegionBox, OverlayState, OverlayAction } from "../utils/shortcutManager";
 import { KanjiDetail } from "./KanjiDetail";
 import { GrammarDetail } from "./GrammarDetail";
-import type { AnalysisResult, KanjiInfo, OcrHint, Settings, WordResult } from "../utils/types";
+import type { KanjiInfo, OcrHint, WordResult } from "../utils/types";
 
 enum UIComposition {
   Hidden = 0,
@@ -70,50 +67,6 @@ const SentenceStrip: FC<SentenceStripProps> = ({
   maxHeight = "180px",
   interactive = true,
 }) => {
-  const tapStateRef = useRef<{ pointerId: number; idx: number; x: number; y: number; moved: boolean } | null>(null);
-  const lastActivatedRef = useRef<{ key: string; at: number } | null>(null);
-  const lastDraggedRef = useRef<{ key: string; at: number } | null>(null);
-
-  const makeChipHandlers = (idx: number) => {
-    const chipKey = `word:${idx}`;
-    return {
-      onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
-        tapStateRef.current = { pointerId: e.pointerId, idx, x: e.clientX, y: e.clientY, moved: false };
-      },
-      onPointerMove: (e: React.PointerEvent<HTMLButtonElement>) => {
-        const cur = tapStateRef.current;
-        if (!cur || cur.idx !== idx || cur.pointerId !== e.pointerId) return;
-        if (!cur.moved && exceedsTapThreshold(cur.x, cur.y, e.clientX, e.clientY)) {
-          cur.moved = true;
-        }
-      },
-      onPointerUp: (e: React.PointerEvent<HTMLButtonElement>) => {
-        const cur = tapStateRef.current;
-        if (!cur || cur.pointerId !== e.pointerId) return;
-        tapStateRef.current = null;
-        if (cur.idx !== idx) return;
-        const now = Date.now();
-        if (cur.moved) {
-          lastDraggedRef.current = { key: chipKey, at: now };
-          return;
-        }
-        if (shouldActivateOnPointerUp({ moved: cur.moved, button: e.button, pointerType: e.pointerType })) {
-          lastActivatedRef.current = { key: chipKey, at: now };
-          onSelectWord(idx);
-        }
-      },
-      onPointerCancel: (e: React.PointerEvent<HTMLButtonElement>) => {
-        if (tapStateRef.current?.pointerId === e.pointerId) tapStateRef.current = null;
-      },
-      onClick: () => {
-        const now = Date.now();
-        if (isDuplicateTargetClick(lastActivatedRef.current, chipKey, now)) return;
-        if (isDuplicateTargetClick(lastDraggedRef.current, chipKey, now)) return;
-        onSelectWord(idx);
-      },
-    };
-  };
-
   if (!words.length) {
     return (
       <div style={{ fontSize: "16px", fontWeight: 600, color: "#f0f6fc", lineHeight: 1.4, wordBreak: "break-word" }}>
@@ -125,6 +78,7 @@ const SentenceStrip: FC<SentenceStripProps> = ({
   let prevEnd = 0;
   return (
     <div
+      data-overlay-scroll=""
       style={{
         display: "flex",
         flexWrap: "wrap",
@@ -156,18 +110,17 @@ const SentenceStrip: FC<SentenceStripProps> = ({
                 }}
                 type="button"
                 aria-pressed={pSelected}
-                {...makeChipHandlers(idx)}
+                onClick={() => onSelectWord(idx)}
                 title={w.grammar.summary}
                 style={{
                   fontSize: "13px",
                   color: pSelected ? "#ffffff" : "rgba(230, 237, 243, 0.78)",
                   background: pSelected ? "rgba(88, 166, 255, 0.28)" : "transparent",
-                  border: pSelected && interactive ? "2px solid #ffffff" : pSelected ? "1.5px solid #79c0ff" : "1px dashed rgba(255, 255, 255, 0.22)",
+                  border: pSelected && interactive ? "2px solid #ffffff" : pSelected ? "2px solid #79c0ff" : "2px dashed rgba(255, 255, 255, 0.22)",
                   borderRadius: "5px",
                   padding: "2px 5px",
                   marginLeft: hasSpaceBefore ? "5px" : undefined,
                   cursor: "pointer",
-                  touchAction: "manipulation",
                   WebkitTapHighlightColor: "transparent",
                 }}
               >
@@ -191,6 +144,9 @@ const SentenceStrip: FC<SentenceStripProps> = ({
         }
 
         const isSelected = selectedWordIdx === idx;
+        const chipBorder = isSelected && interactive
+          ? "2px solid #ffffff"
+          : isSelected ? "2px solid #79c0ff" : "2px solid rgba(255, 255, 255, 0.16)";
         const hasLookup = (w.lookup?.entries?.length ?? 0) > 0;
         const reading = surfaceReading(w.word);
         const hasSoftHint = softHints.some((h) => h.start < end && h.end > start);
@@ -203,31 +159,33 @@ const SentenceStrip: FC<SentenceStripProps> = ({
             }}
             type="button"
             aria-pressed={isSelected}
-            {...makeChipHandlers(idx)}
+            onClick={() => onSelectWord(idx)}
             style={{
               display: "inline-flex",
               flexDirection: "column",
               alignItems: "center",
+              justifyContent: "center",
               marginLeft: hasSpaceBefore ? "5px" : undefined,
               background: isSelected
                 ? "rgba(88, 166, 255, 0.28)"
                 : hasLookup
                 ? "rgba(255, 255, 255, 0.08)"
                 : "rgba(255, 255, 255, 0.03)",
-              border: isSelected && interactive ? "2px solid #ffffff" : isSelected ? "1.5px solid #79c0ff" : "1px solid rgba(255, 255, 255, 0.16)",
+              borderTop: chipBorder,
+              borderRight: chipBorder,
+              borderLeft: chipBorder,
               borderBottom: isSelected
                 ? "2px solid #79c0ff"
                 : hasSoftHint
                 ? "2px dotted #f0b429"
                 : hasLookup
                 ? "2px dotted rgba(255, 255, 255, 0.45)"
-                : "1px solid rgba(255, 255, 255, 0.14)",
+                : "2px solid rgba(255, 255, 255, 0.14)",
               outline: isSelected && interactive ? "1px solid rgba(121, 192, 255, 0.55)" : "none",
               outlineOffset: "1px",
               borderRadius: "6px",
               padding: "2px 6px",
               cursor: "pointer",
-              touchAction: "manipulation",
               WebkitTapHighlightColor: "transparent",
               color: isSelected ? "#ffffff" : hasLookup ? "#e6edf3" : "#9ea7b3",
               boxSizing: "border-box",
@@ -242,14 +200,16 @@ const SentenceStrip: FC<SentenceStripProps> = ({
             <span
               style={{
                 fontSize: "14px",
-                fontWeight: isSelected ? 700 : 500,
+                fontWeight: 600,
                 display: "inline-flex",
                 alignItems: "center",
-                gap: "3px",
+                position: "relative",
                 wordBreak: "break-word",
               }}
             >
-              {isSelected && <span aria-hidden="true" style={{ fontSize: "9px" }}>▸</span>}
+              {isSelected && (
+                <span aria-hidden="true" style={{ position: "absolute", right: "100%", fontSize: "9px" }}>▸</span>
+              )}
               {w.word.surface}
             </span>
           </button>
@@ -297,9 +257,7 @@ const OverlayResultsCard: FC = () => {
   selectedWordIdxRef.current = selectedWordIdx;
   const chipRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const detailSenseRefs = useRef<(HTMLButtonElement | null)[]>([]);
-  const controlTapRef = useRef<Map<string, { pointerId: number; x: number; y: number; moved: boolean }>>(new Map());
-  const lastActivatedRef = useRef<{ key: string; at: number } | null>(null);
-  const lastDraggedRef = useRef<{ key: string; at: number } | null>(null);
+  const gestures = useOverlayGestures(state.visible);
 
   useEffect(() => {
     return shortcutManager.subscribe((newState) => {
@@ -486,52 +444,13 @@ const OverlayResultsCard: FC = () => {
     : selectedChoice?.word.pos || selectedWord?.word.pos || "";
   const kanjiList = collectKanji(selectedWord);
 
-  const makeControlTapProps = (key: string, action: () => void, disabled = false) => ({
-    onPointerDown: (e: React.PointerEvent) => {
-      if (disabled) return;
-      controlTapRef.current.set(key, { pointerId: e.pointerId, x: e.clientX, y: e.clientY, moved: false });
-    },
-    onPointerMove: (e: React.PointerEvent) => {
-      const g = controlTapRef.current.get(key);
-      if (!g || g.pointerId !== e.pointerId) return;
-      if (!g.moved && exceedsTapThreshold(g.x, g.y, e.clientX, e.clientY)) g.moved = true;
-    },
-    onPointerUp: (e: React.PointerEvent) => {
-      const g = controlTapRef.current.get(key);
-      if (!g || g.pointerId !== e.pointerId) return;
-      controlTapRef.current.delete(key);
-      if (disabled) return;
-      const now = Date.now();
-      if (g.moved) {
-        lastDraggedRef.current = { key, at: now };
-        return;
-      }
-      if (shouldActivateOnPointerUp({ moved: g.moved, button: e.button, pointerType: e.pointerType })) {
-        lastActivatedRef.current = { key, at: now };
-        action();
-      }
-    },
-    onPointerCancel: (e: React.PointerEvent) => {
-      if (controlTapRef.current.get(key)?.pointerId === e.pointerId) controlTapRef.current.delete(key);
-    },
-    onClick: () => {
-      if (disabled) return;
-      const now = Date.now();
-      if (isDuplicateTargetClick(lastActivatedRef.current, key, now)) return;
-      if (isDuplicateTargetClick(lastDraggedRef.current, key, now)) return;
-      action();
-    },
-  });
-
   return (
     <div
-      onPointerDown={() => shortcutManager.resetAutoDismiss()}
-      onPointerMove={() => shortcutManager.notifyInteraction()}
-      onTouchStart={() => shortcutManager.resetAutoDismiss()}
+      data-yomi-overlay=""
+      {...gestures}
       onTouchMove={() => shortcutManager.notifyInteraction()}
       onWheel={() => shortcutManager.notifyInteraction()}
       onScrollCapture={() => shortcutManager.notifyInteraction()}
-      onClickCapture={() => shortcutManager.resetAutoDismiss()}
       onKeyDownCapture={() => shortcutManager.resetAutoDismiss()}
       onFocusCapture={() => shortcutManager.resetAutoDismiss()}
       style={{
@@ -554,6 +473,16 @@ const OverlayResultsCard: FC = () => {
         boxSizing: "border-box",
       }}
     >
+      <style>{`
+        [data-yomi-overlay] button {
+          min-width: 44px;
+          min-height: 44px;
+          user-select: none;
+          -webkit-user-select: none;
+          touch-action: pan-y;
+        }
+        [data-yomi-overlay] button:enabled:active { filter: brightness(1.35); }
+      `}</style>
       {state.loading && (
         <div
           style={{
@@ -583,7 +512,6 @@ const OverlayResultsCard: FC = () => {
               borderRadius: "6px",
               cursor: "pointer",
               fontSize: "11.5px",
-              touchAction: "manipulation",
             }}
           >
             Cancel
@@ -632,7 +560,6 @@ const OverlayResultsCard: FC = () => {
                   color: "#FFFFFF",
                   fontSize: "15px",
                   cursor: "pointer",
-                  touchAction: "manipulation",
                 }}
               >
                 ✕
@@ -673,7 +600,6 @@ const OverlayResultsCard: FC = () => {
                   cursor: "pointer",
                   fontSize: "11px",
                   fontWeight: "bold",
-                  touchAction: "manipulation",
                 }}
               >
                 🔄 Retry
@@ -691,7 +617,6 @@ const OverlayResultsCard: FC = () => {
                     cursor: "pointer",
                     fontSize: "11px",
                     fontWeight: "bold",
-                    touchAction: "manipulation",
                   }}
                 >
                   📐 Adjust Region
@@ -708,7 +633,6 @@ const OverlayResultsCard: FC = () => {
                   borderRadius: "6px",
                   cursor: "pointer",
                   fontSize: "11px",
-                  touchAction: "manipulation",
                 }}
               >
                 ✕ Close
@@ -751,7 +675,6 @@ const OverlayResultsCard: FC = () => {
                         cursor: "pointer",
                         fontSize: "11px",
                         fontWeight: "bold",
-                        touchAction: "manipulation",
                       }}
                     >
                       ◀ Back
@@ -760,7 +683,7 @@ const OverlayResultsCard: FC = () => {
                       <button
                         type="button"
                         disabled={savingWord || isSaved}
-                        {...makeControlTapProps("save:details", () => { void handleSaveCurrentChoice(selectedChoice, selectedWordIdx); }, savingWord || isSaved)}
+                        onClick={() => void handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
                         style={{
                           background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
                           border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
@@ -770,7 +693,6 @@ const OverlayResultsCard: FC = () => {
                           fontSize: "11px",
                           fontWeight: "bold",
                           cursor: isSaved ? "default" : "pointer",
-                          touchAction: "manipulation",
                         }}
                       >
                         {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save Selected Sense"}
@@ -788,7 +710,6 @@ const OverlayResultsCard: FC = () => {
                         cursor: "pointer",
                         fontSize: "11px",
                         fontWeight: "bold",
-                        touchAction: "manipulation",
                       }}
                     >
                       ✕ Close
@@ -808,7 +729,6 @@ const OverlayResultsCard: FC = () => {
                         cursor: "pointer",
                         fontSize: "11px",
                         fontWeight: "bold",
-                        touchAction: "manipulation",
                       }}
                     >
                       🔄 Re-read
@@ -825,7 +745,6 @@ const OverlayResultsCard: FC = () => {
                         cursor: "pointer",
                         fontSize: "11px",
                         fontWeight: "bold",
-                        touchAction: "manipulation",
                       }}
                     >
                       ✕ Close
@@ -862,7 +781,6 @@ const OverlayResultsCard: FC = () => {
                       borderRadius: "5px",
                       padding: "2px 6px",
                       cursor: "pointer",
-                      touchAction: "manipulation",
                     }}
                   >
                     Change {hint.original} to {hint.replacement}
@@ -879,6 +797,7 @@ const OverlayResultsCard: FC = () => {
               headword !== surf || (reading !== "" && reading !== surfRead);
             return (
             <div
+              data-overlay-scroll=""
               style={{
                 flex: "0 1 auto",
                 minHeight: 0,
@@ -951,7 +870,7 @@ const OverlayResultsCard: FC = () => {
                           setSaveError("");
                           setSelectedChoiceIdx((safeChoiceIdx - 1 + choices.length) % choices.length);
                         }}
-                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "1px 4px", touchAction: "manipulation" }}
+                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "1px 4px" }}
                       >
                         ▲
                       </button>
@@ -962,7 +881,7 @@ const OverlayResultsCard: FC = () => {
                           setSaveError("");
                           setSelectedChoiceIdx((safeChoiceIdx + 1) % choices.length);
                         }}
-                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "1px 4px", touchAction: "manipulation" }}
+                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "1px 4px" }}
                       >
                         ▼
                       </button>
@@ -1027,7 +946,7 @@ const OverlayResultsCard: FC = () => {
                   <button
                     type="button"
                     disabled={savingWord || isSaved}
-                    {...makeControlTapProps("save:compact", () => { void handleSaveCurrentChoice(selectedChoice, selectedWordIdx); }, savingWord || isSaved)}
+                    onClick={() => void handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
                     style={{
                       background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
                       border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
@@ -1037,7 +956,6 @@ const OverlayResultsCard: FC = () => {
                       fontSize: "11.5px",
                       fontWeight: "bold",
                       cursor: isSaved ? "default" : "pointer",
-                      touchAction: "manipulation",
                     }}
                   >
                     {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save"}
@@ -1055,7 +973,6 @@ const OverlayResultsCard: FC = () => {
                     fontSize: "11px",
                     fontWeight: 600,
                     cursor: "pointer",
-                    touchAction: "manipulation",
                   }}
                 >
                   🔎 Details
@@ -1067,6 +984,7 @@ const OverlayResultsCard: FC = () => {
 
           {state.detailsOpen && selectedWord && (
             <div
+              data-overlay-scroll=""
               style={{
                 flex: 1,
                 minHeight: 0,
@@ -1132,17 +1050,18 @@ const OverlayResultsCard: FC = () => {
                         }}
                         type="button"
                         aria-pressed={active}
-                        {...makeControlTapProps(`sense:${cIdx}`, () => {
+                        onClick={() => {
                           shortcutManager.resetAutoDismiss();
                           setSaveError("");
                           setSelectedChoiceIdx(cIdx);
-                        })}
+                        }}
                         style={{
                           textAlign: "left",
                           width: "100%",
                           background: active ? "rgba(88, 166, 255, 0.22)" : "rgba(255, 255, 255, 0.04)",
-                          border: active ? "2px solid #ffffff" : "1px solid rgba(255, 255, 255, 0.1)",
-                          borderLeft: active ? "4px solid #79c0ff" : "1px solid rgba(255, 255, 255, 0.1)",
+                          borderStyle: "solid",
+                          borderWidth: "2px 2px 2px 4px",
+                          borderColor: active ? "#fff #fff #fff #79c0ff" : "rgba(255, 255, 255, 0.1)",
                           borderRadius: "5px",
                           padding: "5px 8px",
                           color: "#ffffff",
@@ -1260,7 +1179,6 @@ const OverlayResultsCard: FC = () => {
                             color: "#ffffff",
                             fontSize: "11px",
                             cursor: "pointer",
-                            touchAction: "manipulation",
                           }}
                         >
                           <strong>{pw.word.surface}</strong>
@@ -1318,7 +1236,8 @@ const OverlayResultsCard: FC = () => {
 
 const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
   const backdropTapRef = useRef<{ pointerId: number; x: number; y: number; moved: boolean } | null>(null);
-  useEffect(() => {
+  // The first controller poll after paint must see the same modal the user sees.
+  useLayoutEffect(() => {
     shortcutManager.setModalMounted(true);
     return () => shortcutManager.setModalMounted(false);
   }, []);
@@ -1360,7 +1279,7 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
           evt.stopPropagation();
         }}
         onPointerDown={(e) => {
-          if (e.target === e.currentTarget) {
+          if (e.target === e.currentTarget && e.isPrimary && e.button === 0) {
             backdropTapRef.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
             e.stopPropagation();
           } else {
@@ -1377,7 +1296,7 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
           const cur = backdropTapRef.current;
           if (!cur || cur.pointerId !== e.pointerId) return;
           backdropTapRef.current = null;
-          if (e.target === e.currentTarget && !cur.moved) {
+          if (e.target === e.currentTarget && !cur.moved && !exceedsTapThreshold(cur.x, cur.y, e.clientX, e.clientY)) {
             e.stopPropagation();
             e.preventDefault();
             shortcutManager.dismiss();
