@@ -26,7 +26,15 @@ const frame = host("screen").contentWindow;
 const deck = frame.document;
 const panel = deck.querySelector("#content");
 const dialogText = () => deck.querySelector("dialog")?.innerText || "";
+const dialogBaseText = () => {
+  const dlg = deck.querySelector("dialog");
+  if (!dlg) return "";
+  const clone = dlg.cloneNode(true);
+  clone.querySelectorAll("rt").forEach(rt => rt.remove());
+  return clone.textContent || "";
+};
 const button = label => [...panel.querySelectorAll("button")].find(b => b.textContent.includes(label));
+const dropdownTrigger = label => panel.querySelector(`.deck-dropdown-trigger[data-dropdown-label="${label}"]`);
 async function tap(code) {
   frame.dispatchEvent(new frame.KeyboardEvent("keydown", { code }));
   await sleep(140);
@@ -39,57 +47,116 @@ async function selectScene(index, expectedLabel) {
   await until(() => trace().includes("Scene · " + expectedLabel), `Failed to switch to ${expectedLabel}`);
   await sleep(150);
 }
+function assertNoQamOverflow(stage) {
+  const report = frame.session.auditLayout();
+  if (!report.open) throw new Error(`QAM closed during layout audit (${stage})`);
+  if (report.qamWidth !== 300) {
+    throw new Error(`Expected default 300px QAM width at ${stage}, got ${report.qamWidth}px`);
+  }
+  if (report.scrollWidth > report.clientWidth + 1 || report.overflows.length > 0) {
+    throw new Error(`Horizontal overflow in QAM (${stage}): ${JSON.stringify(report)}`);
+  }
+}
+const regionDrawerButton = () => panel.querySelector('button[aria-label="Choose capture region"]');
+const editDrawerButton = () => panel.querySelector('button[aria-label="Edit or enter text"]');
+const previewButton = () => panel.querySelector('button[aria-label="Preview capture box"]');
+async function openRegionDropdown() {
+  if (!dropdownTrigger("Capture Region")) {
+    const toggle = regionDrawerButton();
+    if (!toggle) throw new Error("Missing Capture Region drawer toggle");
+    toggle.click();
+    await until(() => dropdownTrigger("Capture Region"), "Capture Region dropdown did not open from drawer");
+  }
+}
+async function setDropdown(label, optionLabel) {
+  if (label === "Capture Region") await openRegionDropdown();
+  const trigger = dropdownTrigger(label);
+  if (!trigger) throw new Error(`Missing dropdown trigger "${label}"`);
+  const before = trace().split("update_settings ·").length;
+  trigger.click();
+  await until(() => deck.querySelector(".deck-dropdown-menu"), `Dropdown menu did not open for "${label}"`);
+  const option = [...deck.querySelectorAll('[role="option"]')].find(o => o.textContent.includes(optionLabel));
+  if (!option) throw new Error(`Missing option "${optionLabel}" in dropdown "${label}"`);
+  option.click();
+  await until(
+    () =>
+      !deck.querySelector(".deck-dropdown-menu") &&
+      trace().split("update_settings ·").length > before &&
+      (label === "Capture Region"
+        ? regionDrawerButton()?.textContent.includes(
+            optionLabel.includes("Screen Center")
+              ? "Center"
+              : optionLabel.includes("Full Screen")
+              ? "Full"
+              : "Bot 30%"
+          )
+        : dropdownTrigger(label)?.textContent.includes(optionLabel)),
+    `Dropdown save failed for ${label} -> ${optionLabel}`
+  );
+}
 
 host("qam").click();
 deck.querySelector("#open-plugin").click();
-await until(() => button("Capture & Analyze") && !button("Capture & Analyze").disabled, "OCR engines unavailable");
-button("Preview Capture Box").click();
+await until(() => button("Capture") && !button("Capture").disabled, "OCR engines unavailable");
+assertNoQamOverflow("Read");
+previewButton().click();
 await until(() => deck.querySelector("#decky-yomi-region-guide") && trace().includes("Composition · notification"), "Preview failed to request notification composition");
 
-// Verify Capture Region preset switching persists through update_settings.
-const regionSelect = () => [...panel.querySelectorAll("select")].find(s => s.textContent.includes("Screen Center"));
-await until(regionSelect, "Capture Region preset picker missing");
-async function setRegionPreset(value, label) {
-  const picker = regionSelect();
-  const option = [...picker.options].find(o => o.textContent.includes(label));
-  if (!option) throw new Error("Missing region preset " + label);
-  const before = trace().split("update_settings ·").length;
-  picker.selectedIndex = option.index;
-  picker.dispatchEvent(new frame.Event("change", { bubbles: true }));
-  await until(
-    () => trace().split("update_settings ·").length > before &&
-      regionSelect()?.selectedOptions[0]?.textContent.includes(label),
-    `Region preset save failed for ${value}`
-  );
+// Verify popup DropdownItem focus ownership, cancel-with-B restoration, and preset persistence.
+await openRegionDropdown();
+const regionTrigger = () => dropdownTrigger("Capture Region");
+regionTrigger().click();
+await until(() => deck.querySelector(".deck-dropdown-menu") && host("owner").textContent === "Input · Menu", "Dropdown did not take Menu focus");
+await tap("KeyB");
+await until(() => !deck.querySelector(".deck-dropdown-menu") && host("owner").textContent === "Input · Quick Access", "Back did not close dropdown menu");
+if (deck.activeElement !== regionTrigger()) {
+  throw new Error("Closing dropdown menu did not restore focus to trigger");
 }
-await setRegionPreset("center", "Screen Center");
-await setRegionPreset("bottom_30", "Bottom 30%");
+await setDropdown("Capture Region", "Screen Center");
+await setDropdown("Capture Region", "Bottom 30%");
 
-button("Capture & Analyze").click();
+button("Capture").click();
 await until(
   () => {
-    const val = panel.querySelector("input")?.value || "";
+    const rtValues = [...panel.querySelectorAll("rt")].map(el => el.textContent);
+    return panel.textContent.includes("そよ風") && rtValues.includes("かぜ") && !rtValues.includes("そよかぜ");
+  },
+  "Panel did not render okurigana-trimmed ruby for Katawa sample"
+);
+editDrawerButton().click();
+await until(
+  () => {
+    const val = panel.querySelector('input[type="text"]')?.value || "";
     return val.includes("そよ風") && val.includes("木製");
   },
-  "Panel did not recognize full Katawa sample text"
+  "Edit drawer did not contain full Katawa sample text"
 );
+editDrawerButton().click();
+
+// Verify Vocab tab fits within 300px QAM.
+button("Vocab").click();
+await sleep(200);
+assertNoQamOverflow("Vocab");
+
+// Verify Settings tab fits within 300px QAM and maps @decky/ui props 1-1.
+button("Settings").click();
+await until(() => dropdownTrigger("In-Game Shortcut Button"), "Shortcut dropdown missing");
+await sleep(200);
+assertNoQamOverflow("Settings");
+if (!panel.querySelector('input[type="password"]')) {
+  throw new Error("Settings TextField with bIsPassword did not render type=password");
+}
+if (!panel.querySelector(".deck-slider-notch-label")) {
+  throw new Error("Settings SliderField did not render notchLabels");
+}
+const sliderValues = [...panel.querySelectorAll(".deck-slider-value")].map(el => el.textContent);
+if (!sliderValues.some(v => /^\d+s$/.test(v))) {
+  throw new Error(`Expected SliderField showValue + valueSuffix="s", got ${JSON.stringify(sliderValues)}`);
+}
 
 // Rebind in the running game. A Select press in Settings must not take focus.
-button("Settings").click();
-const shortcut = () => [...panel.querySelectorAll("select")].find(s => s.textContent.includes("Select / View"));
-await until(shortcut, "Shortcut picker missing");
-async function bindShortcut(label) {
-  const picker = shortcut();
-  const option = [...picker.options].find(o => o.text.startsWith(label));
-  if (!option) throw new Error("Missing shortcut " + label);
-  const before = trace().split("update_settings ·").length;
-  picker.selectedIndex = option.index;
-  picker.dispatchEvent(new frame.Event("change", { bubbles: true }));
-  await until(() => trace().split("update_settings ·").length > before &&
-    shortcut()?.selectedOptions[0]?.text.startsWith(label), "Shortcut save failed for " + label);
-}
-await bindShortcut("R4");
-await bindShortcut("Select");
+await setDropdown("In-Game Shortcut Button", "R4");
+await setDropdown("In-Game Shortcut Button", "Select");
 await sleep(200); // Allow a neutral controller sample before pressing Select in Settings.
 frame.dispatchEvent(new frame.KeyboardEvent("keydown", { code: "KeyR" }));
 if (!trace().includes("Quick Access input · SELECT")) throw new Error("Select binding did not take effect");
@@ -104,10 +171,18 @@ if (deck.querySelector("dialog") || deck.querySelector("#decky-yomi-overlay-cont
 }
 frame.dispatchEvent(new frame.KeyboardEvent("keyup", { code: "KeyR" }));
 await sleep(200);
+
+// Verify Router.MainRunningApp mock is wired cleanly.
+frame.session.setRunningApp({ appid: 123456, display_name: "Sim VN" });
+if (frame.session.stats().runningApp?.appid !== 123456) {
+  throw new Error("Router.MainRunningApp mock did not retain running app");
+}
+frame.session.setRunningApp(null);
+
 host("read").click();
 await until(
-  () => dialogText().includes("そよ風") && dialogText().includes("木製"),
-  "Overlay did not recognize full Katawa sample text"
+  () => dialogBaseText().includes("そよ風") && dialogBaseText().includes("木製"),
+  () => `Overlay did not recognize full Katawa sample text; dialogBaseText=${dialogBaseText()}`
 );
 
 await tap("ArrowRight");
@@ -115,13 +190,38 @@ await tap("BracketRight");
 if (host("scene").value !== "0") throw new Error("Overlay navigation reached the game");
 await tap("KeyX");
 await until(() => dialogText().includes("Back"), "Details did not open");
+if (dialogText().includes("PARTICLES IN SENTENCE") || dialogText().includes("Particles in Sentence")) {
+  throw new Error("Unexpected Particles section in Details");
+}
 await tap("KeyB");
 await until(() => dialogText().includes("風") && !dialogText().includes("Back"), "Back skipped the word view");
+if (dialogText().includes("【") || dialogText().includes("】")) {
+  throw new Error(`Unexpected duplicate bracketed reading in overlay: ${dialogText()}`);
+}
 await tap("KeyA");
 await until(() => trace().includes("save_word"), "Save did not reach the backend");
 if (host("scene").value !== "0") throw new Error("Save also advanced the game");
 await tap("KeyB");
 await until(() => !deck.querySelector("dialog"), "Back did not dismiss the overlay");
+
+const afterHidraw = frame.session.stats();
+if (afterHidraw.modalButtonDown < 1 || afterHidraw.modalButtonUp < 1) {
+  throw new Error(`Expected Focusable GamepadButton dispatch in ModalRoot, got ${JSON.stringify(afterHidraw)}`);
+}
+
+// Verify evdev-fallback path drives OverlayModalHost solely through Focusable GamepadButton events.
+frame.session.setEvdevFallback(true);
+host("read").click();
+await until(() => dialogText().includes("そよ風"), "evdevFallback overlay did not open");
+await tap("ArrowRight");
+await tap("KeyX");
+await until(() => dialogText().includes("Back"), "evdevFallback Details did not open via Focusable.onButtonDown");
+await tap("KeyB");
+await until(() => dialogText().includes("風") && !dialogText().includes("Back"), "evdevFallback Back skipped word view");
+await tap("KeyB");
+await until(() => !deck.querySelector("dialog"), "evdevFallback Back did not dismiss overlay");
+frame.session.setEvdevFallback(false);
+
 await tap("ArrowRight");
 await until(() => host("scene").value === "1", "Game did not regain focus");
 host("read").click();
@@ -136,13 +236,13 @@ async function checkSceneTokens(index, label, tokens, forbidden = []) {
   host("read").click();
   await until(
     () => {
-      const t = dialogText();
+      const t = dialogBaseText();
       if (t) lastDialog = t;
       return tokens.every(tok => t.includes(tok));
     },
-    () => `${label} OCR mismatch (expected ${tokens.join(", ")}); dialogText=${lastDialog || dialogText()}`
+    () => `${label} OCR mismatch (expected ${tokens.join(", ")}); dialogBaseText=${lastDialog || dialogBaseText()}`
   );
-  const rendered = dialogText();
+  const rendered = dialogBaseText();
   for (const bad of forbidden) {
     if (rendered.includes(bad)) {
       throw new Error(`Unexpected clutter "${bad}" in ${label}: ${rendered}`);
@@ -167,8 +267,8 @@ await checkSceneTokens(11, "Synthetic · 【Speaker】 brackets", ["レナ", "�
 host("qam").click();
 await until(() => button("Read"), "Read tab button missing before NVL/vertical");
 button("Read").click();
-await until(regionSelect, "Capture Region preset picker missing before NVL/vertical");
-await setRegionPreset("fullscreen", "Full Screen");
+await until(regionDrawerButton, "Capture Region drawer missing before NVL/vertical");
+await setDropdown("Capture Region", "Full Screen");
 frame.session.closeQam();
 await sleep(150);
 
@@ -177,8 +277,8 @@ await checkSceneTokens(13, "Synthetic · Vertical (tategaki)", ["一騎", "打",
 
 // Restore default bottom_30 preset.
 host("qam").click();
-await until(regionSelect, "Capture Region preset picker missing after NVL/vertical");
-await setRegionPreset("bottom_30", "Bottom 30%");
+await until(regionDrawerButton, "Capture Region drawer missing after NVL/vertical");
+await setDropdown("Capture Region", "Bottom 30%");
 frame.session.closeQam();
 await sleep(150);
 

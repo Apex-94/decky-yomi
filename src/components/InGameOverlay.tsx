@@ -7,9 +7,15 @@ import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { senseChoices, senseSaveKey, saveSenseChoice, type SenseChoice } from "../utils/vocabulary";
 import { shortcutManager, resolveRegionBox, OverlayState, OverlayAction } from "../utils/shortcutManager";
+import {
+  compactPos,
+  formatHeadwordDisplay,
+  groupSentenceTokens,
+  rubySegments,
+} from "../utils/japaneseDisplay";
 import { KanjiDetail } from "./KanjiDetail";
 import { GrammarDetail } from "./GrammarDetail";
-import type { AnalysisResult, KanjiInfo, OcrHint, Settings, WordResult } from "../utils/types";
+import type { KanjiInfo, OcrHint, WordResult } from "../utils/types";
 
 enum UIComposition {
   Hidden = 0,
@@ -54,6 +60,24 @@ interface SentenceStripProps {
   interactive?: boolean;
 }
 
+const renderRubyContent = (
+  surface: string,
+  reading: string,
+  rtStyle: React.CSSProperties
+) => {
+  const segments = rubySegments(surface, reading);
+  return segments.map((seg, i) =>
+    seg.rt ? (
+      <ruby key={i} style={{ rubyAlign: "center" }}>
+        {seg.text}
+        <rt style={rtStyle}>{seg.rt}</rt>
+      </ruby>
+    ) : (
+      <span key={i}>{seg.text}</span>
+    )
+  );
+};
+
 const SentenceStrip: FC<SentenceStripProps> = ({
   rawText,
   words,
@@ -65,140 +89,131 @@ const SentenceStrip: FC<SentenceStripProps> = ({
 }) => {
   if (!words.length) {
     return (
-      <div style={{ fontSize: "19px", fontWeight: 600, color: "#f0f6fc", lineHeight: 1.5, wordBreak: "break-word" }}>
+      <div style={{ fontSize: "19px", fontWeight: 600, color: "#f0f6fc", lineHeight: 1.55, lineBreak: "strict", overflowWrap: "break-word" }}>
         {rawText}
       </div>
     );
   }
 
-  let prevEnd = 0;
+  const { groups, trailingText } = groupSentenceTokens(rawText, words);
+  const rtStyle: React.CSSProperties = {
+    fontSize: "10.5px",
+    fontWeight: 500,
+    lineHeight: 1.15,
+    color: "rgba(214, 228, 244, 0.90)",
+  };
+
   return (
     <div
       style={{
-        display: "flex",
-        flexWrap: "wrap",
-        alignItems: "flex-end",
-        gap: "6px 4px",
-        lineHeight: 1.4,
-        maxHeight: "150px",
+        fontSize: "20px",
+        lineHeight: 2.05,
+        maxHeight: "138px",
         overflowY: "auto",
-        paddingBottom: "4px",
+        lineBreak: "strict",
+        wordBreak: "normal",
+        overflowWrap: "break-word",
+        letterSpacing: "0.01em",
       }}
     >
-      {words.map((w, idx) => {
-        const start = w.word.start ?? prevEnd;
-        const end = w.word.end ?? start + w.word.surface.length;
-        const hasSpaceBefore = start > prevEnd && rawText.slice(prevEnd, start).includes(" ");
-        prevEnd = end;
-
-        if (w.skipped) {
-          if (w.grammar) {
-            const pSelected = selectedWordIdx === idx;
+      {groups.map((group, gIdx) => {
+        const content = group.items.map((item) => {
+          const { idx, wordResult: w, start, end, gap, joinPrev, joinNext } = item;
+          if (w.skipped && !w.grammar) {
             return (
+              <span key={idx} style={{ color: "rgba(230, 237, 243, 0.80)" }}>
+                {gap}
+                {w.word.surface}
+              </span>
+            );
+          }
+
+          const isSelected = selectedWordIdx === idx;
+          const hasLookup = (w.lookup?.entries?.length ?? 0) > 0;
+          const reading = w.skipped ? "" : surfaceReading(w.word);
+          const hasSoftHint = !w.skipped && softHints.some((h) => h.start < end && h.end > start);
+          const isJoined = joinPrev || joinNext;
+          const radius =
+            joinPrev && joinNext
+              ? "0"
+              : joinPrev
+              ? "0 4px 4px 0"
+              : joinNext
+              ? "4px 0 0 4px"
+              : "4px";
+
+          return (
+            <span key={idx}>
+              {gap}
               <button
-                key={idx}
                 ref={(el) => {
                   chipRefs.current[idx] = el;
                 }}
                 type="button"
                 disabled={!interactive}
-                aria-pressed={pSelected}
+                aria-pressed={isSelected}
                 onClick={() => onSelectWord(idx)}
-                title={w.grammar.summary}
+                title={w.grammar?.summary}
                 style={{
-                  fontSize: "16px",
-                  color: pSelected ? "#ffffff" : "rgba(230, 237, 243, 0.78)",
-                  background: pSelected ? "rgba(88, 166, 255, 0.28)" : "transparent",
-                  border: pSelected ? "2px solid #ffffff" : "1px dashed rgba(255, 255, 255, 0.22)",
-                  borderRadius: "6px",
-                  padding: "2px 6px",
-                  marginLeft: hasSpaceBefore ? "6px" : undefined,
+                  display: "inline-block",
+                  verticalAlign: "baseline",
+                  appearance: "none",
+                  WebkitAppearance: "none",
+                  background: isSelected ? "rgba(88, 166, 255, 0.28)" : "transparent",
+                  border: "none",
+                  borderWidth: 0,
+                  borderStyle: "none",
+                  borderBottom: isSelected
+                    ? "1px solid transparent"
+                    : hasSoftHint
+                    ? "2px dotted #f0b429"
+                    : w.skipped && w.grammar
+                    ? "1px dotted rgba(210, 229, 255, 0.40)"
+                    : hasLookup
+                    ? "1px dotted rgba(255, 255, 255, 0.34)"
+                    : "1px solid transparent",
+                  borderRadius: radius,
+                  padding: isJoined ? "1px 0" : "1px 3px",
+                  margin: 0,
+                  outline: "none",
+                  boxShadow: isSelected ? "inset 0 -2px 0 #79c0ff" : "none",
+                  opacity: 1,
+                  fontSize: "inherit",
+                  lineHeight: 1.25,
+                  fontFamily: "inherit",
+                  fontWeight: 500,
+                  color: isSelected
+                    ? "#ffffff"
+                    : hasLookup
+                    ? "#f0f6fc"
+                    : w.skipped
+                    ? "rgba(230, 237, 243, 0.80)"
+                    : "rgba(230, 237, 243, 0.72)",
                   cursor: interactive ? "pointer" : "default",
                 }}
               >
-                {w.word.surface}
+                {reading
+                  ? renderRubyContent(w.word.surface, reading, {
+                      ...rtStyle,
+                      color: isSelected ? "#d6ecff" : rtStyle.color,
+                    })
+                  : w.word.surface}
               </button>
-            );
-          }
-          return (
-            <span
-              key={idx}
-              style={{
-                fontSize: "17px",
-                color: "rgba(230, 237, 243, 0.72)",
-                padding: "4px 2px",
-                marginLeft: hasSpaceBefore ? "6px" : undefined,
-              }}
-            >
-              {w.word.surface}
             </span>
           );
-        }
+        });
 
-        const isSelected = selectedWordIdx === idx;
-        const hasLookup = (w.lookup?.entries?.length ?? 0) > 0;
-        const reading = surfaceReading(w.word);
-        const hasSoftHint = softHints.some((h) => h.start < end && h.end > start);
-
-        return (
-          <button
-            key={idx}
-            ref={(el) => {
-              chipRefs.current[idx] = el;
-            }}
-            type="button"
-            disabled={!interactive}
-            aria-pressed={isSelected}
-            onClick={() => onSelectWord(idx)}
-            style={{
-              display: "inline-flex",
-              flexDirection: "column",
-              alignItems: "center",
-              marginLeft: hasSpaceBefore ? "6px" : undefined,
-              background: isSelected
-                ? "rgba(88, 166, 255, 0.28)"
-                : hasLookup
-                ? "rgba(255, 255, 255, 0.08)"
-                : "rgba(255, 255, 255, 0.03)",
-              border: isSelected ? "2px solid #ffffff" : "1px solid rgba(255, 255, 255, 0.16)",
-              borderBottom: isSelected
-                ? "3px solid #79c0ff"
-                : hasSoftHint
-                ? "2px dotted #f0b429"
-                : hasLookup
-                ? "2px dotted rgba(255, 255, 255, 0.45)"
-                : "1px solid rgba(255, 255, 255, 0.14)",
-              outline: isSelected ? "2px solid rgba(121, 192, 255, 0.55)" : "none",
-              outlineOffset: "1px",
-              borderRadius: "8px",
-              padding: "3px 8px",
-              cursor: interactive ? "pointer" : "default",
-              color: isSelected ? "#ffffff" : hasLookup ? "#e6edf3" : "#9ea7b3",
-              boxSizing: "border-box",
-              maxWidth: "100%",
-            }}
-          >
-            {reading && (
-              <span style={{ fontSize: "10px", opacity: 0.9, lineHeight: 1.1, marginBottom: "1px" }}>
-                {reading}
-              </span>
-            )}
-            <span
-              style={{
-                fontSize: "17px",
-                fontWeight: isSelected ? 700 : 500,
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "4px",
-                wordBreak: "break-word",
-              }}
-            >
-              {isSelected && <span aria-hidden="true" style={{ fontSize: "11px" }}>▸</span>}
-              {w.word.surface}
-            </span>
-          </button>
+        return group.nowrap ? (
+          <span key={gIdx} style={{ whiteSpace: "nowrap" }}>
+            {content}
+          </span>
+        ) : (
+          <span key={gIdx}>{content}</span>
         );
       })}
+      {trailingText && (
+        <span style={{ color: "rgba(230, 237, 243, 0.80)" }}>{trailingText}</span>
+      )}
     </div>
   );
 };
@@ -216,16 +231,6 @@ function collectKanji(wordResult?: WordResult): KanjiInfo[] {
     }
   }
   return out;
-}
-
-function formatHeadword(choice: SenseChoice | undefined, fallbackSurface: string) {
-  const headword =
-    choice?.entry.headword ||
-    choice?.entry.kanji[0] ||
-    choice?.entry.kana[0] ||
-    fallbackSurface;
-  const reading = choice?.entry.reading || choice?.entry.kana[0] || "";
-  return { headword, reading: reading && reading !== headword ? reading : "" };
 }
 
 const OverlayResultsCard: FC = () => {
@@ -421,7 +426,12 @@ const OverlayResultsCard: FC = () => {
 
   if (!state.visible) return null;
 
-  const { headword, reading } = formatHeadword(selectedChoice, selectedWord?.word.surface || "");
+  const headword =
+    selectedChoice?.entry.headword ||
+    selectedChoice?.entry.kanji[0] ||
+    selectedChoice?.entry.kana[0] ||
+    selectedWord?.word.surface ||
+    "";
   const activePos = selectedChoice?.sense.pos?.length
     ? selectedChoice.sense.pos.join(", ")
     : selectedChoice?.word.pos || selectedWord?.word.pos || "";
@@ -439,17 +449,17 @@ const OverlayResultsCard: FC = () => {
       onKeyDownCapture={() => shortcutManager.resetAutoDismiss()}
       onFocusCapture={() => shortcutManager.resetAutoDismiss()}
       style={{
-        width: "min(880px, 92vw)",
-        maxWidth: "92vw",
+        width: "min(960px, 94vw)",
+        maxWidth: "94vw",
         maxHeight: "82vh",
         overflowY: "auto",
         backgroundColor: "rgba(16, 20, 28, 0.96)",
         color: "#FFFFFF",
-        borderRadius: "14px",
-        border: "1px solid rgba(255, 255, 255, 0.18)",
-        boxShadow: "0 16px 40px rgba(0, 0, 0, 0.85)",
+        borderRadius: "10px",
+        border: "1px solid rgba(255, 255, 255, 0.16)",
+        boxShadow: "0 14px 36px rgba(0, 0, 0, 0.82)",
         backdropFilter: "blur(14px)",
-        padding: "16px 20px",
+        padding: "10px 14px",
         fontFamily: "'Segoe UI', 'Noto Sans CJK JP', sans-serif",
         boxSizing: "border-box",
       }}
@@ -619,10 +629,10 @@ const OverlayResultsCard: FC = () => {
               display: "flex",
               justifyContent: "space-between",
               alignItems: "flex-start",
-              gap: "12px",
+              gap: "8px",
               borderBottom: "1px solid rgba(255, 255, 255, 0.12)",
-              paddingBottom: "10px",
-              marginBottom: "12px",
+              paddingBottom: "6px",
+              marginBottom: "8px",
             }}
           >
             <div style={{ flex: 1, minWidth: 0 }}>
@@ -662,16 +672,17 @@ const OverlayResultsCard: FC = () => {
                 </div>
               )}
             </div>
-            <div style={{ display: "flex", gap: "8px", flexShrink: 0 }}>
-              {state.detailsOpen ? (
+            {state.detailsOpen && (
+              <div style={{ display: "flex", gap: "8px", flexShrink: 0 }}>
                 <button
                   onClick={() => shortcutManager.closeDetails()}
                   style={{
                     background: "rgba(88, 166, 255, 0.2)",
                     border: "1px solid rgba(88, 166, 255, 0.55)",
                     color: "#ffffff",
-                    padding: "5px 12px",
+                    padding: "4px 10px",
                     borderRadius: "6px",
+                    outline: "none",
                     cursor: "pointer",
                     fontSize: "12px",
                     fontWeight: "bold",
@@ -679,166 +690,299 @@ const OverlayResultsCard: FC = () => {
                 >
                   ◀ Back
                 </button>
-              ) : (
-                <>
-                  <button
-                    onClick={() => shortcutManager.triggerCapture()}
-                    style={{
-                      background: "rgba(88, 166, 255, 0.18)",
-                      border: "1px solid rgba(88, 166, 255, 0.45)",
-                      color: "#79c0ff",
-                      padding: "4px 10px",
-                      borderRadius: "6px",
-                      cursor: "pointer",
-                      fontSize: "12px",
-                      fontWeight: "bold",
-                    }}
-                  >
-                    🔄 Re-read
-                  </button>
-                  <button
-                    onClick={() => shortcutManager.dismiss()}
-                    style={{
-                      background: "rgba(255, 255, 255, 0.12)",
-                      border: "none",
-                      color: "#FFFFFF",
-                      padding: "4px 10px",
-                      borderRadius: "6px",
-                      cursor: "pointer",
-                      fontSize: "12px",
-                      fontWeight: "bold",
-                    }}
-                  >
-                    ✕ Close
-                  </button>
-                </>
-              )}
-            </div>
+              </div>
+            )}
           </div>
 
           {!state.detailsOpen && selectedWord && (() => {
-            const surf = selectedWord.word.surface;
-            const surfRead = surfaceReading(selectedWord.word);
-            const showDistinctHeadword =
-              headword !== surf || (reading !== "" && reading !== surfRead);
+            const hw = formatHeadwordDisplay(
+              selectedWord.word,
+              selectedChoice?.entry.headword ||
+                selectedChoice?.entry.kanji[0] ||
+                selectedChoice?.entry.kana[0],
+              selectedChoice?.entry.reading || selectedChoice?.entry.kana[0]
+            );
+            const posLabel = compactPos(activePos);
+            const grammarCue =
+              selectedChoice && selectedWord.grammar?.summary
+                ? selectedWord.grammar.summary
+                : "";
+
             return (
-            <div
-              style={{
-                background: "rgba(0, 0, 0, 0.35)",
-                borderRadius: "8px",
-                padding: "12px 14px",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "flex-start",
-                gap: "16px",
-                border: "1px solid rgba(255, 255, 255, 0.1)",
-              }}
-            >
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ display: "flex", alignItems: "baseline", gap: "8px", flexWrap: "wrap" }}>
-                  <span style={{ fontSize: "19px", fontWeight: "bold", color: "#ffffff", wordBreak: "break-word" }}>
-                    {surf}
-                  </span>
-                  {surfRead && (
-                    <span style={{ fontSize: "14px", color: "#c9d1d9" }}>
-                      ({surfRead})
+              <div
+                style={{
+                  background: "rgba(0, 0, 0, 0.34)",
+                  borderRadius: "8px",
+                  padding: "8px 12px",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: "12px",
+                  border: "1px solid rgba(255, 255, 255, 0.09)",
+                }}
+              >
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap" }}>
+                    <span style={{ fontSize: "18.5px", fontWeight: 700, color: "#ffffff", overflowWrap: "anywhere" }}>
+                      {hw.surface}
                     </span>
+                    {hw.primaryReading && (
+                      <span style={{ fontSize: "13.5px", color: "#c9d1d9" }}>
+                        ({hw.primaryReading})
+                      </span>
+                    )}
+                    {hw.showArrow && (
+                      <span style={{ fontSize: "16px", fontWeight: 700, color: "#79c0ff", overflowWrap: "anywhere" }}>
+                        → {hw.headword}
+                        {hw.arrowReading ? `(${hw.arrowReading})` : ""}
+                      </span>
+                    )}
+                    {posLabel && (
+                      <span
+                        style={{
+                          fontSize: "10.5px",
+                          background: "rgba(100, 180, 255, 0.14)",
+                          padding: "1px 6px",
+                          borderRadius: "4px",
+                          color: "#9ecbff",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {posLabel}
+                      </span>
+                    )}
+                    {choices.length > 1 && (
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: "3px",
+                          fontSize: "10.5px",
+                          color: "#79c0ff",
+                          background: "rgba(88, 166, 255, 0.14)",
+                          padding: "1px 5px",
+                          borderRadius: "4px",
+                          border: "1px solid rgba(121, 192, 255, 0.35)",
+                        }}
+                      >
+                        <button
+                          type="button"
+                          aria-label="Previous sense"
+                          onClick={() => {
+                            setSaveError("");
+                            setSelectedChoiceIdx((safeChoiceIdx - 1 + choices.length) % choices.length);
+                          }}
+                          style={{ background: "none", border: "none", outline: "none", color: "inherit", cursor: "pointer", padding: "0 4px" }}
+                        >
+                          ▲
+                        </button>
+                        {safeChoiceIdx + 1}/{choices.length}
+                        <button
+                          type="button"
+                          aria-label="Next sense"
+                          onClick={() => {
+                            setSaveError("");
+                            setSelectedChoiceIdx((safeChoiceIdx + 1) % choices.length);
+                          }}
+                          style={{ background: "none", border: "none", outline: "none", color: "inherit", cursor: "pointer", padding: "0 4px" }}
+                        >
+                          ▼
+                        </button>
+                      </span>
+                    )}
+                  </div>
+
+                  {selectedChoice && selectedChoice.componentIndex >= 0 && (
+                    <div style={{ fontSize: "11.5px", opacity: 0.78, marginTop: "2px" }}>
+                      Part: {selectedChoice.word.surface}
+                    </div>
                   )}
-                  {showDistinctHeadword && (
-                    <span style={{ fontSize: "17px", fontWeight: "bold", color: "#58a6ff", wordBreak: "break-word" }}>
-                      → {headword}
-                      {reading ? `【${reading}】` : ""}
-                    </span>
-                  )}
-                  {!showDistinctHeadword && reading && (
-                    <span style={{ fontSize: "14px", opacity: 0.9 }}>
-                      【{reading}】
-                    </span>
-                  )}
-                  {activePos && activePos !== "unknown" && (
-                    <span
+
+                  <div
+                    style={{
+                      marginTop: "3px",
+                      fontSize: "13.5px",
+                      color: "#e6edf3",
+                      lineHeight: 1.42,
+                      whiteSpace: "pre-line",
+                      overflowWrap: "anywhere",
+                    }}
+                  >
+                    {selectedChoice ? (
+                      <div>
+                        {choices.length > 1 && (
+                          <span style={{ opacity: 0.65, marginRight: "5px" }}>
+                            {selectedChoice.senseIndex + 1}.
+                          </span>
+                        )}
+                        <span>{selectedChoice.sense.glosses.join(", ")}</span>
+                      </div>
+                    ) : selectedWord.grammar ? (
+                      <div style={{ color: "#d2e5ff" }}>
+                        {selectedWord.grammar.summary || selectedWord.grammar.notes?.[0]}
+                      </div>
+                    ) : (
+                      <span style={{ fontStyle: "italic", opacity: 0.65 }}>
+                        No dictionary entry found
+                      </span>
+                    )}
+                  </div>
+
+                  {grammarCue && (
+                    <div
                       style={{
-                        fontSize: "11px",
-                        background: "rgba(255, 255, 255, 0.12)",
-                        padding: "2px 6px",
-                        borderRadius: "4px",
-                        color: "#c9d1d9",
-                        maxWidth: "100%",
-                        overflowWrap: "anywhere",
+                        marginTop: "2px",
+                        fontSize: "11.5px",
+                        color: "#9ecbff",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
                       }}
                     >
-                      {activePos}
-                    </span>
+                      {grammarCue}
+                    </div>
                   )}
-                  {choices.length > 1 && (
-                    <span
+
+                  {saveError && (
+                    <div
+                      role="alert"
                       style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: "4px",
-                        fontSize: "11px",
-                        color: "#79c0ff",
-                        background: "rgba(88, 166, 255, 0.15)",
-                        padding: "1px 6px",
+                        marginTop: "6px",
+                        fontSize: "12px",
+                        color: "#ff9b9b",
+                        background: "rgba(255, 107, 107, 0.14)",
+                        padding: "4px 8px",
                         borderRadius: "4px",
-                        border: "1px solid rgba(121, 192, 255, 0.35)",
                       }}
                     >
-                      <button
-                        onClick={() => {
-                          setSaveError("");
-                          setSelectedChoiceIdx((safeChoiceIdx - 1 + choices.length) % choices.length);
-                        }}
-                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "0 2px" }}
-                      >
-                        ▲
-                      </button>
-                      Sense {safeChoiceIdx + 1}/{choices.length}
-                      <button
-                        onClick={() => {
-                          setSaveError("");
-                          setSelectedChoiceIdx((safeChoiceIdx + 1) % choices.length);
-                        }}
-                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "0 2px" }}
-                      >
-                        ▼
-                      </button>
-                    </span>
+                      {saveError}
+                    </div>
                   )}
                 </div>
 
-                {selectedChoice && selectedChoice.componentIndex >= 0 && (
-                  <div style={{ fontSize: "12px", opacity: 0.78, marginTop: "2px" }}>
-                    Part: {selectedChoice.word.surface}
-                  </div>
-                )}
+                <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
+                  {selectedChoice && (
+                    <button
+                      type="button"
+                      disabled={savingWord || isSaved}
+                      onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
+                      style={{
+                        background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
+                        border: isSaved ? "1px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.18)",
+                        color: "#FFFFFF",
+                        minHeight: "32px",
+                        padding: "6px 12px",
+                        borderRadius: "6px",
+                        outline: "none",
+                        fontSize: "12.5px",
+                        fontWeight: 700,
+                        whiteSpace: "nowrap",
+                        cursor: isSaved ? "default" : "pointer",
+                      }}
+                    >
+                      {isSaved ? "✓ Saved" : savingWord ? "Saving…" : "💾 Save"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => shortcutManager.setDetailsOpen(true)}
+                    style={{
+                      background: "rgba(255, 255, 255, 0.09)",
+                      border: "1px solid rgba(255, 255, 255, 0.2)",
+                      color: "#FFFFFF",
+                      minHeight: "32px",
+                      padding: "6px 11px",
+                      borderRadius: "6px",
+                      outline: "none",
+                      fontSize: "12px",
+                      fontWeight: 600,
+                      whiteSpace: "nowrap",
+                      cursor: "pointer",
+                    }}
+                  >
+                    🔎 Details
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
-                <div
-                  style={{
-                    marginTop: "6px",
-                    fontSize: "14px",
-                    color: "#e6edf3",
-                    lineHeight: 1.45,
-                    whiteSpace: "pre-line",
-                    overflowWrap: "anywhere",
-                    wordBreak: "break-word",
-                  }}
-                >
-                  {selectedChoice ? (
-                    <div>
-                      <span style={{ opacity: 0.65, marginRight: "6px" }}>
-                        {selectedChoice.senseIndex + 1}.
-                      </span>
-                      <span>{selectedChoice.sense.glosses.join(", ")}</span>
-                    </div>
-                  ) : selectedWord.grammar ? (
-                    <div style={{ color: "#d2e5ff" }}>
-                      {selectedWord.grammar.summary || selectedWord.grammar.notes?.[0]}
-                    </div>
-                  ) : (
-                    <span style={{ fontStyle: "italic", opacity: 0.65 }}>
-                      No dictionary entry found
+          {state.detailsOpen && selectedWord && (() => {
+            const detailHw = formatHeadwordDisplay(
+              selectedWord.word,
+              selectedChoice?.entry.headword ||
+                selectedChoice?.entry.kanji[0] ||
+                selectedChoice?.entry.kana[0],
+              selectedChoice?.entry.reading || selectedChoice?.entry.kana[0]
+            );
+            const isParticleDetail = Boolean(selectedWord.skipped && selectedWord.grammar);
+            const prevSurface =
+              isParticleDetail && selectedWordIdx > 0
+                ? words[selectedWordIdx - 1]?.word.surface || ""
+                : "";
+            const nextSurface =
+              isParticleDetail && selectedWordIdx + 1 < words.length
+                ? words[selectedWordIdx + 1]?.word.surface || ""
+                : "";
+
+            return (
+              <div
+                style={{
+                  background: "rgba(0, 0, 0, 0.38)",
+                  borderRadius: "8px",
+                  padding: "10px 12px",
+                  border: "1px solid rgba(255, 255, 255, 0.14)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "8px",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <div style={{ fontSize: "14px", fontWeight: "bold", color: "#79c0ff", display: "flex", alignItems: "baseline", gap: "10px", flexWrap: "wrap" }}>
+                    <span>
+                      Details — {detailHw.surface}
+                      {detailHw.primaryReading && (
+                        <span style={{ fontWeight: "normal", color: "#c9d1d9" }}>
+                          ({detailHw.primaryReading})
+                        </span>
+                      )}
+                      {detailHw.showArrow && (
+                        <span style={{ fontWeight: 700, color: "#79c0ff" }}>
+                          {" → "}
+                          {detailHw.headword}
+                          {detailHw.arrowReading ? `(${detailHw.arrowReading})` : ""}
+                        </span>
+                      )}
                     </span>
+                    {isParticleDetail && (prevSurface || nextSurface) && (
+                      <span style={{ fontSize: "12px", fontWeight: 400, color: "#9eb0c0" }}>
+                        {selectedWordIdx > 1 ? "…" : ""}
+                        {prevSurface}
+                        <strong style={{ color: "#ffffff", margin: "0 2px" }}>
+                          {selectedWord.word.surface}
+                        </strong>
+                        {nextSurface}
+                        {selectedWordIdx + 2 < words.length ? "…" : ""}
+                      </span>
+                    )}
+                  </div>
+                  {selectedChoice && (
+                    <button
+                      disabled={savingWord || isSaved}
+                      onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
+                      style={{
+                        background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
+                        border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
+                        color: "#FFFFFF",
+                        padding: "6px 12px",
+                        borderRadius: "6px",
+                        fontSize: "12px",
+                        fontWeight: "bold",
+                        cursor: isSaved ? "default" : "pointer",
+                      }}
+                    >
+                      {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save Selected Sense"}
+                    </button>
                   )}
                 </div>
 
@@ -846,308 +990,270 @@ const OverlayResultsCard: FC = () => {
                   <div
                     role="alert"
                     style={{
-                      marginTop: "8px",
                       fontSize: "12px",
                       color: "#ff9b9b",
                       background: "rgba(255, 107, 107, 0.14)",
-                      padding: "4px 8px",
+                      padding: "6px 8px",
                       borderRadius: "4px",
                     }}
                   >
                     {saveError}
                   </div>
                 )}
-              </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: "6px", flexShrink: 0 }}>
-                {selectedChoice && (
-                  <button
-                    disabled={savingWord || isSaved}
-                    onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
-                    style={{
-                      background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
-                      border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
-                      color: "#FFFFFF",
-                      padding: "8px 14px",
-                      borderRadius: "6px",
-                      fontSize: "13px",
-                      fontWeight: "bold",
-                      cursor: isSaved ? "default" : "pointer",
-                    }}
-                  >
-                    {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save"}
-                  </button>
+                {/* Alternate senses (hidden when a grammar-only particle has 0 senses) */}
+                {(choices.length > 0 || !selectedWord.grammar) && (
+                  <div style={{ maxHeight: "290px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "6px" }}>
+                    <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px" }}>
+                      Alternate Senses ({choices.length})
+                    </div>
+                    {choices.length > 0 ? (() => {
+                      const groups: {
+                        key: string;
+                        headword: string;
+                        reading: string;
+                        showReading: boolean;
+                        componentSurface: string;
+                        dominantPos: string;
+                        items: { choice: SenseChoice; cIdx: number }[];
+                      }[] = [];
+                      const detailSurfRead = surfaceReading(selectedWord.word);
+
+                      choices.forEach((choice, cIdx) => {
+                        const chHw = formatHeadwordDisplay(
+                          choice.word,
+                          choice.entry.headword || choice.entry.kanji[0] || choice.entry.kana[0],
+                          choice.entry.reading || choice.entry.kana[0]
+                        );
+                        const groupKey = `${choice.componentIndex}:${choice.entryIndex}`;
+                        const last = groups[groups.length - 1];
+                        if (last && last.key === groupKey) {
+                          last.items.push({ choice, cIdx });
+                          return;
+                        }
+                        const rawReading = chHw.arrowReading || (!chHw.showArrow ? chHw.primaryReading : "");
+                        const showReading = Boolean(rawReading && rawReading !== detailSurfRead);
+                        groups.push({
+                          key: groupKey,
+                          headword: chHw.headword,
+                          reading: rawReading,
+                          showReading,
+                          componentSurface: choice.componentIndex >= 0 ? choice.word.surface : "",
+                          dominantPos: compactPos(choice.sense.pos?.length ? choice.sense.pos : choice.word.pos),
+                          items: [{ choice, cIdx }],
+                        });
+                      });
+
+                      return groups.map((group) => (
+                        <div key={group.key} style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                          <div style={{ display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap", padding: "0 2px" }}>
+                            <span style={{ fontWeight: 700, fontSize: "13px", color: "#79c0ff" }}>
+                              {group.headword}
+                              {group.showReading ? `(${group.reading})` : ""}
+                            </span>
+                            {group.componentSurface && (
+                              <span style={{ fontSize: "11px", color: "#9eb0c0" }}>
+                                ({group.componentSurface})
+                              </span>
+                            )}
+                            {group.dominantPos && (
+                              <span style={{ fontSize: "10px", background: "rgba(100, 180, 255, 0.14)", color: "#9ecbff", padding: "1px 5px", borderRadius: "3px" }}>
+                                {group.dominantPos}
+                              </span>
+                            )}
+                          </div>
+                          {group.items.map(({ choice, cIdx }) => {
+                            const active = cIdx === safeChoiceIdx;
+                            const choiceSaved = savedSet.has(senseSaveKey(choice, selectedWordIdx));
+                            const chPos = compactPos(choice.sense.pos?.length ? choice.sense.pos : choice.word.pos);
+                            const showSensePos = Boolean(chPos && chPos !== group.dominantPos);
+                            return (
+                              <button
+                                key={cIdx}
+                                ref={(el) => {
+                                  detailSenseRefs.current[cIdx] = el;
+                                }}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => {
+                                  shortcutManager.resetAutoDismiss();
+                                  setSaveError("");
+                                  setSelectedChoiceIdx(cIdx);
+                                }}
+                                style={{
+                                  textAlign: "left",
+                                  width: "100%",
+                                  display: "flex",
+                                  alignItems: "baseline",
+                                  gap: "6px",
+                                  background: active ? "rgba(88, 166, 255, 0.20)" : "rgba(255, 255, 255, 0.04)",
+                                  border: active ? "1px solid rgba(121, 192, 255, 0.7)" : "1px solid rgba(255, 255, 255, 0.09)",
+                                  boxShadow: active ? "inset 3px 0 0 #79c0ff" : "none",
+                                  outline: "none",
+                                  borderRadius: "6px",
+                                  padding: "5px 9px",
+                                  color: "#e6edf3",
+                                  fontSize: "13px",
+                                  lineHeight: 1.38,
+                                  cursor: "pointer",
+                                  boxSizing: "border-box",
+                                }}
+                              >
+                                {choices.length > 1 && (
+                                  <span style={{ color: active ? "#79c0ff" : "#8fa2b3", fontSize: "11.5px", fontWeight: 600, flexShrink: 0 }}>
+                                    {choice.senseIndex + 1}.
+                                  </span>
+                                )}
+                                <span style={{ flex: 1, minWidth: 0, whiteSpace: "pre-line", overflowWrap: "anywhere" }}>
+                                  {showSensePos && (
+                                    <span style={{ fontSize: "10px", background: "rgba(100, 180, 255, 0.14)", color: "#9ecbff", padding: "0 4px", borderRadius: "3px", marginRight: "5px" }}>
+                                      {chPos}
+                                    </span>
+                                  )}
+                                  {choice.sense.glosses.join(", ")}
+                                </span>
+                                {choiceSaved && (
+                                  <span style={{ marginLeft: "auto", fontSize: "11px", fontWeight: 700, color: "#3fb950", flexShrink: 0 }}>
+                                    ✓ Saved
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ));
+                    })() : (
+                      <div style={{ fontSize: "12px", opacity: 0.65, fontStyle: "italic" }}>
+                        No dictionary senses available for this word.
+                      </div>
+                    )}
+                  </div>
                 )}
-                <button
-                  onClick={() => shortcutManager.setDetailsOpen(true)}
-                  style={{
-                    background: "rgba(255, 255, 255, 0.1)",
-                    border: "1px solid rgba(255, 255, 255, 0.22)",
-                    color: "#FFFFFF",
-                    padding: "6px 12px",
-                    borderRadius: "6px",
-                    fontSize: "12px",
-                    fontWeight: 600,
-                    cursor: "pointer",
-                  }}
-                >
-                  🔎 Details
-                </button>
+
+                {/* Word Components */}
+                {selectedWord.components && selectedWord.components.length > 0 && (
+                  <div style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)", paddingTop: "8px" }}>
+                    <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "6px" }}>
+                      Word Components
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                      {selectedWord.components.map((part, pIdx) => {
+                        const partReading = surfaceReading(part.word);
+                        const partGloss = part.lookup?.entries?.[0]?.senses?.[0]?.glosses?.slice(0, 2).join(", ");
+                        return (
+                          <div
+                            key={pIdx}
+                            style={{
+                              background: "rgba(255, 255, 255, 0.05)",
+                              border: "1px solid rgba(255, 255, 255, 0.12)",
+                              borderRadius: "6px",
+                              padding: "4px 8px",
+                              fontSize: "12px",
+                              maxWidth: "100%",
+                              overflowWrap: "anywhere",
+                            }}
+                          >
+                            <strong>{part.word.surface}</strong>
+                            {partReading ? ` (${partReading})` : ""}
+                            {part.word.pos
+                              ? ` · ${compactPos(part.word.pos) || part.word.pos.split(",")[0]}`
+                              : ""}
+                            {partGloss ? `: ${partGloss}` : ""}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Grammar & Form Breakdown */}
+                {(selectedWord.grammar || state.result.raw_text) && (
+                  <GrammarDetail
+                    wordResult={selectedWord}
+                    sentence={state.result.raw_text}
+                    headword={headword}
+                    glosses={selectedChoice?.sense.glosses}
+                    variant="overlay"
+                    hideRedundantSummary={isParticleDetail}
+                    onInteraction={() => shortcutManager.resetAutoDismiss()}
+                    onBusyChange={handleGrammarBusyChange}
+                  />
+                )}
+
+                {/* Kanji Breakdown */}
+                {kanjiList.length > 0 && <KanjiDetail kanjiList={kanjiList} />}
               </div>
-            </div>
             );
           })()}
 
-          {state.detailsOpen && selectedWord && (
-            <div
-              style={{
-                background: "rgba(0, 0, 0, 0.38)",
-                borderRadius: "8px",
-                padding: "12px 14px",
-                border: "1px solid rgba(255, 255, 255, 0.14)",
-                display: "flex",
-                flexDirection: "column",
-                gap: "12px",
-              }}
-            >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                <div style={{ fontSize: "14px", fontWeight: "bold", color: "#79c0ff", display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                  <span>
-                    Details — {selectedWord.word.surface}
-                    {surfaceReading(selectedWord.word) && (
-                      <span style={{ fontWeight: "normal", color: "#c9d1d9", marginLeft: "6px" }}>
-                        ({surfaceReading(selectedWord.word)})
-                      </span>
-                    )}
-                  </span>
-                </div>
-                {selectedChoice && (
-                  <button
-                    disabled={savingWord || isSaved}
-                    onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
-                    style={{
-                      background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
-                      border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
-                      color: "#FFFFFF",
-                      padding: "6px 12px",
-                      borderRadius: "6px",
-                      fontSize: "12px",
-                      fontWeight: "bold",
-                      cursor: isSaved ? "default" : "pointer",
-                    }}
-                  >
-                    {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save Selected Sense"}
-                  </button>
-                )}
-              </div>
-
-              {saveError && (
-                <div
-                  role="alert"
-                  style={{
-                    fontSize: "12px",
-                    color: "#ff9b9b",
-                    background: "rgba(255, 107, 107, 0.14)",
-                    padding: "6px 8px",
-                    borderRadius: "4px",
-                  }}
-                >
-                  {saveError}
-                </div>
-              )}
-
-              {/* Alternate senses */}
-              <div style={{ maxHeight: "220px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "6px" }}>
-                <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px" }}>
-                  Alternate Senses ({choices.length})
-                </div>
-                {choices.length > 0 ? (
-                  choices.map((choice, cIdx) => {
-                    const active = cIdx === safeChoiceIdx;
-                    const choiceSaved = savedSet.has(senseSaveKey(choice, selectedWordIdx));
-                    const chHead = formatHeadword(choice, selectedWord.word.surface);
-                    const chPos = choice.sense.pos?.join(", ") || choice.word.pos;
-                    return (
-                      <button
-                        key={cIdx}
-                        ref={(el) => {
-                          detailSenseRefs.current[cIdx] = el;
-                        }}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => {
-                          shortcutManager.resetAutoDismiss();
-                          setSaveError("");
-                          setSelectedChoiceIdx(cIdx);
-                        }}
-                        style={{
-                          textAlign: "left",
-                          width: "100%",
-                          background: active ? "rgba(88, 166, 255, 0.22)" : "rgba(255, 255, 255, 0.04)",
-                          border: active ? "2px solid #ffffff" : "1px solid rgba(255, 255, 255, 0.1)",
-                          borderLeft: active ? "4px solid #79c0ff" : "1px solid rgba(255, 255, 255, 0.1)",
-                          borderRadius: "6px",
-                          padding: "8px 10px",
-                          color: "#ffffff",
-                          cursor: "pointer",
-                          boxSizing: "border-box",
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "baseline", gap: "8px", flexWrap: "wrap" }}>
-                          {active && <span aria-hidden="true">▶</span>}
-                          <span style={{ fontWeight: "bold", fontSize: "14px", color: "#79c0ff" }}>
-                            {chHead.headword}
-                            {chHead.reading ? `【${chHead.reading}】` : ""}
-                          </span>
-                          {choice.componentIndex >= 0 && (
-                            <span style={{ fontSize: "11px", opacity: 0.75 }}>
-                              ({choice.word.surface})
-                            </span>
-                          )}
-                          {chPos && chPos !== "unknown" && (
-                            <span style={{ fontSize: "10px", background: "rgba(255,255,255,0.12)", padding: "1px 5px", borderRadius: "3px", overflowWrap: "anywhere" }}>
-                              {chPos}
-                            </span>
-                          )}
-                          {choiceSaved && (
-                            <span style={{ marginLeft: "auto", fontSize: "11px", fontWeight: "bold", color: "#3fb950" }}>
-                              ✓ Saved
-                            </span>
-                          )}
-                        </div>
-                        <div style={{ marginTop: "4px", fontSize: "13px", color: "#e6edf3", lineHeight: 1.4, whiteSpace: "pre-line", overflowWrap: "anywhere", wordBreak: "break-word" }}>
-                          {choice.senseIndex + 1}. {choice.sense.glosses.join(", ")}
-                        </div>
-                      </button>
-                    );
-                  })
-                ) : (
-                  <div style={{ fontSize: "12px", opacity: 0.65, fontStyle: "italic" }}>
-                    No dictionary senses available for this word.
-                  </div>
-                )}
-              </div>
-
-              {/* Word Components */}
-              {selectedWord.components && selectedWord.components.length > 0 && (
-                <div style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)", paddingTop: "8px" }}>
-                  <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "6px" }}>
-                    Word Components
-                  </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                    {selectedWord.components.map((part, pIdx) => {
-                      const partReading = surfaceReading(part.word);
-                      const partGloss = part.lookup?.entries?.[0]?.senses?.[0]?.glosses?.slice(0, 2).join(", ");
-                      return (
-                        <div
-                          key={pIdx}
-                          style={{
-                            background: "rgba(255, 255, 255, 0.05)",
-                            border: "1px solid rgba(255, 255, 255, 0.12)",
-                            borderRadius: "6px",
-                            padding: "4px 8px",
-                            fontSize: "12px",
-                            maxWidth: "100%",
-                            overflowWrap: "anywhere",
-                          }}
-                        >
-                          <strong>{part.word.surface}</strong>
-                          {partReading ? ` (${partReading})` : ""}
-                          {part.word.pos ? ` · ${part.word.pos.split(",")[0]}` : ""}
-                          {partGloss ? `: ${partGloss}` : ""}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {/* Grammar & Form Breakdown */}
-              {(selectedWord.grammar || state.result.raw_text) && (
-                <GrammarDetail
-                  wordResult={selectedWord}
-                  sentence={state.result.raw_text}
-                  headword={headword}
-                  glosses={selectedChoice?.sense.glosses}
-                  variant="overlay"
-                  onInteraction={() => shortcutManager.resetAutoDismiss()}
-                  onBusyChange={handleGrammarBusyChange}
-                />
-              )}
-
-              {/* Particles in Sentence (selectable even when skipped in Left/Right) */}
-              {words.some((w) => w.skipped && w.grammar) && (
-                <div style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)", paddingTop: "8px" }}>
-                  <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "6px" }}>
-                    Particles in Sentence
-                  </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                    {words.map((pw, pIdx) => {
-                      if (!pw.skipped || !pw.grammar) return null;
-                      const isActiveParticle = pIdx === selectedWordIdx;
-                      return (
-                        <button
-                          key={pIdx}
-                          type="button"
-                          aria-pressed={isActiveParticle}
-                          onClick={() => {
-                            shortcutManager.resetAutoDismiss();
-                            setSelectedWordIdx(pIdx);
-                          }}
-                          style={{
-                            background: isActiveParticle ? "rgba(88, 166, 255, 0.25)" : "rgba(255, 255, 255, 0.05)",
-                            border: isActiveParticle ? "1.5px solid #ffffff" : "1px solid rgba(255, 255, 255, 0.14)",
-                            borderRadius: "6px",
-                            padding: "4px 8px",
-                            color: "#ffffff",
-                            fontSize: "12px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <strong>{pw.word.surface}</strong>
-                          <span style={{ opacity: 0.78, marginLeft: "4px" }}>
-                            ({pw.grammar.summary})
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {/* Kanji Breakdown */}
-              {kanjiList.length > 0 && <KanjiDetail kanjiList={kanjiList} />}
-            </div>
-          )}
-
           <div
             style={{
-              marginTop: "10px",
-              paddingTop: "8px",
+              marginTop: "6px",
+              paddingTop: "5px",
               borderTop: "1px solid rgba(255, 255, 255, 0.08)",
               display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
               flexWrap: "wrap",
-              gap: "12px",
-              fontSize: "11px",
-              color: "rgba(255, 255, 255, 0.7)",
+              gap: "8px 12px",
+              fontSize: "10.5px",
+              color: "rgba(255, 255, 255, 0.65)",
             }}
           >
-            {state.detailsOpen ? (
-              <>
-                <span>▲▼ Sense</span>
-                <span>Ⓐ Save</span>
-                <span>Ⓧ / Ⓑ Back</span>
-              </>
-            ) : (
-              <>
-                <span>◀▶ Word</span>
-                <span>L1/R1 Defined</span>
-                <span>▲▼ Sense</span>
-                <span>Ⓐ Save</span>
-                <span>Ⓧ Details</span>
-                <span>Ⓨ Re-read</span>
-                <span>Ⓑ Close</span>
-              </>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "10px" }}>
+              {state.detailsOpen ? (
+                <>
+                  {choices.length > 1 && <span>▲▼ Sense</span>}
+                  {Boolean(selectedChoice) && <span>Ⓐ Save</span>}
+                  <span>Ⓧ / Ⓑ Back</span>
+                </>
+              ) : (
+                <>
+                  <span>◀▶ Word</span>
+                  <span>L1/R1 Defined</span>
+                  <span>▲▼ Sense</span>
+                  <span>Ⓐ Save</span>
+                  <span>Ⓧ Details</span>
+                </>
+              )}
+            </div>
+            {!state.detailsOpen && (
+              <div style={{ display: "flex", gap: "6px", flexShrink: 0 }}>
+                <button
+                  type="button"
+                  onClick={() => shortcutManager.triggerCapture()}
+                  style={{
+                    background: "rgba(88, 166, 255, 0.18)",
+                    border: "1px solid rgba(121, 192, 255, 0.48)",
+                    color: "#a8d4ff",
+                    padding: "2px 8px",
+                    borderRadius: "4px",
+                    outline: "none",
+                    cursor: "pointer",
+                    fontSize: "11px",
+                    fontWeight: 600,
+                  }}
+                >
+                  ↻ Ⓨ Re-read
+                </button>
+                <button
+                  type="button"
+                  onClick={() => shortcutManager.dismiss()}
+                  style={{
+                    background: "rgba(255, 255, 255, 0.08)",
+                    border: "1px solid rgba(255, 255, 255, 0.14)",
+                    color: "#e6edf3",
+                    padding: "2px 8px",
+                    borderRadius: "4px",
+                    outline: "none",
+                    cursor: "pointer",
+                    fontSize: "11px",
+                    fontWeight: 600,
+                  }}
+                >
+                  ✕ Ⓑ Close
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -1265,97 +1371,66 @@ export const InGameOverlay: FC = () => {
             pointerEvents: "none",
           }}
         >
-          {/* Dimmed outer masks */}
-          <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: `${preview.y}%`, background: "rgba(0, 0, 0, 0.42)" }} />
-          <div style={{ position: "absolute", top: `${preview.y + preview.h}%`, left: 0, right: 0, bottom: 0, background: "rgba(0, 0, 0, 0.42)" }} />
-          <div style={{ position: "absolute", top: `${preview.y}%`, left: 0, width: `${preview.x}%`, height: `${preview.h}%`, background: "rgba(0, 0, 0, 0.42)" }} />
-          <div style={{ position: "absolute", top: `${preview.y}%`, left: `${preview.x + preview.w}%`, right: 0, height: `${preview.h}%`, background: "rgba(0, 0, 0, 0.42)" }} />
-
-          {/* Active capture box with dashed border, corner brackets & alignment helper lines */}
           <div
             style={{
-              position: "absolute",
-              left: `${preview.x}%`,
-              top: `${preview.y}%`,
-              width: `${preview.w}%`,
-              height: `${preview.h}%`,
-              border: "2px dashed #58a6ff",
-              boxShadow: "0 0 0 1px rgba(0, 0, 0, 0.7), inset 0 0 18px rgba(88, 166, 255, 0.14)",
+              position: "fixed",
+              left: `${preview.x}vw`,
+              top: `${preview.y}vh`,
+              width: `${preview.w}vw`,
+              height: `${preview.h}vh`,
+              border: "3px solid #66c0f4",
+              boxShadow: "0 0 0 9999px rgba(0, 0, 0, 0.32), inset 0 0 18px rgba(102, 192, 244, 0.35)",
+              borderRadius: "6px",
               boxSizing: "border-box",
             }}
           >
-            {/* Corner brackets */}
-            <div style={{ position: "absolute", top: -2, left: -2, width: 16, height: 16, borderTop: "3px solid #79c0ff", borderLeft: "3px solid #79c0ff" }} />
-            <div style={{ position: "absolute", top: -2, right: -2, width: 16, height: 16, borderTop: "3px solid #79c0ff", borderRight: "3px solid #79c0ff" }} />
-            <div style={{ position: "absolute", bottom: -2, left: -2, width: 16, height: 16, borderBottom: "3px solid #79c0ff", borderLeft: "3px solid #79c0ff" }} />
-            <div style={{ position: "absolute", bottom: -2, right: -2, width: 16, height: 16, borderBottom: "3px solid #79c0ff", borderRight: "3px solid #79c0ff" }} />
-
-            {/* Horizontal alignment helper lines (thirds + center baseline) */}
-            <div style={{ position: "absolute", left: 0, right: 0, top: "33.3%", borderTop: "1px dashed rgba(121, 192, 255, 0.45)" }} />
-            <div style={{ position: "absolute", left: 0, right: 0, top: "50%", borderTop: "1px solid rgba(255, 215, 0, 0.55)" }} />
-            <div style={{ position: "absolute", left: 0, right: 0, top: "66.6%", borderTop: "1px dashed rgba(121, 192, 255, 0.45)" }} />
-
-            {/* Vertical alignment helper lines (thirds + center) */}
-            <div style={{ position: "absolute", top: 0, bottom: 0, left: "33.3%", borderLeft: "1px dashed rgba(121, 192, 255, 0.35)" }} />
-            <div style={{ position: "absolute", top: 0, bottom: 0, left: "50%", borderLeft: "1px solid rgba(255, 215, 0, 0.45)" }} />
-            <div style={{ position: "absolute", top: 0, bottom: 0, left: "66.6%", borderLeft: "1px dashed rgba(121, 192, 255, 0.35)" }} />
-
-            {/* Coordinate label badge */}
             <div
               style={{
                 position: "absolute",
-                top: preview.y > 6 ? "-26px" : "6px",
-                left: "6px",
-                background: "rgba(16, 20, 28, 0.92)",
-                color: "#79c0ff",
-                border: "1px solid rgba(88, 166, 255, 0.6)",
-                borderRadius: "6px",
-                padding: "2px 8px",
+                top: preview.y > 10 ? "-28px" : "8px",
+                left: "8px",
+                background: "rgba(15, 22, 32, 0.92)",
+                color: "#66c0f4",
+                padding: "3px 10px",
+                borderRadius: "4px",
                 fontSize: "12px",
-                fontWeight: 600,
+                fontWeight: "bold",
                 whiteSpace: "nowrap",
               }}
             >
-              📐 OCR Box: X {preview.x}% · Y {preview.y}% · {preview.w}% × {preview.h}%
+              OCR Capture Box ({preview.w}%×{preview.h}%)
             </div>
           </div>
         </div>
       )}
 
+      {/* Holding indicator badge */}
       <div
         id="decky-yomi-overlay-container"
         style={{
           position: "fixed",
-          bottom: "36px",
-          left: "50%",
-          transform: "translateX(-50%)",
-          zIndex: 899999,
+          inset: 0,
+          zIndex: 900000,
           pointerEvents: "none",
-          opacity: state.holding && !state.visible ? 1 : 0,
-          transition: "opacity 0.15s ease",
-          boxSizing: "border-box",
         }}
       >
-        {/* Hold feedback badge */}
-        {state.holding && !state.visible && (
+        {!state.visible && state.holding && (
           <div
             style={{
-              background: "rgba(16, 20, 28, 0.95)",
+              position: "fixed",
+              bottom: "24px",
+              left: "50%",
+              transform: "translateX(-50%)",
+              background: "rgba(16, 20, 28, 0.92)",
               color: "#FFFFFF",
-              borderRadius: "24px",
-              padding: "10px 22px",
-              display: "flex",
-              alignItems: "center",
-              gap: "12px",
-              border: "1px solid rgba(88, 166, 255, 0.4)",
-              boxShadow: "0 10px 30px rgba(0, 0, 0, 0.8)",
-              fontSize: "14px",
-              fontWeight: 600,
-              letterSpacing: "0.2px",
+              padding: "8px 16px",
+              borderRadius: "999px",
+              border: "1px solid rgba(102, 192, 244, 0.55)",
+              fontSize: "13px",
+              fontWeight: "bold",
             }}
           >
-            <span style={{ fontSize: "16px" }}>📖</span>
-            <span>Holding <strong>{state.triggerButton || "L4"}</strong> to read dialogue...</span>
+            Holding {state.triggerButton}...
           </div>
         )}
       </div>
