@@ -1,0 +1,394 @@
+import { surfaceReading } from "./readings";
+import type { WordInfo, WordResult } from "./types";
+
+export function toHiragana(text: string): string {
+  return text.replace(/[ァ-ヶヽヾ]/g, (kana) =>
+    String.fromCharCode(kana.charCodeAt(0) - 0x60)
+  );
+}
+
+const KANA_CHAR_RE = /^[ぁ-ゖァ-ヶー]$/;
+const KATAKANA_ONLY_RE = /^[ァ-ヶー・]+$/;
+const TRAILING_PUNCT_RE = /^[、。！？」』）］｝〉》】…・〜～，．：；!?.,:;)]+$/;
+const OPENING_BRACKET_RE = /^[「『（［｛〈《【(]+$/;
+
+export function isKatakanaOnly(text: string): boolean {
+  return KATAKANA_ONLY_RE.test(text);
+}
+
+export function isTrailingPunct(text: string): boolean {
+  return TRAILING_PUNCT_RE.test(text);
+}
+
+export function isOpeningBracket(text: string): boolean {
+  return OPENING_BRACKET_RE.test(text);
+}
+
+export interface RubySegment {
+  text: string;
+  rt?: string;
+}
+
+/**
+ * Split a word surface and reading into okurigana-trimmed `<ruby>` segments.
+ * Pure kana words return a single plain segment with no `<rt>`.
+ * Iteration mark `々` stays attached to its kanji base.
+ */
+export function rubySegments(surface: string, reading: string): RubySegment[] {
+  if (!surface) return [];
+  const normReading = reading ? toHiragana(reading) : "";
+  if (!normReading || toHiragana(surface) === normReading) {
+    return [{ text: surface }];
+  }
+
+  let sStart = 0;
+  let rStart = 0;
+  while (
+    sStart < surface.length &&
+    rStart < normReading.length &&
+    KANA_CHAR_RE.test(surface[sStart]) &&
+    toHiragana(surface[sStart]) === normReading[rStart]
+  ) {
+    sStart++;
+    rStart++;
+  }
+
+  let sEnd = surface.length;
+  let rEnd = normReading.length;
+  while (
+    sEnd > sStart &&
+    rEnd > rStart &&
+    KANA_CHAR_RE.test(surface[sEnd - 1]) &&
+    toHiragana(surface[sEnd - 1]) === normReading[rEnd - 1]
+  ) {
+    sEnd--;
+    rEnd--;
+  }
+
+  if (sStart >= sEnd || rStart >= rEnd) {
+    return [{ text: surface, rt: normReading }];
+  }
+
+  const out: RubySegment[] = [];
+  if (sStart > 0) out.push({ text: surface.slice(0, sStart) });
+  out.push({ text: surface.slice(sStart, sEnd), rt: normReading.slice(rStart, rEnd) });
+  if (sEnd < surface.length) out.push({ text: surface.slice(sEnd) });
+  return out;
+}
+
+export interface HeadwordDisplay {
+  surface: string;
+  primaryReading: string;
+  showArrow: boolean;
+  headword: string;
+  arrowReading: string;
+}
+
+/**
+ * Format surface, optional dictionary base arrow, and deduplicated kana readings.
+ * Uses kana normalization so identical readings never appear twice (`木々(きぎ)`,
+ * never `木々 (きぎ) 【きぎ】`) and pure kana words never gain redundant readings.
+ */
+export function formatHeadwordDisplay(
+  word: WordInfo,
+  entryHeadword?: string,
+  entryReading?: string
+): HeadwordDisplay {
+  const surface = word.surface;
+  const normSurface = toHiragana(surface);
+  const surfRead = surfaceReading(word);
+  const headword = entryHeadword || surface;
+  const normHeadword = toHiragana(headword);
+  const normEntryRead = entryReading ? toHiragana(entryReading) : "";
+  const headwordRead =
+    normEntryRead && normEntryRead !== normHeadword ? normEntryRead : "";
+
+  const primaryReading =
+    surfRead || (headword === surface ? headwordRead : "");
+  const showArrow = headword !== surface;
+  const arrowReading =
+    showArrow &&
+    headwordRead &&
+    headwordRead !== primaryReading &&
+    headwordRead !== normSurface
+      ? headwordRead
+      : "";
+
+  return {
+    surface,
+    primaryReading,
+    showArrow,
+    headword,
+    arrowReading,
+  };
+}
+
+/**
+ * Compact verbose JMdict / MeCab POS labels into at most 2 concise plain English tags.
+ * Never emits parenthetical transliterated grammar terms.
+ */
+export function compactPos(raw: string | string[] | undefined): string {
+  const parts = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+    ? raw.split(",")
+    : [];
+
+  const cleaned = parts.map((p) => p.trim()).filter((p) => p && p !== "unknown");
+  if (!cleaned.length) return "";
+
+  const tags: string[] = [];
+  let hasVerb = false;
+  let verbTrans: "trans." | "intrans." | null = null;
+
+  const pushUnique = (label: string) => {
+    if (label && !tags.includes(label)) tags.push(label);
+  };
+
+  for (const tag of cleaned) {
+    const low = tag.toLowerCase();
+
+    if (low === "intransitive verb" || low.includes("intransitive")) {
+      hasVerb = true;
+      verbTrans = "intrans.";
+      continue;
+    }
+    if (low === "transitive verb" || low.includes("transitive")) {
+      hasVerb = true;
+      if (!verbTrans) verbTrans = "trans.";
+      continue;
+    }
+    if (
+      low.includes("godan verb") ||
+      low.includes("ichidan verb") ||
+      low.includes("suru verb") ||
+      low.includes("kuru verb") ||
+      low.includes("irregular verb") ||
+      low.includes("nidan verb") ||
+      low.includes("yodan verb") ||
+      low === "verb" ||
+      low === "動詞"
+    ) {
+      hasVerb = true;
+      continue;
+    }
+    if (
+      low.includes("proper noun") ||
+      low.includes("given name") ||
+      low.includes("surname") ||
+      low.includes("place name") ||
+      low.includes("person name") ||
+      low.includes("organization") ||
+      low.includes("company name") ||
+      low.includes("product name") ||
+      low.includes("work of art") ||
+      low === "固有名詞"
+    ) {
+      const nounIdx = tags.indexOf("noun");
+      if (nounIdx >= 0) tags.splice(nounIdx, 1);
+      pushUnique("name");
+      continue;
+    }
+    if (low.includes("pronoun") || low === "代名詞") {
+      pushUnique("pron.");
+      continue;
+    }
+    if (
+      low.includes("adjectival noun") ||
+      low.includes("quasi-adjective") ||
+      low.includes("na-adjective") ||
+      low === "形容動詞" ||
+      low === "形状詞"
+    ) {
+      pushUnique("な-adj.");
+      continue;
+    }
+    if (
+      low.includes("keiyoushi") ||
+      low.includes("i-adjective") ||
+      low.includes("kari adjective") ||
+      low.includes("ku adjective") ||
+      low === "adjective" ||
+      low === "形容詞"
+    ) {
+      pushUnique("い-adj.");
+      continue;
+    }
+    if (
+      low.includes("pre-noun adjectival") ||
+      low.includes("no-adjective") ||
+      low.includes("rentaishi") ||
+      low === "連体詞"
+    ) {
+      pushUnique("adj.");
+      continue;
+    }
+    if (low.includes("adverb") || low === "副詞") {
+      pushUnique("adv.");
+      continue;
+    }
+    if (low.includes("particle") || low === "助詞") {
+      pushUnique("part.");
+      continue;
+    }
+    if (low.includes("expression")) {
+      pushUnique("expr.");
+      continue;
+    }
+    if (low.includes("conjunction") || low === "接続詞") {
+      pushUnique("conj.");
+      continue;
+    }
+    if (low.includes("auxiliary") || low === "助動詞") {
+      pushUnique("aux.");
+      continue;
+    }
+    if (low.includes("counter") || low === "助数詞") {
+      pushUnique("counter");
+      continue;
+    }
+    if (low.includes("interjection") || low === "感動詞") {
+      pushUnique("interj.");
+      continue;
+    }
+    if (low.includes("prefix") || low === "接頭辞") {
+      pushUnique("prefix");
+      continue;
+    }
+    if (low.includes("suffix") || low === "接尾辞") {
+      pushUnique("suffix");
+      continue;
+    }
+    if (low.includes("noun") || low === "名詞") {
+      pushUnique("noun");
+      continue;
+    }
+    if (low === "記号" || low === "補助記号" || low.includes("punctuation")) {
+      continue;
+    }
+
+    const stripped = tag.replace(/\s*\([^)]*\)/g, "").trim();
+    if (stripped && /^[A-Za-z0-9.\s-]+$/.test(stripped) && stripped.length <= 14) {
+      pushUnique(stripped.toLowerCase());
+    }
+  }
+
+  if (hasVerb) {
+    const out = ["verb"];
+    if (verbTrans) out.push(verbTrans);
+    else if (tags.length > 0 && tags[0] !== "verb") out.push(tags[0]);
+    return out.join(" · ");
+  }
+
+  return tags.slice(0, 2).join(" · ");
+}
+
+export interface SentenceTokenItem {
+  idx: number;
+  wordResult: WordResult;
+  start: number;
+  end: number;
+  gap: string;
+  joinPrev: boolean;
+  joinNext: boolean;
+}
+
+export interface SentenceGroup {
+  items: SentenceTokenItem[];
+  nowrap: boolean;
+}
+
+/**
+ * Group tokenized words so trailing punctuation glues onto the preceding word and
+ * opening brackets glue onto the following word (`禁則処理`), while flagging
+ * gapless adjacent katakana tokens (e.g. `ウインド` + `ベル`) for seamless styling.
+ */
+export function groupSentenceTokens(
+  rawText: string,
+  words: WordResult[]
+): { groups: SentenceGroup[]; trailingText: string } {
+  const flat: SentenceTokenItem[] = [];
+  let prevEnd = 0;
+
+  for (let idx = 0; idx < words.length; idx++) {
+    const wordResult = words[idx];
+    const start = typeof wordResult.word.start === "number" ? wordResult.word.start : prevEnd;
+    const end =
+      typeof wordResult.word.end === "number"
+        ? wordResult.word.end
+        : start + wordResult.word.surface.length;
+    const gap = start > prevEnd ? rawText.slice(prevEnd, start) : "";
+    prevEnd = Math.max(prevEnd, end);
+
+    flat.push({
+      idx,
+      wordResult,
+      start,
+      end,
+      gap,
+      joinPrev: false,
+      joinNext: false,
+    });
+  }
+
+  for (let i = 1; i < flat.length; i++) {
+    const prev = flat[i - 1];
+    const cur = flat[i];
+    if (
+      cur.gap === "" &&
+      !prev.wordResult.skipped &&
+      !cur.wordResult.skipped &&
+      isKatakanaOnly(prev.wordResult.word.surface) &&
+      isKatakanaOnly(cur.wordResult.word.surface)
+    ) {
+      prev.joinNext = true;
+      cur.joinPrev = true;
+    }
+  }
+
+  const groups: SentenceGroup[] = [];
+  let i = 0;
+  while (i < flat.length) {
+    const items: SentenceTokenItem[] = [];
+
+    while (
+      i < flat.length &&
+      flat[i].wordResult.skipped &&
+      !flat[i].wordResult.grammar &&
+      isOpeningBracket(flat[i].wordResult.word.surface)
+    ) {
+      items.push(flat[i]);
+      i++;
+    }
+
+    if (i < flat.length) {
+      items.push(flat[i]);
+      i++;
+      while (i < flat.length && flat[i - 1].joinNext) {
+        items.push(flat[i]);
+        i++;
+      }
+    }
+
+    while (
+      i < flat.length &&
+      flat[i].wordResult.skipped &&
+      !flat[i].wordResult.grammar &&
+      flat[i].gap === "" &&
+      isTrailingPunct(flat[i].wordResult.word.surface)
+    ) {
+      items.push(flat[i]);
+      i++;
+    }
+
+    if (items.length > 0) {
+      groups.push({
+        items,
+        nowrap: items.length > 1,
+      });
+    }
+  }
+
+  const trailingText = prevEnd < rawText.length ? rawText.slice(prevEnd) : "";
+  return { groups, trailingText };
+}

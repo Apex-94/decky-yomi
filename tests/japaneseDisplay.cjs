@@ -1,0 +1,87 @@
+// Unit tests for pure Japanese display helpers in src/utils/japaneseDisplay.ts.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const ts = require("typescript");
+
+function loadTs(relPath, mocks = {}) {
+  const source = fs.readFileSync(require.resolve(relPath), "utf8");
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  });
+  const exports = {};
+  vm.runInNewContext(outputText, {
+    exports,
+    require: (id) => {
+      if (id in mocks) return mocks[id];
+      throw new Error(`Unexpected import: ${id}`);
+    },
+  });
+  return exports;
+}
+
+const readings = loadTs("../src/utils/readings.ts");
+const jp = loadTs("../src/utils/japaneseDisplay.ts", { "./readings": readings });
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+// 1. Hiragana normalization
+assert.equal(jp.toHiragana("ウインドベル"), "ういんどべる");
+assert.equal(jp.toHiragana("キギ"), "きぎ");
+assert.equal(jp.toHiragana("そよ風"), "そよ風");
+
+// 2. Okurigana-trimmed ruby segments (no kana-on-kana clutter, keep 々 attached)
+assert.deepEqual(plain(jp.rubySegments("そよ風", "そよかぜ")), [{ text: "そよ" }, { text: "風", rt: "かぜ" }]);
+assert.deepEqual(plain(jp.rubySegments("吹き", "ふき")), [{ text: "吹", rt: "ふ" }, { text: "き" }]);
+assert.deepEqual(plain(jp.rubySegments("落ちた", "おちた")), [{ text: "落", rt: "お" }, { text: "ちた" }]);
+assert.deepEqual(plain(jp.rubySegments("木々", "きぎ")), [{ text: "木々", rt: "きぎ" }]);
+assert.deepEqual(plain(jp.rubySegments("ざわつく", "ざわつく")), [{ text: "ざわつく" }]);
+assert.deepEqual(plain(jp.rubySegments("ベル", "べる")), [{ text: "ベル" }]);
+
+// 3. Deduplicated headword display
+assert.deepEqual(
+  plain(jp.formatHeadwordDisplay({ surface: "木々", reading: "キギ", base: "木々", pos: "noun" }, "木々", "きぎ")),
+  { surface: "木々", primaryReading: "きぎ", showArrow: false, headword: "木々", arrowReading: "" }
+);
+assert.deepEqual(
+  plain(jp.formatHeadwordDisplay({ surface: "落ちた", reading: "オチタ", base: "落ちる", pos: "verb" }, "落ちる", "おちる")),
+  { surface: "落ちた", primaryReading: "おちた", showArrow: true, headword: "落ちる", arrowReading: "おちる" }
+);
+assert.deepEqual(
+  plain(jp.formatHeadwordDisplay({ surface: "だんご", reading: "ダンゴ", base: "だんご", pos: "noun" }, "団子", "だんご")),
+  { surface: "だんご", primaryReading: "", showArrow: true, headword: "団子", arrowReading: "" }
+);
+assert.deepEqual(
+  plain(jp.formatHeadwordDisplay({ surface: "ベル", reading: "ベル", base: "ベル", pos: "noun" }, "ベル", "べる")),
+  { surface: "ベル", primaryReading: "", showArrow: false, headword: "ベル", arrowReading: "" }
+);
+
+// 4. Compact POS labels (max 2, no transliterated JMdict tags)
+assert.equal(jp.compactPos(["noun (common) (futsuumeishi)"]), "noun");
+assert.equal(jp.compactPos(["Godan verb with 'ku' ending", "intransitive verb"]), "verb · intrans.");
+assert.equal(jp.compactPos(["adjectival nouns or quasi-adjectives (keiyodoshi)"]), "な-adj.");
+assert.equal(jp.compactPos("名詞, 固有名詞, 人名"), "name");
+assert.equal(jp.compactPos("unknown"), "");
+
+// 5. Kinsoku punctuation gluing & gapless katakana compound joining
+const raw = "「ウインドベル」が吹く。";
+const words = [
+  { word: { surface: "「", start: 0, end: 1, reading: "", base: "「", pos: "" }, skipped: true },
+  { word: { surface: "ウインド", start: 1, end: 5, reading: "ウインド", base: "ウインド", pos: "名詞" } },
+  { word: { surface: "ベル", start: 5, end: 7, reading: "ベル", base: "ベル", pos: "名詞" } },
+  { word: { surface: "」", start: 7, end: 8, reading: "", base: "」", pos: "" }, skipped: true },
+  { word: { surface: "が", start: 8, end: 9, reading: "ガ", base: "が", pos: "助詞" }, skipped: true, grammar: { summary: "が — particle", notes: [] } },
+  { word: { surface: "吹く", start: 9, end: 11, reading: "フク", base: "吹く", pos: "動詞" } },
+  { word: { surface: "。", start: 11, end: 12, reading: "", base: "。", pos: "" }, skipped: true },
+];
+const { groups, trailingText } = jp.groupSentenceTokens(raw, words);
+assert.equal(trailingText, "");
+assert.equal(groups.length, 3);
+assert.deepEqual(plain(groups[0].items.map((x) => x.wordResult.word.surface)), ["「", "ウインド", "ベル", "」"]);
+assert.equal(groups[0].nowrap, true);
+assert.equal(groups[0].items[1].joinNext, true);
+assert.equal(groups[0].items[2].joinPrev, true);
+assert.deepEqual(plain(groups[1].items.map((x) => x.wordResult.word.surface)), ["が"]);
+assert.deepEqual(plain(groups[2].items.map((x) => x.wordResult.word.surface)), ["吹く", "。"]);
+assert.equal(groups[2].nowrap, true);
+
+console.log("Japanese display helper tests passed.");
