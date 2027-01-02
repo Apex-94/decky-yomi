@@ -10,9 +10,11 @@ import { shortcutManager, resolveRegionBox, OverlayState, OverlayAction } from "
 import {
   compactPos,
   formatHeadwordDisplay,
-  groupSentenceTokens,
-  rubySegments,
+  getParticleContext,
+  groupSensesByEntry,
+  splitPosAndSources,
 } from "../utils/japaneseDisplay";
+import { RubySentence } from "./RubySentence";
 import { KanjiDetail } from "./KanjiDetail";
 import { GrammarDetail } from "./GrammarDetail";
 import type { KanjiInfo, OcrHint, WordResult } from "../utils/types";
@@ -48,174 +50,6 @@ const useUIComposition: ((composition: UIComposition) => void) | undefined =
 const CompositionRequest: FC<{ level: UIComposition }> = ({ level }) => {
   useUIComposition!(level);
   return null;
-};
-
-interface SentenceStripProps {
-  rawText: string;
-  words: WordResult[];
-  softHints?: OcrHint[];
-  selectedWordIdx: number;
-  onSelectWord: (idx: number) => void;
-  chipRefs: React.MutableRefObject<(HTMLButtonElement | null)[]>;
-  interactive?: boolean;
-}
-
-const renderRubyContent = (
-  surface: string,
-  reading: string,
-  rtStyle: React.CSSProperties
-) => {
-  const segments = rubySegments(surface, reading);
-  return segments.map((seg, i) =>
-    seg.rt ? (
-      <ruby key={i} style={{ rubyAlign: "center" }}>
-        {seg.text}
-        <rt style={rtStyle}>{seg.rt}</rt>
-      </ruby>
-    ) : (
-      <span key={i}>{seg.text}</span>
-    )
-  );
-};
-
-const SentenceStrip: FC<SentenceStripProps> = ({
-  rawText,
-  words,
-  softHints = [],
-  selectedWordIdx,
-  onSelectWord,
-  chipRefs,
-  interactive = true,
-}) => {
-  if (!words.length) {
-    return (
-      <div style={{ fontSize: "19px", fontWeight: 600, color: "#f0f6fc", lineHeight: 1.55, lineBreak: "strict", overflowWrap: "break-word" }}>
-        {rawText}
-      </div>
-    );
-  }
-
-  const { groups, trailingText } = groupSentenceTokens(rawText, words);
-  const rtStyle: React.CSSProperties = {
-    fontSize: "10.5px",
-    fontWeight: 500,
-    lineHeight: 1.15,
-    color: "rgba(214, 228, 244, 0.90)",
-  };
-
-  return (
-    <div
-      style={{
-        fontSize: "20px",
-        lineHeight: 2.05,
-        maxHeight: "138px",
-        overflowY: "auto",
-        lineBreak: "strict",
-        wordBreak: "normal",
-        overflowWrap: "break-word",
-        letterSpacing: "0.01em",
-      }}
-    >
-      {groups.map((group, gIdx) => {
-        const content = group.items.map((item) => {
-          const { idx, wordResult: w, start, end, gap, joinPrev, joinNext } = item;
-          if (w.skipped && !w.grammar) {
-            return (
-              <span key={idx} style={{ color: "rgba(230, 237, 243, 0.80)" }}>
-                {gap}
-                {w.word.surface}
-              </span>
-            );
-          }
-
-          const isSelected = selectedWordIdx === idx;
-          const hasLookup = (w.lookup?.entries?.length ?? 0) > 0;
-          const reading = w.skipped ? "" : surfaceReading(w.word);
-          const hasSoftHint = !w.skipped && softHints.some((h) => h.start < end && h.end > start);
-          const isJoined = joinPrev || joinNext;
-          const radius =
-            joinPrev && joinNext
-              ? "0"
-              : joinPrev
-              ? "0 4px 4px 0"
-              : joinNext
-              ? "4px 0 0 4px"
-              : "4px";
-
-          return (
-            <span key={idx}>
-              {gap}
-              <button
-                ref={(el) => {
-                  chipRefs.current[idx] = el;
-                }}
-                type="button"
-                disabled={!interactive}
-                aria-pressed={isSelected}
-                onClick={() => onSelectWord(idx)}
-                title={w.grammar?.summary}
-                style={{
-                  display: "inline-block",
-                  verticalAlign: "baseline",
-                  appearance: "none",
-                  WebkitAppearance: "none",
-                  background: isSelected ? "rgba(88, 166, 255, 0.28)" : "transparent",
-                  border: "none",
-                  borderWidth: 0,
-                  borderStyle: "none",
-                  borderBottom: isSelected
-                    ? "1px solid transparent"
-                    : hasSoftHint
-                    ? "2px dotted #f0b429"
-                    : w.skipped && w.grammar
-                    ? "1px dotted rgba(210, 229, 255, 0.40)"
-                    : hasLookup
-                    ? "1px dotted rgba(255, 255, 255, 0.34)"
-                    : "1px solid transparent",
-                  borderRadius: radius,
-                  padding: isJoined ? "1px 0" : "1px 3px",
-                  margin: 0,
-                  outline: "none",
-                  boxShadow: isSelected ? "inset 0 -2px 0 #79c0ff" : "none",
-                  opacity: 1,
-                  fontSize: "inherit",
-                  lineHeight: 1.25,
-                  fontFamily: "inherit",
-                  fontWeight: 500,
-                  color: isSelected
-                    ? "#ffffff"
-                    : hasLookup
-                    ? "#f0f6fc"
-                    : w.skipped
-                    ? "rgba(230, 237, 243, 0.80)"
-                    : "rgba(230, 237, 243, 0.72)",
-                  cursor: interactive ? "pointer" : "default",
-                }}
-              >
-                {reading
-                  ? renderRubyContent(w.word.surface, reading, {
-                      ...rtStyle,
-                      color: isSelected ? "#d6ecff" : rtStyle.color,
-                    })
-                  : w.word.surface}
-              </button>
-            </span>
-          );
-        });
-
-        return group.nowrap ? (
-          <span key={gIdx} style={{ whiteSpace: "nowrap" }}>
-            {content}
-          </span>
-        ) : (
-          <span key={gIdx}>{content}</span>
-        );
-      })}
-      {trailingText && (
-        <span style={{ color: "rgba(230, 237, 243, 0.80)" }}>{trailingText}</span>
-      )}
-    </div>
-  );
 };
 
 function collectKanji(wordResult?: WordResult): KanjiInfo[] {
@@ -637,17 +471,23 @@ const OverlayResultsCard: FC = () => {
           >
             <div style={{ flex: 1, minWidth: 0 }}>
               {state.result.ocr_speaker && <small>Possible speaker · {state.result.ocr_speaker}</small>}
-              <SentenceStrip
+              <RubySentence
                 rawText={state.result.raw_text}
                 words={words}
+                showReadings
                 softHints={state.result.soft_hints ?? []}
-                selectedWordIdx={selectedWordIdx}
+                selectedIdx={selectedWordIdx}
                 onSelectWord={(idx) => {
                   shortcutManager.resetAutoDismiss();
                   setSelectedWordIdx(idx);
                 }}
                 chipRefs={chipRefs}
                 interactive={!state.detailsOpen}
+                fontSize={20}
+                rtFontSize={10.5}
+                rtColor="rgba(214, 228, 244, 0.90)"
+                maxHeight={138}
+                showTooltips
               />
               {!state.detailsOpen && (state.result.soft_hints?.length ?? 0) > 0 && (
                 <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "6px" }}>
@@ -702,7 +542,7 @@ const OverlayResultsCard: FC = () => {
                 selectedChoice?.entry.kana[0],
               selectedChoice?.entry.reading || selectedChoice?.entry.kana[0]
             );
-            const posLabel = compactPos(activePos);
+            const { pos: posLabel, sources: sourceLabels } = splitPosAndSources(activePos);
             const grammarCue =
               selectedChoice && selectedWord.grammar?.summary
                 ? selectedWord.grammar.summary
@@ -751,6 +591,22 @@ const OverlayResultsCard: FC = () => {
                         {posLabel}
                       </span>
                     )}
+                    {sourceLabels.map((src) => (
+                      <span
+                        key={src}
+                        style={{
+                          fontSize: "10.5px",
+                          color: "#f0c869",
+                          background: "rgba(240, 180, 41, 0.10)",
+                          border: "1px solid rgba(240, 180, 41, 0.35)",
+                          padding: "0 5px",
+                          borderRadius: "4px",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {src}
+                      </span>
+                    ))}
                     {choices.length > 1 && (
                       <span
                         style={{
@@ -916,14 +772,7 @@ const OverlayResultsCard: FC = () => {
               selectedChoice?.entry.reading || selectedChoice?.entry.kana[0]
             );
             const isParticleDetail = Boolean(selectedWord.skipped && selectedWord.grammar);
-            const prevSurface =
-              isParticleDetail && selectedWordIdx > 0
-                ? words[selectedWordIdx - 1]?.word.surface || ""
-                : "";
-            const nextSurface =
-              isParticleDetail && selectedWordIdx + 1 < words.length
-                ? words[selectedWordIdx + 1]?.word.surface || ""
-                : "";
+            const particleCtx = isParticleDetail ? getParticleContext(words, selectedWordIdx) : null;
 
             return (
               <div
@@ -954,15 +803,15 @@ const OverlayResultsCard: FC = () => {
                         </span>
                       )}
                     </span>
-                    {isParticleDetail && (prevSurface || nextSurface) && (
+                    {particleCtx && (
                       <span style={{ fontSize: "12px", fontWeight: 400, color: "#9eb0c0" }}>
-                        {selectedWordIdx > 1 ? "…" : ""}
-                        {prevSurface}
+                        {particleCtx.leadingEllipsis ? "…" : ""}
+                        {particleCtx.prev}
                         <strong style={{ color: "#ffffff", margin: "0 2px" }}>
-                          {selectedWord.word.surface}
+                          {particleCtx.surface}
                         </strong>
-                        {nextSurface}
-                        {selectedWordIdx + 2 < words.length ? "…" : ""}
+                        {particleCtx.next}
+                        {particleCtx.trailingEllipsis ? "…" : ""}
                       </span>
                     )}
                   </div>
@@ -1007,44 +856,8 @@ const OverlayResultsCard: FC = () => {
                     <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px" }}>
                       Alternate Senses ({choices.length})
                     </div>
-                    {choices.length > 0 ? (() => {
-                      const groups: {
-                        key: string;
-                        headword: string;
-                        reading: string;
-                        showReading: boolean;
-                        componentSurface: string;
-                        dominantPos: string;
-                        items: { choice: SenseChoice; cIdx: number }[];
-                      }[] = [];
-                      const detailSurfRead = surfaceReading(selectedWord.word);
-
-                      choices.forEach((choice, cIdx) => {
-                        const chHw = formatHeadwordDisplay(
-                          choice.word,
-                          choice.entry.headword || choice.entry.kanji[0] || choice.entry.kana[0],
-                          choice.entry.reading || choice.entry.kana[0]
-                        );
-                        const groupKey = `${choice.componentIndex}:${choice.entryIndex}`;
-                        const last = groups[groups.length - 1];
-                        if (last && last.key === groupKey) {
-                          last.items.push({ choice, cIdx });
-                          return;
-                        }
-                        const rawReading = chHw.arrowReading || (!chHw.showArrow ? chHw.primaryReading : "");
-                        const showReading = Boolean(rawReading && rawReading !== detailSurfRead);
-                        groups.push({
-                          key: groupKey,
-                          headword: chHw.headword,
-                          reading: rawReading,
-                          showReading,
-                          componentSurface: choice.componentIndex >= 0 ? choice.word.surface : "",
-                          dominantPos: compactPos(choice.sense.pos?.length ? choice.sense.pos : choice.word.pos),
-                          items: [{ choice, cIdx }],
-                        });
-                      });
-
-                      return groups.map((group) => (
+                    {choices.length > 0 ? (
+                      groupSensesByEntry(choices, selectedWord).map((group) => (
                         <div key={group.key} style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                           <div style={{ display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap", padding: "0 2px" }}>
                             <span style={{ fontWeight: 700, fontSize: "13px", color: "#79c0ff" }}>
@@ -1061,12 +874,27 @@ const OverlayResultsCard: FC = () => {
                                 {group.dominantPos}
                               </span>
                             )}
+                            {group.sources.map((src) => (
+                              <span
+                                key={src}
+                                style={{
+                                  fontSize: "10px",
+                                  color: "#f0c869",
+                                  background: "rgba(240, 180, 41, 0.10)",
+                                  border: "1px solid rgba(240, 180, 41, 0.35)",
+                                  padding: "0 5px",
+                                  borderRadius: "3px",
+                                }}
+                              >
+                                {src}
+                              </span>
+                            ))}
                           </div>
-                          {group.items.map(({ choice, cIdx }) => {
+                          {group.items.map(({ choice, cIdx, pos: chPos, sources: chSources }) => {
                             const active = cIdx === safeChoiceIdx;
                             const choiceSaved = savedSet.has(senseSaveKey(choice, selectedWordIdx));
-                            const chPos = compactPos(choice.sense.pos?.length ? choice.sense.pos : choice.word.pos);
                             const showSensePos = Boolean(chPos && chPos !== group.dominantPos);
+                            const extraSources = chSources.filter((src) => !group.sources.includes(src));
                             return (
                               <button
                                 key={cIdx}
@@ -1110,6 +938,22 @@ const OverlayResultsCard: FC = () => {
                                       {chPos}
                                     </span>
                                   )}
+                                  {extraSources.map((src) => (
+                                    <span
+                                      key={src}
+                                      style={{
+                                        fontSize: "10px",
+                                        color: "#f0c869",
+                                        background: "rgba(240, 180, 41, 0.10)",
+                                        border: "1px solid rgba(240, 180, 41, 0.35)",
+                                        padding: "0 4px",
+                                        borderRadius: "3px",
+                                        marginRight: "5px",
+                                      }}
+                                    >
+                                      {src}
+                                    </span>
+                                  ))}
                                   {choice.sense.glosses.join(", ")}
                                 </span>
                                 {choiceSaved && (
@@ -1121,8 +965,8 @@ const OverlayResultsCard: FC = () => {
                             );
                           })}
                         </div>
-                      ));
-                    })() : (
+                      ))
+                    ) : (
                       <div style={{ fontSize: "12px", opacity: 0.65, fontStyle: "italic" }}>
                         No dictionary senses available for this word.
                       </div>
