@@ -21,10 +21,10 @@ import type { AnalysisResult, EngineStatus } from "../utils/types";
 type Tab = "read" | "vocab" | "settings" | "setup";
 
 const TAB_LABELS: Record<Tab, string> = {
-  read: "Read",
-  vocab: "Vocab",
-  settings: "Settings",
-  setup: "Setup",
+  read: "📖 Read",
+  vocab: "📚 Vocab",
+  settings: "⚙️ Settings",
+  setup: "📥 Setup",
 };
 
 export const MainPanel: FC = () => {
@@ -180,15 +180,7 @@ export const MainPanel: FC = () => {
       : ["read", "vocab", "settings"];
 
   return (
-    <div
-      style={{
-        boxSizing: "border-box",
-        width: "100%",
-        maxWidth: "100%",
-        minWidth: 0,
-        padding: "0 8px 28px",
-      }}
-    >
+    <div style={{ boxSizing: "border-box", width: "100%", maxWidth: "100%", minWidth: 0, padding: "0 12px 80px" }}>
       {enginesLoading && (
         <PanelSection>
           <PanelSectionRow>
@@ -235,40 +227,36 @@ export const MainPanel: FC = () => {
       )}
 
       {/* Tab Navigation */}
-      <Focusable
-        flow-children="horizontal"
-        style={{
-          display: "grid",
-          gridTemplateColumns: `repeat(${visibleTabs.length}, minmax(0, 1fr))`,
-          gap: "4px",
-          margin: "6px 0",
-        }}
-      >
-        {visibleTabs.map((tab) => {
-          const active = activeTab === tab;
-          return (
+      <PanelSection>
+        <Focusable
+          flow-children="horizontal"
+          style={{
+            display: "grid",
+            gridTemplateColumns: `repeat(${visibleTabs.length}, minmax(0, 1fr))`,
+            gap: "4px",
+            padding: "0",
+          }}
+        >
+          {visibleTabs.map((tab) => (
             <DialogButton
               style={{
                 boxSizing: "border-box",
                 width: "100%",
                 minWidth: 0,
                 margin: 0,
-                padding: "6px 2px",
+                padding: "10px 4px",
                 textAlign: "center",
                 fontSize: 12,
-                fontWeight: active ? 700 : 500,
-                background: active ? "rgba(102, 192, 244, 0.16)" : undefined,
-                borderColor: active ? "rgba(102, 192, 244, 0.45)" : undefined,
-                boxShadow: active ? "inset 0 -2px #66c0f4" : "none",
+                boxShadow: activeTab === tab ? "inset 0 -3px #66c0f4" : "none",
               }}
               key={tab}
               onClick={() => setActiveTab(tab)}
             >
               {TAB_LABELS[tab]}
             </DialogButton>
-          );
-        })}
-      </Focusable>
+          ))}
+        </Focusable>
+      </PanelSection>
 
       {/* Tab Content */}
       {activeTab === "read" && (
