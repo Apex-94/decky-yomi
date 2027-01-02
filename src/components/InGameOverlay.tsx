@@ -7,11 +7,15 @@ import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { senseChoices, senseSaveKey, saveSenseChoice, type SenseChoice } from "../utils/vocabulary";
 import { shortcutManager, resolveRegionBox, OverlayState, OverlayAction } from "../utils/shortcutManager";
-import { formatHeadwordDisplay, splitPosAndSources } from "../utils/japaneseDisplay";
+import {
+  formatHeadwordDisplay,
+  groupSensesByEntry,
+  splitPosAndSources,
+} from "../utils/japaneseDisplay";
 import { RubySentence } from "./RubySentence";
 import { KanjiDetail } from "./KanjiDetail";
 import { GrammarDetail } from "./GrammarDetail";
-import type { AnalysisResult, KanjiInfo, OcrHint, Settings, WordResult } from "../utils/types";
+import type { KanjiInfo, OcrHint, WordResult } from "../utils/types";
 
 enum UIComposition {
   Hidden = 0,
@@ -59,16 +63,6 @@ function collectKanji(wordResult?: WordResult): KanjiInfo[] {
     }
   }
   return out;
-}
-
-function formatHeadword(choice: SenseChoice | undefined, fallbackSurface: string) {
-  const headword =
-    choice?.entry.headword ||
-    choice?.entry.kanji[0] ||
-    choice?.entry.kana[0] ||
-    fallbackSurface;
-  const reading = choice?.entry.reading || choice?.entry.kana[0] || "";
-  return { headword, reading: reading && reading !== headword ? reading : "" };
 }
 
 const OverlayResultsCard: FC = () => {
@@ -264,7 +258,12 @@ const OverlayResultsCard: FC = () => {
 
   if (!state.visible) return null;
 
-  const { headword } = formatHeadword(selectedChoice, selectedWord?.word.surface || "");
+  const headword =
+    selectedChoice?.entry.headword ||
+    selectedChoice?.entry.kanji[0] ||
+    selectedChoice?.entry.kana[0] ||
+    selectedWord?.word.surface ||
+    "";
   const activePos = selectedChoice?.sense.pos?.length
     ? selectedChoice.sense.pos.join(", ")
     : selectedChoice?.word.pos || selectedWord?.word.pos || "";
@@ -820,77 +819,129 @@ const OverlayResultsCard: FC = () => {
                 </div>
               )}
 
-              {/* Alternate senses */}
-              <div style={{ maxHeight: "220px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "6px" }}>
-                <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px" }}>
-                  Alternate Senses ({choices.length})
-                </div>
-                {choices.length > 0 ? (
-                  choices.map((choice, cIdx) => {
-                    const active = cIdx === safeChoiceIdx;
-                    const choiceSaved = savedSet.has(senseSaveKey(choice, selectedWordIdx));
-                    const chHead = formatHeadword(choice, selectedWord.word.surface);
-                    const chPos = choice.sense.pos?.join(", ") || choice.word.pos;
-                    return (
-                      <button
-                        key={cIdx}
-                        ref={(el) => {
-                          detailSenseRefs.current[cIdx] = el;
-                        }}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => {
-                          shortcutManager.resetAutoDismiss();
-                          setSaveError("");
-                          setSelectedChoiceIdx(cIdx);
-                        }}
-                        style={{
-                          textAlign: "left",
-                          width: "100%",
-                          background: active ? "rgba(88, 166, 255, 0.22)" : "rgba(255, 255, 255, 0.04)",
-                          border: active ? "2px solid #ffffff" : "1px solid rgba(255, 255, 255, 0.1)",
-                          borderLeft: active ? "4px solid #79c0ff" : "1px solid rgba(255, 255, 255, 0.1)",
-                          borderRadius: "6px",
-                          padding: "8px 10px",
-                          color: "#ffffff",
-                          cursor: "pointer",
-                          boxSizing: "border-box",
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "baseline", gap: "8px", flexWrap: "wrap" }}>
-                          {active && <span aria-hidden="true">▶</span>}
-                          <span style={{ fontWeight: "bold", fontSize: "14px", color: "#79c0ff" }}>
-                            {chHead.headword}
-                            {chHead.reading ? `【${chHead.reading}】` : ""}
-                          </span>
-                          {choice.componentIndex >= 0 && (
-                            <span style={{ fontSize: "11px", opacity: 0.75 }}>
-                              ({choice.word.surface})
+                {/* Alternate senses (hidden when a grammar-only particle has 0 senses) */}
+                {(choices.length > 0 || !selectedWord.grammar) && (
+                  <div style={{ maxHeight: "290px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "6px" }}>
+                    <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px" }}>
+                      Alternate Senses ({choices.length})
+                    </div>
+                    {choices.length > 0 ? (
+                      groupSensesByEntry(choices, selectedWord).map((group) => (
+                        <div key={group.key} style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                          <div style={{ display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap", padding: "0 2px" }}>
+                            <span style={{ fontWeight: 700, fontSize: "13px", color: "#79c0ff" }}>
+                              {group.headword}
+                              {group.showReading ? `(${group.reading})` : ""}
                             </span>
-                          )}
-                          {chPos && chPos !== "unknown" && (
-                            <span style={{ fontSize: "10px", background: "rgba(255,255,255,0.12)", padding: "1px 5px", borderRadius: "3px", overflowWrap: "anywhere" }}>
-                              {chPos}
-                            </span>
-                          )}
-                          {choiceSaved && (
-                            <span style={{ marginLeft: "auto", fontSize: "11px", fontWeight: "bold", color: "#3fb950" }}>
-                              ✓ Saved
-                            </span>
-                          )}
+                            {group.componentSurface && (
+                              <span style={{ fontSize: "11px", color: "#9eb0c0" }}>
+                                ({group.componentSurface})
+                              </span>
+                            )}
+                            {group.dominantPos && (
+                              <span style={{ fontSize: "10px", background: "rgba(100, 180, 255, 0.14)", color: "#9ecbff", padding: "1px 5px", borderRadius: "3px" }}>
+                                {group.dominantPos}
+                              </span>
+                            )}
+                            {group.sources.map((src) => (
+                              <span
+                                key={src}
+                                style={{
+                                  fontSize: "10px",
+                                  color: "#f0c869",
+                                  background: "rgba(240, 180, 41, 0.10)",
+                                  border: "1px solid rgba(240, 180, 41, 0.35)",
+                                  padding: "0 5px",
+                                  borderRadius: "3px",
+                                }}
+                              >
+                                {src}
+                              </span>
+                            ))}
+                          </div>
+                          {group.items.map(({ choice, cIdx, pos: chPos, sources: chSources }) => {
+                            const active = cIdx === safeChoiceIdx;
+                            const choiceSaved = savedSet.has(senseSaveKey(choice, selectedWordIdx));
+                            const showSensePos = Boolean(chPos && chPos !== group.dominantPos);
+                            const extraSources = chSources.filter((src) => !group.sources.includes(src));
+                            return (
+                              <button
+                                key={cIdx}
+                                ref={(el) => {
+                                  detailSenseRefs.current[cIdx] = el;
+                                }}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => {
+                                  shortcutManager.resetAutoDismiss();
+                                  setSaveError("");
+                                  setSelectedChoiceIdx(cIdx);
+                                }}
+                                style={{
+                                  textAlign: "left",
+                                  width: "100%",
+                                  display: "flex",
+                                  alignItems: "baseline",
+                                  gap: "6px",
+                                  background: active ? "rgba(88, 166, 255, 0.20)" : "rgba(255, 255, 255, 0.04)",
+                                  border: active ? "1px solid rgba(121, 192, 255, 0.7)" : "1px solid rgba(255, 255, 255, 0.09)",
+                                  boxShadow: active ? "inset 3px 0 0 #79c0ff" : "none",
+                                  outline: "none",
+                                  borderRadius: "6px",
+                                  padding: "5px 9px",
+                                  color: "#e6edf3",
+                                  fontSize: "13px",
+                                  lineHeight: 1.38,
+                                  cursor: "pointer",
+                                  boxSizing: "border-box",
+                                }}
+                              >
+                                {choices.length > 1 && (
+                                  <span style={{ color: active ? "#79c0ff" : "#8fa2b3", fontSize: "11.5px", fontWeight: 600, flexShrink: 0 }}>
+                                    {choice.senseIndex + 1}.
+                                  </span>
+                                )}
+                                <span style={{ flex: 1, minWidth: 0, whiteSpace: "pre-line", overflowWrap: "anywhere" }}>
+                                  {showSensePos && (
+                                    <span style={{ fontSize: "10px", background: "rgba(100, 180, 255, 0.14)", color: "#9ecbff", padding: "0 4px", borderRadius: "3px", marginRight: "5px" }}>
+                                      {chPos}
+                                    </span>
+                                  )}
+                                  {extraSources.map((src) => (
+                                    <span
+                                      key={src}
+                                      style={{
+                                        fontSize: "10px",
+                                        color: "#f0c869",
+                                        background: "rgba(240, 180, 41, 0.10)",
+                                        border: "1px solid rgba(240, 180, 41, 0.35)",
+                                        padding: "0 4px",
+                                        borderRadius: "3px",
+                                        marginRight: "5px",
+                                      }}
+                                    >
+                                      {src}
+                                    </span>
+                                  ))}
+                                  {choice.sense.glosses.join(", ")}
+                                </span>
+                                {choiceSaved && (
+                                  <span style={{ marginLeft: "auto", fontSize: "11px", fontWeight: 700, color: "#3fb950", flexShrink: 0 }}>
+                                    ✓ Saved
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
                         </div>
-                        <div style={{ marginTop: "4px", fontSize: "13px", color: "#e6edf3", lineHeight: 1.4, whiteSpace: "pre-line", overflowWrap: "anywhere", wordBreak: "break-word" }}>
-                          {choice.senseIndex + 1}. {choice.sense.glosses.join(", ")}
-                        </div>
-                      </button>
-                    );
-                  })
-                ) : (
-                  <div style={{ fontSize: "12px", opacity: 0.65, fontStyle: "italic" }}>
-                    No dictionary senses available for this word.
+                      ))
+                    ) : (
+                      <div style={{ fontSize: "12px", opacity: 0.65, fontStyle: "italic" }}>
+                        No dictionary senses available for this word.
+                      </div>
+                    )}
                   </div>
                 )}
-              </div>
 
               {/* Word Components */}
               {selectedWord.components && selectedWord.components.length > 0 && (
