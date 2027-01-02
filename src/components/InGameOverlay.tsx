@@ -7,6 +7,7 @@ import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { senseChoices, senseSaveKey, saveSenseChoice, type SenseChoice } from "../utils/vocabulary";
 import { shortcutManager, resolveRegionBox, OverlayState, OverlayAction } from "../utils/shortcutManager";
+import { formatHeadwordDisplay, splitPosAndSources } from "../utils/japaneseDisplay";
 import { RubySentence } from "./RubySentence";
 import { KanjiDetail } from "./KanjiDetail";
 import { GrammarDetail } from "./GrammarDetail";
@@ -263,7 +264,7 @@ const OverlayResultsCard: FC = () => {
 
   if (!state.visible) return null;
 
-  const { headword, reading } = formatHeadword(selectedChoice, selectedWord?.word.surface || "");
+  const { headword } = formatHeadword(selectedChoice, selectedWord?.word.surface || "");
   const activePos = selectedChoice?.sense.pos?.length
     ? selectedChoice.sense.pos.join(", ")
     : selectedChoice?.word.pos || selectedWord?.word.pos || "";
@@ -533,184 +534,231 @@ const OverlayResultsCard: FC = () => {
           </div>
 
           {!state.detailsOpen && selectedWord && (() => {
-            const surf = selectedWord.word.surface;
-            const surfRead = surfaceReading(selectedWord.word);
-            const showDistinctHeadword =
-              headword !== surf || (reading !== "" && reading !== surfRead);
+            const hw = formatHeadwordDisplay(
+              selectedWord.word,
+              selectedChoice?.entry.headword ||
+                selectedChoice?.entry.kanji[0] ||
+                selectedChoice?.entry.kana[0],
+              selectedChoice?.entry.reading || selectedChoice?.entry.kana[0]
+            );
+            const { pos: posLabel, sources: sourceLabels } = splitPosAndSources(activePos);
+            const grammarCue =
+              selectedChoice && selectedWord.grammar?.summary
+                ? selectedWord.grammar.summary
+                : "";
+
             return (
-            <div
-              style={{
-                background: "rgba(0, 0, 0, 0.35)",
-                borderRadius: "8px",
-                padding: "12px 14px",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "flex-start",
-                gap: "16px",
-                border: "1px solid rgba(255, 255, 255, 0.1)",
-              }}
-            >
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ display: "flex", alignItems: "baseline", gap: "8px", flexWrap: "wrap" }}>
-                  <span style={{ fontSize: "19px", fontWeight: "bold", color: "#ffffff", wordBreak: "break-word" }}>
-                    {surf}
-                  </span>
-                  {surfRead && (
-                    <span style={{ fontSize: "14px", color: "#c9d1d9" }}>
-                      ({surfRead})
+              <div
+                style={{
+                  background: "rgba(0, 0, 0, 0.34)",
+                  borderRadius: "8px",
+                  padding: "8px 12px",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: "12px",
+                  border: "1px solid rgba(255, 255, 255, 0.09)",
+                }}
+              >
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap" }}>
+                    <span style={{ fontSize: "18.5px", fontWeight: 700, color: "#ffffff", overflowWrap: "anywhere" }}>
+                      {hw.surface}
                     </span>
-                  )}
-                  {showDistinctHeadword && (
-                    <span style={{ fontSize: "17px", fontWeight: "bold", color: "#58a6ff", wordBreak: "break-word" }}>
-                      → {headword}
-                      {reading ? `【${reading}】` : ""}
-                    </span>
-                  )}
-                  {!showDistinctHeadword && reading && (
-                    <span style={{ fontSize: "14px", opacity: 0.9 }}>
-                      【{reading}】
-                    </span>
-                  )}
-                  {activePos && activePos !== "unknown" && (
-                    <span
-                      style={{
-                        fontSize: "11px",
-                        background: "rgba(255, 255, 255, 0.12)",
-                        padding: "2px 6px",
-                        borderRadius: "4px",
-                        color: "#c9d1d9",
-                        maxWidth: "100%",
-                        overflowWrap: "anywhere",
-                      }}
-                    >
-                      {activePos}
-                    </span>
-                  )}
-                  {choices.length > 1 && (
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: "4px",
-                        fontSize: "11px",
-                        color: "#79c0ff",
-                        background: "rgba(88, 166, 255, 0.15)",
-                        padding: "1px 6px",
-                        borderRadius: "4px",
-                        border: "1px solid rgba(121, 192, 255, 0.35)",
-                      }}
-                    >
-                      <button
-                        onClick={() => {
-                          setSaveError("");
-                          setSelectedChoiceIdx((safeChoiceIdx - 1 + choices.length) % choices.length);
-                        }}
-                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "0 2px" }}
-                      >
-                        ▲
-                      </button>
-                      Sense {safeChoiceIdx + 1}/{choices.length}
-                      <button
-                        onClick={() => {
-                          setSaveError("");
-                          setSelectedChoiceIdx((safeChoiceIdx + 1) % choices.length);
-                        }}
-                        style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: "0 2px" }}
-                      >
-                        ▼
-                      </button>
-                    </span>
-                  )}
-                </div>
-
-                {selectedChoice && selectedChoice.componentIndex >= 0 && (
-                  <div style={{ fontSize: "12px", opacity: 0.78, marginTop: "2px" }}>
-                    Part: {selectedChoice.word.surface}
-                  </div>
-                )}
-
-                <div
-                  style={{
-                    marginTop: "6px",
-                    fontSize: "14px",
-                    color: "#e6edf3",
-                    lineHeight: 1.45,
-                    whiteSpace: "pre-line",
-                    overflowWrap: "anywhere",
-                    wordBreak: "break-word",
-                  }}
-                >
-                  {selectedChoice ? (
-                    <div>
-                      <span style={{ opacity: 0.65, marginRight: "6px" }}>
-                        {selectedChoice.senseIndex + 1}.
+                    {hw.primaryReading && (
+                      <span style={{ fontSize: "13.5px", color: "#c9d1d9" }}>
+                        ({hw.primaryReading})
                       </span>
-                      <span>{selectedChoice.sense.glosses.join(", ")}</span>
+                    )}
+                    {hw.showArrow && (
+                      <span style={{ fontSize: "16px", fontWeight: 700, color: "#79c0ff", overflowWrap: "anywhere" }}>
+                        → {hw.headword}
+                        {hw.arrowReading ? `(${hw.arrowReading})` : ""}
+                      </span>
+                    )}
+                    {posLabel && (
+                      <span
+                        style={{
+                          fontSize: "10.5px",
+                          background: "rgba(100, 180, 255, 0.14)",
+                          padding: "1px 6px",
+                          borderRadius: "4px",
+                          color: "#9ecbff",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {posLabel}
+                      </span>
+                    )}
+                    {sourceLabels.map((src) => (
+                      <span
+                        key={src}
+                        style={{
+                          fontSize: "10.5px",
+                          color: "#f0c869",
+                          background: "rgba(240, 180, 41, 0.10)",
+                          border: "1px solid rgba(240, 180, 41, 0.35)",
+                          padding: "0 5px",
+                          borderRadius: "4px",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {src}
+                      </span>
+                    ))}
+                    {choices.length > 1 && (
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: "3px",
+                          fontSize: "10.5px",
+                          color: "#79c0ff",
+                          background: "rgba(88, 166, 255, 0.14)",
+                          padding: "1px 5px",
+                          borderRadius: "4px",
+                          border: "1px solid rgba(121, 192, 255, 0.35)",
+                        }}
+                      >
+                        <button
+                          type="button"
+                          aria-label="Previous sense"
+                          onClick={() => {
+                            setSaveError("");
+                            setSelectedChoiceIdx((safeChoiceIdx - 1 + choices.length) % choices.length);
+                          }}
+                          style={{ background: "none", border: "none", outline: "none", color: "inherit", cursor: "pointer", padding: "0 4px" }}
+                        >
+                          ▲
+                        </button>
+                        {safeChoiceIdx + 1}/{choices.length}
+                        <button
+                          type="button"
+                          aria-label="Next sense"
+                          onClick={() => {
+                            setSaveError("");
+                            setSelectedChoiceIdx((safeChoiceIdx + 1) % choices.length);
+                          }}
+                          style={{ background: "none", border: "none", outline: "none", color: "inherit", cursor: "pointer", padding: "0 4px" }}
+                        >
+                          ▼
+                        </button>
+                      </span>
+                    )}
+                  </div>
+
+                  {selectedChoice && selectedChoice.componentIndex >= 0 && (
+                    <div style={{ fontSize: "11.5px", opacity: 0.78, marginTop: "2px" }}>
+                      Part: {selectedChoice.word.surface}
                     </div>
-                  ) : selectedWord.grammar ? (
-                    <div style={{ color: "#d2e5ff" }}>
-                      {selectedWord.grammar.summary || selectedWord.grammar.notes?.[0]}
+                  )}
+
+                  <div
+                    style={{
+                      marginTop: "3px",
+                      fontSize: "13.5px",
+                      color: "#e6edf3",
+                      lineHeight: 1.42,
+                      whiteSpace: "pre-line",
+                      overflowWrap: "anywhere",
+                    }}
+                  >
+                    {selectedChoice ? (
+                      <div>
+                        {choices.length > 1 && (
+                          <span style={{ opacity: 0.65, marginRight: "5px" }}>
+                            {selectedChoice.senseIndex + 1}.
+                          </span>
+                        )}
+                        <span>{selectedChoice.sense.glosses.join(", ")}</span>
+                      </div>
+                    ) : selectedWord.grammar ? (
+                      <div style={{ color: "#d2e5ff" }}>
+                        {selectedWord.grammar.summary || selectedWord.grammar.notes?.[0]}
+                      </div>
+                    ) : (
+                      <span style={{ fontStyle: "italic", opacity: 0.65 }}>
+                        No dictionary entry found
+                      </span>
+                    )}
+                  </div>
+
+                  {grammarCue && (
+                    <div
+                      style={{
+                        marginTop: "2px",
+                        fontSize: "11.5px",
+                        color: "#9ecbff",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {grammarCue}
                     </div>
-                  ) : (
-                    <span style={{ fontStyle: "italic", opacity: 0.65 }}>
-                      No dictionary entry found
-                    </span>
+                  )}
+
+                  {saveError && (
+                    <div
+                      role="alert"
+                      style={{
+                        marginTop: "6px",
+                        fontSize: "12px",
+                        color: "#ff9b9b",
+                        background: "rgba(255, 107, 107, 0.14)",
+                        padding: "4px 8px",
+                        borderRadius: "4px",
+                      }}
+                    >
+                      {saveError}
+                    </div>
                   )}
                 </div>
 
-                {saveError && (
-                  <div
-                    role="alert"
-                    style={{
-                      marginTop: "8px",
-                      fontSize: "12px",
-                      color: "#ff9b9b",
-                      background: "rgba(255, 107, 107, 0.14)",
-                      padding: "4px 8px",
-                      borderRadius: "4px",
-                    }}
-                  >
-                    {saveError}
-                  </div>
-                )}
-              </div>
-
-              <div style={{ display: "flex", flexDirection: "column", gap: "6px", flexShrink: 0 }}>
-                {selectedChoice && (
+                <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
+                  {selectedChoice && (
+                    <button
+                      type="button"
+                      disabled={savingWord || isSaved}
+                      onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
+                      style={{
+                        background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
+                        border: isSaved ? "1px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.18)",
+                        color: "#FFFFFF",
+                        minHeight: "32px",
+                        padding: "6px 12px",
+                        borderRadius: "6px",
+                        outline: "none",
+                        fontSize: "12.5px",
+                        fontWeight: 700,
+                        whiteSpace: "nowrap",
+                        cursor: isSaved ? "default" : "pointer",
+                      }}
+                    >
+                      {isSaved ? "✓ Saved" : savingWord ? "Saving…" : "💾 Save"}
+                    </button>
+                  )}
                   <button
-                    disabled={savingWord || isSaved}
-                    onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
+                    type="button"
+                    onClick={() => shortcutManager.setDetailsOpen(true)}
                     style={{
-                      background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
-                      border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
+                      background: "rgba(255, 255, 255, 0.09)",
+                      border: "1px solid rgba(255, 255, 255, 0.2)",
                       color: "#FFFFFF",
-                      padding: "8px 14px",
+                      minHeight: "32px",
+                      padding: "6px 11px",
                       borderRadius: "6px",
-                      fontSize: "13px",
-                      fontWeight: "bold",
-                      cursor: isSaved ? "default" : "pointer",
+                      outline: "none",
+                      fontSize: "12px",
+                      fontWeight: 600,
+                      whiteSpace: "nowrap",
+                      cursor: "pointer",
                     }}
                   >
-                    {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save"}
+                    🔎 Details
                   </button>
-                )}
-                <button
-                  onClick={() => shortcutManager.setDetailsOpen(true)}
-                  style={{
-                    background: "rgba(255, 255, 255, 0.1)",
-                    border: "1px solid rgba(255, 255, 255, 0.22)",
-                    color: "#FFFFFF",
-                    padding: "6px 12px",
-                    borderRadius: "6px",
-                    fontSize: "12px",
-                    fontWeight: 600,
-                    cursor: "pointer",
-                  }}
-                >
-                  🔎 Details
-                </button>
+                </div>
               </div>
-            </div>
             );
           })()}
 
