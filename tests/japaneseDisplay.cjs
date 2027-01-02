@@ -118,6 +118,22 @@ assert.equal(grouped[1].showReading, true);
 assert.equal(grouped[1].dominantPos, "noun");
 assert.deepEqual(grouped[1].sources, ["pixiv_full"]);
 
+// A compound row labels its own reading, so each component needs a separate label.
+const component = { ...seibutsuChoices[1], componentIndex: 0 };
+assert.equal(jp.formatSenseLabel(component, "せいぶつがく", true), "生物(なまもの)");
+assert.equal(jp.formatSenseLabel(component, "", false), "生物");
+assert.equal(jp.formatSenseLabel(seibutsuChoices[0], "せいぶつ", true), "");
+assert.equal(jp.formatSenseLabel(seibutsuChoices[1], "せいぶつ", true), "生物(なまもの)");
+assert.equal(jp.formatSenseLabel(seibutsuChoices[1], "", false), "");
+const inflected = {
+  componentIndex: 0,
+  word: { surface: "落ちた", reading: "オチタ" },
+  entry: { headword: "落ちる", reading: "おちる" },
+};
+assert.equal(jp.formatSenseLabel(inflected, "", true), "落ちた(おちた) → 落ちる(おちる)");
+assert.equal(jp.formatSenseLabel(inflected, "", false), "落ちた → 落ちる");
+assert.equal(jp.formatSenseLabel({ ...inflected, componentIndex: -1 }, "おちた", true), "→ 落ちる(おちる)");
+
 // 4c. Interactive token contract + particle context snippet
 assert.equal(jp.isInteractiveToken({ word: { surface: "を" }, skipped: true, grammar: { summary: "を — particle", notes: [] } }), true);
 assert.equal(jp.isInteractiveToken({ word: { surface: "。" }, skipped: true }), false);

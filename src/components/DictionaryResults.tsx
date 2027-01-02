@@ -1,6 +1,6 @@
 import { flipOcrHint } from "../utils/ocrHints";
 import { surfaceReading } from "../utils/readings";
-import { useState, useEffect, FC } from "react";
+import { useState, useEffect, useLayoutEffect, FC } from "react";
 import {
   PanelSection,
   PanelSectionRow,
@@ -14,7 +14,7 @@ import { KanjiDetail } from "./KanjiDetail";
 import { GrammarDetail } from "./GrammarDetail";
 import { RubySentence } from "./RubySentence";
 import {
-  formatHeadwordDisplay,
+  formatSenseLabel,
   getParticleContext,
   isInteractiveToken,
   splitPosAndSources,
@@ -58,7 +58,8 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
     call("get_settings").then(setSettings).catch(() => {});
   }, []);
 
-  useEffect(() => {
+  // Reset row state before a click on the new result can reach the panel.
+  useLayoutEffect(() => {
     setSavedKeys(new Set());
     setSaveErrors({});
     setExpandedWord(null);
@@ -456,22 +457,10 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
 
                   {choices.map((choice) => {
                     const key = senseSaveKey(choice, idx);
-                    const chHw = formatHeadwordDisplay(
-                      choice.word,
-                      choice.entry.headword ||
-                        choice.entry.kanji[0] ||
-                        choice.entry.kana[0],
-                      choice.entry.reading || choice.entry.kana[0]
-                    );
+                    const senseLabel = formatSenseLabel(choice, reading, showReadings);
                     const { pos: sensePos, sources: senseSources } = splitPosAndSources(
                       choice.sense.pos?.length ? choice.sense.pos : choice.word.pos
                     );
-                    const showInlineHeadword =
-                      choice.componentIndex >= 0 || chHw.showArrow;
-                    const showHeadwordReading =
-                      showReadings &&
-                      ((chHw.showArrow && chHw.arrowReading) ||
-                        (!chHw.showArrow && chHw.primaryReading && chHw.primaryReading !== reading));
                     const senseErr = saveErrors[key];
 
                     return (
@@ -485,18 +474,11 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
                       >
                         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "6px" }}>
                           <div style={{ minWidth: 0, flex: 1, overflowWrap: "anywhere" }}>
-                            {(showInlineHeadword || showHeadwordReading || (settings?.show_pos !== false && sensePos) || senseSources.length > 0) && (
+                            {(senseLabel || (settings?.show_pos !== false && sensePos) || senseSources.length > 0) && (
                               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: "5px", marginBottom: "2px" }}>
-                                {showInlineHeadword && (
+                                {senseLabel && (
                                   <span style={{ fontWeight: 700, fontSize: "12.5px", color: "#79c0ff" }}>
-                                    {choice.componentIndex >= 0 && <small style={{ color: "#9eb0c0", fontWeight: 400 }}>{choice.word.surface} </small>}
-                                    → {chHw.headword}
-                                    {showReadings && chHw.arrowReading ? `(${chHw.arrowReading})` : ""}
-                                  </span>
-                                )}
-                                {!showInlineHeadword && showHeadwordReading && (
-                                  <span style={{ fontWeight: 600, fontSize: "12px", color: "#bdd1e5" }}>
-                                    {chHw.headword}({chHw.primaryReading})
+                                    {senseLabel}
                                   </span>
                                 )}
                                 {settings?.show_pos !== false && sensePos && (

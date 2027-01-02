@@ -342,6 +342,31 @@ export interface SenseChoiceLike {
   componentIndex: number;
 }
 
+/** The row already labels the whole word. Components need their own reading. */
+export function formatSenseLabel(
+  { word, entry, componentIndex }: Pick<SenseChoiceLike, "word" | "entry" | "componentIndex">,
+  rowReading: string,
+  showReadings: boolean
+): string {
+  const display = formatHeadwordDisplay(
+    word,
+    entry.headword || entry.kanji[0] || entry.kana[0],
+    entry.reading || entry.kana[0]
+  );
+  const component = componentIndex >= 0;
+  const annotate = (text: string, reading: string) =>
+    showReadings && reading ? `${text}(${reading})` : text;
+
+  if (display.showArrow) {
+    const prefix = component ? annotate(display.surface, display.primaryReading) + " " : "";
+    return `${prefix}→ ${annotate(display.headword, display.arrowReading)}`;
+  }
+  if (!component && (!showReadings || !display.primaryReading || display.primaryReading === rowReading)) {
+    return "";
+  }
+  return annotate(display.headword, display.primaryReading);
+}
+
 export interface SenseGroupItem<T extends SenseChoiceLike> {
   choice: T;
   cIdx: number;

@@ -150,6 +150,21 @@ await until(
   },
   "Edit drawer did not contain full Katawa sample text"
 );
+// Use a real manual lookup to exercise alternate readings inside a compound.
+const editor = panel.querySelector('input[type="text"]');
+const setValue = Object.getOwnPropertyDescriptor(frame.HTMLInputElement.prototype, "value").set;
+setValue.call(editor, "生物学");
+editor.dispatchEvent(new frame.Event("input", { bubbles: true }));
+await sleep(0);
+button("Go").click();
+const compoundRow = () => panel.querySelector("#yomi-word-row-0");
+await until(() => compoundRow()?.textContent.includes("生物学"), "Missing compound word row");
+compoundRow().querySelector("button").click();
+await until(() => compoundRow()?.textContent.includes("raw food"), "Missing alternate component sense");
+const compoundText = compoundRow().textContent;
+if (!compoundText.includes("生物(せいぶつ)") || !compoundText.includes("生物(なまもの)") || compoundText.includes("生物 → 生物")) {
+  throw new Error("Incorrect component readings in Read: " + compoundText);
+}
 editDrawerButton().click();
 
 // Verify Vocab tab fits within 300px QAM.
