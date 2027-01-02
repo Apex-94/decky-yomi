@@ -121,15 +121,23 @@ export const OCRPanel: FC<OCRPanelProps> = ({
     <div style={{ display: "flex", flexDirection: "column", gap: "6px", marginBottom: "8px" }}>
       <Focusable
         flow-children="horizontal"
-        style={{ display: "flex", alignItems: "stretch", gap: "4px", width: "100%" }}
+        style={{
+          display: "grid",
+          gridTemplateColumns: "minmax(0, 1fr) max-content 32px 32px",
+          alignItems: "stretch",
+          gap: "4px",
+          width: "100%",
+        }}
       >
         <DialogButton
           disabled={loading || !ocrReady}
           onClick={handleCapture}
           style={{
-            flex: 1,
+            boxSizing: "border-box",
+            width: "100%",
             minWidth: 0,
             minHeight: "32px",
+            margin: 0,
             padding: "6px 8px",
             fontSize: "12px",
             fontWeight: 600,
@@ -149,8 +157,12 @@ export const OCRPanel: FC<OCRPanelProps> = ({
             setShowEditDrawer(false);
           }}
           style={{
-            flexShrink: 0,
+            boxSizing: "border-box",
+            width: "auto",
+            minWidth: 0,
+            maxWidth: "88px",
             minHeight: "32px",
+            margin: 0,
             padding: "6px 7px",
             fontSize: "11px",
             background: showRegionDrawer ? "rgba(102, 192, 244, 0.2)" : undefined,
@@ -163,7 +175,17 @@ export const OCRPanel: FC<OCRPanelProps> = ({
         <DialogButton
           onClick={handlePreview}
           aria-label="Preview capture box"
-          style={{ flexShrink: 0, width: "32px", minHeight: "32px", padding: "6px 0", fontSize: "12px", textAlign: "center" }}
+          style={{
+            boxSizing: "border-box",
+            width: "32px",
+            minWidth: 0,
+            maxWidth: "32px",
+            minHeight: "32px",
+            margin: 0,
+            padding: "6px 0",
+            fontSize: "12px",
+            textAlign: "center",
+          }}
         >
           👁
         </DialogButton>
@@ -174,9 +196,12 @@ export const OCRPanel: FC<OCRPanelProps> = ({
           }}
           aria-label="Edit or enter text"
           style={{
-            flexShrink: 0,
+            boxSizing: "border-box",
             width: "32px",
+            minWidth: 0,
+            maxWidth: "32px",
             minHeight: "32px",
+            margin: 0,
             padding: "6px 0",
             fontSize: "12px",
             textAlign: "center",
@@ -225,7 +250,7 @@ export const OCRPanel: FC<OCRPanelProps> = ({
             <DialogButton
               disabled={!text.trim() || analyzing || loading || !manualLookupReady}
               onClick={() => { void handleManualLookup(); }}
-              style={{ padding: "6px 10px", fontSize: "12px", whiteSpace: "nowrap" }}
+              style={{ boxSizing: "border-box", width: "auto", minWidth: 0, margin: 0, padding: "6px 10px", fontSize: "12px", whiteSpace: "nowrap" }}
             >
               {analyzing ? "…" : "Go"}
             </DialogButton>
