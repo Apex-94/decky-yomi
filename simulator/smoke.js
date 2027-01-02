@@ -123,6 +123,25 @@ await until(
   },
   "Panel did not render okurigana-trimmed ruby for Katawa sample"
 );
+// Regression: clicking a grammar-bearing particle in QAM Read must show its note card.
+await until(() => button("Capture") && !button("Capture").disabled, "Capture did not return to ready state");
+const particleBtn = [...panel.querySelectorAll("button")].find(b => b.textContent.trim() === "が" || b.textContent.trim() === "の");
+if (!particleBtn) throw new Error("Expected clickable particle button in Read sentence strip");
+const particleText = particleBtn.textContent.trim();
+const expectedParticleNote = particleText === "が" ? "subject marker" : "possessive";
+particleBtn.click();
+await until(
+  () => {
+    const text = panel.querySelector('[data-particle-card="true"]')?.textContent || "";
+    return text.includes("particle") && text.includes(expectedParticleNote);
+  },
+  () => {
+    const card = panel.querySelector('[data-particle-card="true"]');
+    return `Clicking particle "${particleText}" did not display its grammar explanation (card=${card ? JSON.stringify(card.textContent) : "null"})`;
+  }
+);
+panel.querySelector('button[aria-label="Close particle note"]')?.click();
+await until(() => !panel.querySelector('[data-particle-card="true"]'), "Particle card did not close");
 editDrawerButton().click();
 await until(
   () => {
@@ -193,8 +212,18 @@ await until(() => dialogText().includes("Back"), "Details did not open");
 if (dialogText().includes("PARTICLES IN SENTENCE") || dialogText().includes("Particles in Sentence")) {
   throw new Error("Unexpected Particles section in Details");
 }
-await tap("KeyB");
-await until(() => dialogText().includes("風") && !dialogText().includes("Back"), "Back skipped the word view");
+// Regression: a fast B tap (<80ms poll interval) inside Details must return to the
+// word view without also dismissing the entire overlay on delayed hidraw polls.
+frame.dispatchEvent(new frame.KeyboardEvent("keydown", { code: "KeyB" }));
+await sleep(20);
+frame.dispatchEvent(new frame.KeyboardEvent("keyup", { code: "KeyB" }));
+await sleep(360);
+if (!deck.querySelector("dialog")) {
+  throw new Error("Fast B tap inside Details dismissed the entire overlay");
+}
+if (!dialogBaseText().includes("風") || dialogText().includes("Back")) {
+  throw new Error("Fast B tap did not return cleanly to word view");
+}
 if (dialogText().includes("【") || dialogText().includes("】")) {
   throw new Error(`Unexpected duplicate bracketed reading in overlay: ${dialogText()}`);
 }

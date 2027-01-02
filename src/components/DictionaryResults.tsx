@@ -12,13 +12,14 @@ import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { KanjiDetail } from "./KanjiDetail";
 import { GrammarDetail } from "./GrammarDetail";
+import { RubySentence } from "./RubySentence";
 import {
-  compactPos,
   formatHeadwordDisplay,
-  groupSentenceTokens,
-  rubySegments,
+  getParticleContext,
+  isInteractiveToken,
+  splitPosAndSources,
 } from "../utils/japaneseDisplay";
-import type { AnalysisResult, EngineStatus, OcrHint, Settings, WordResult } from "../utils/types";
+import type { AnalysisResult, EngineStatus, OcrHint, Settings } from "../utils/types";
 
 import {
   senseChoices,
@@ -37,143 +38,6 @@ interface DictionaryResultsProps {
   onOpenSetup?: () => void;
   engineStatus?: EngineStatus | null;
 }
-
-const renderRubySegments = (
-  surface: string,
-  reading: string,
-  rtStyle: React.CSSProperties
-) => {
-  const segments = rubySegments(surface, reading);
-  return segments.map((seg, i) =>
-    seg.rt ? (
-      <ruby key={i} style={{ rubyAlign: "center" }}>
-        {seg.text}
-        <rt style={rtStyle}>{seg.rt}</rt>
-      </ruby>
-    ) : (
-      <span key={i}>{seg.text}</span>
-    )
-  );
-};
-
-const RubySentence: FC<{
-  rawText: string;
-  words: WordResult[];
-  showReadings: boolean;
-  selectedIdx: number | null;
-  onSelectWord: (idx: number) => void;
-  fontSize?: number;
-}> = ({ rawText, words, showReadings, selectedIdx, onSelectWord, fontSize = 16 }) => {
-  if (!words.length) {
-    return (
-      <div style={{ fontSize: `${fontSize}px`, lineHeight: 1.65, lineBreak: "strict", overflowWrap: "anywhere" }}>
-        {rawText}
-      </div>
-    );
-  }
-
-  const { groups, trailingText } = groupSentenceTokens(rawText, words);
-  const rtStyle: React.CSSProperties = {
-    fontSize: "10px",
-    fontWeight: 500,
-    lineHeight: 1.15,
-    color: "#bdd1e5",
-  };
-
-  return (
-    <div
-      style={{
-        fontSize: `${fontSize}px`,
-        lineHeight: showReadings ? 2.0 : 1.65,
-        lineBreak: "strict",
-        wordBreak: "normal",
-        overflowWrap: "break-word",
-      }}
-    >
-      {groups.map((group, gIdx) => {
-        const content = group.items.map(({ idx, wordResult: w, gap, joinPrev, joinNext }) => {
-          if (w.skipped && !w.grammar) {
-            return (
-              <span key={idx} style={{ color: "rgba(237, 242, 246, 0.76)" }}>
-                {gap}
-                {w.word.surface}
-              </span>
-            );
-          }
-
-          const isSelected = selectedIdx === idx;
-          const hasEntry = Boolean(w.lookup?.entries?.length);
-          const reading = showReadings && !w.skipped ? surfaceReading(w.word) : "";
-          const isJoined = joinPrev || joinNext;
-          const radius =
-            joinPrev && joinNext
-              ? "0"
-              : joinPrev
-              ? "0 3px 3px 0"
-              : joinNext
-              ? "3px 0 0 3px"
-              : "3px";
-
-          return (
-            <span key={idx}>
-              {gap}
-              <button
-                type="button"
-                onClick={() => onSelectWord(idx)}
-                style={{
-                  display: "inline-block",
-                  verticalAlign: "baseline",
-                  appearance: "none",
-                  WebkitAppearance: "none",
-                  background: isSelected ? "rgba(26, 159, 255, 0.28)" : "transparent",
-                  border: "none",
-                  borderWidth: 0,
-                  borderStyle: "none",
-                  borderBottom: isSelected
-                    ? "1px solid transparent"
-                    : w.skipped && w.grammar
-                    ? "1px dotted rgba(210, 229, 255, 0.42)"
-                    : hasEntry
-                    ? "1px dotted rgba(158, 176, 192, 0.42)"
-                    : "1px solid transparent",
-                  borderRadius: radius,
-                  padding: isJoined ? "1px 0" : "1px 2px",
-                  margin: 0,
-                  outline: "none",
-                  boxShadow: isSelected ? "inset 0 -2px 0 #66c0f4" : "none",
-                  fontSize: "inherit",
-                  lineHeight: 1.25,
-                  fontFamily: "inherit",
-                  fontWeight: 500,
-                  color: isSelected ? "#ffffff" : hasEntry ? "#edf2f6" : "#a8b6c4",
-                  cursor: "pointer",
-                }}
-              >
-                {reading
-                  ? renderRubySegments(w.word.surface, reading, {
-                      ...rtStyle,
-                      color: isSelected ? "#d6ecff" : rtStyle.color,
-                    })
-                  : w.word.surface}
-              </button>
-            </span>
-          );
-        });
-
-        return group.nowrap ? (
-          <span key={gIdx} style={{ whiteSpace: "nowrap" }}>
-            {content}
-          </span>
-        ) : (
-          <span key={gIdx}>{content}</span>
-        );
-      })}
-      {trailingText && (
-        <span style={{ color: "rgba(237, 242, 246, 0.76)" }}>{trailingText}</span>
-      )}
-    </div>
-  );
-};
 
 export const DictionaryResults: FC<DictionaryResultsProps> = ({
   result,
@@ -372,6 +236,16 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
     .filter(({ wordResult }) => !wordResult.skipped);
   const visibleCount = visibleEntries.length;
   const showReadings = settings?.show_readings !== false;
+  const selectedParticle =
+    expandedWord !== null &&
+    result.words?.[expandedWord]?.skipped &&
+    result.words[expandedWord]?.grammar &&
+    isInteractiveToken(result.words[expandedWord])
+      ? { wordResult: result.words[expandedWord], idx: expandedWord }
+      : null;
+  const selectedParticleCtx = selectedParticle
+    ? getParticleContext(result.words || [], selectedParticle.idx)
+    : null;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "6px", minWidth: 0 }}>
@@ -395,13 +269,85 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
             showReadings={showReadings}
             selectedIdx={expandedWord}
             onSelectWord={(idx) => {
+              const target = result.words?.[idx];
+              if (target?.skipped && target.grammar) {
+                setExpandedWord(expandedWord === idx ? null : idx);
+                return;
+              }
               setExpandedWord(idx);
               const row = document.getElementById(`yomi-word-row-${idx}`);
               row?.scrollIntoView({ block: "nearest", behavior: "smooth" });
             }}
             fontSize={16}
+            rtFontSize={10}
+            rtColor="#bdd1e5"
           />
           {renderSoftHints()}
+        </div>
+      )}
+
+      {selectedParticle && (
+        <div
+          data-particle-card="true"
+          style={{
+            padding: "7px 8px",
+            background: "rgba(10, 15, 22, 0.65)",
+            borderRadius: "6px",
+            border: "1px solid rgba(102, 192, 244, 0.28)",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "6px", marginBottom: "4px" }}>
+            <div style={{ display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap", minWidth: 0 }}>
+              <span style={{ fontSize: "14px", fontWeight: 700, color: "#79c0ff" }}>
+                {selectedParticle.wordResult.word.surface}
+              </span>
+              {selectedParticle.wordResult.grammar?.summary?.includes("particle") && (
+                <span
+                  style={{
+                    fontSize: "10px",
+                    color: "#79c0ff",
+                    background: "rgba(88, 166, 255, 0.14)",
+                    border: "1px solid rgba(88, 166, 255, 0.28)",
+                    borderRadius: "3px",
+                    padding: "0 4px",
+                  }}
+                >
+                  particle
+                </span>
+              )}
+              {selectedParticleCtx && (
+                <span style={{ fontSize: "11px", color: "#9eb0c0" }}>
+                  {selectedParticleCtx.leadingEllipsis ? "…" : ""}
+                  {selectedParticleCtx.prev}
+                  <strong style={{ color: "#ffffff", margin: "0 2px" }}>{selectedParticleCtx.surface}</strong>
+                  {selectedParticleCtx.next}
+                  {selectedParticleCtx.trailingEllipsis ? "…" : ""}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              aria-label="Close particle note"
+              onClick={() => setExpandedWord(null)}
+              style={{
+                background: "transparent",
+                border: 0,
+                color: "#9eb0c0",
+                cursor: "pointer",
+                padding: "0 4px",
+                fontSize: "12px",
+                flexShrink: 0,
+              }}
+            >
+              ✕
+            </button>
+          </div>
+          <GrammarDetail
+            wordResult={selectedParticle.wordResult}
+            sentence={result.raw_text || ""}
+            variant="panel"
+            hideRedundantSummary
+          />
         </div>
       )}
 
@@ -517,7 +463,7 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
                         choice.entry.kana[0],
                       choice.entry.reading || choice.entry.kana[0]
                     );
-                    const sensePos = compactPos(
+                    const { pos: sensePos, sources: senseSources } = splitPosAndSources(
                       choice.sense.pos?.length ? choice.sense.pos : choice.word.pos
                     );
                     const showInlineHeadword =
@@ -539,7 +485,7 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
                       >
                         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "6px" }}>
                           <div style={{ minWidth: 0, flex: 1, overflowWrap: "anywhere" }}>
-                            {(showInlineHeadword || showHeadwordReading || (settings?.show_pos !== false && sensePos)) && (
+                            {(showInlineHeadword || showHeadwordReading || (settings?.show_pos !== false && sensePos) || senseSources.length > 0) && (
                               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: "5px", marginBottom: "2px" }}>
                                 {showInlineHeadword && (
                                   <span style={{ fontWeight: 700, fontSize: "12.5px", color: "#79c0ff" }}>
@@ -566,6 +512,21 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
                                     {sensePos}
                                   </span>
                                 )}
+                                {senseSources.map((src) => (
+                                  <span
+                                    key={src}
+                                    style={{
+                                      fontSize: "10px",
+                                      color: "#f0c869",
+                                      background: "rgba(240, 180, 41, 0.10)",
+                                      border: "1px solid rgba(240, 180, 41, 0.35)",
+                                      padding: "0 5px",
+                                      borderRadius: "3px",
+                                    }}
+                                  >
+                                    {src}
+                                  </span>
+                                ))}
                               </div>
                             )}
                             <div style={{ lineHeight: 1.4, color: "#e6edf3" }}>
