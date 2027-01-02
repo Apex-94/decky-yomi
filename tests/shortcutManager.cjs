@@ -153,7 +153,28 @@ async function main() {
   assert.equal(sm.getState().visible, true, "Closing Details via ModalRoot must not let stale pendingBRelease dismiss overlay");
   actions.splice(0);
 
+  // Regression: fast B tap (<80ms) while Details is open closes Details via ModalRoot
+  // before pollButtons() samples the tap. The delayed poll seeing ["B"] then [] must
+  // not dismiss the entire overlay.
+  sm.ignoreCancelUntil = 0;
+  pressed = ["X"];
+  await sm.pollButtons();
+  pressed = [];
+  await sm.pollButtons();
+  assert.equal(sm.getState().detailsOpen, true);
+  sm.ignoreCancelUntil = 0;
+  await sm.requestDismissAfterRelease(); // fast B up closes Details before poll sees B
+  assert.equal(sm.getState().detailsOpen, false);
+  assert.equal(sm.getState().visible, true);
+  pressed = ["B"];
+  await sm.pollButtons(); // delayed poll receives the already-consumed B tap
+  pressed = [];
+  await sm.pollButtons(); // subsequent empty poll must NOT dismiss the overlay
+  assert.equal(sm.getState().visible, true, "Fast B tap already consumed by ModalRoot must not dismiss overlay on delayed poll");
+  actions.splice(0);
+
   // B press-down on main overlay stays open while B is held, then dismisses on release
+  sm.ignoreCancelUntil = 0; // simulate >300ms since closing Details
   pressed = ["B"];
   await sm.pollButtons();
   assert.equal(sm.getState().visible, true);

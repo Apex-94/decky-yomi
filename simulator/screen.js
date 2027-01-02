@@ -223,6 +223,11 @@ function routeButton(source, button, down) {
     if (!held.has(source)) return;
     held.delete(source);
     if (owner() === "Overlay") {
+      // If ModalRoot consumes a fast B tap before the 80 ms hidraw poll samples it,
+      // drop the unconsumed tap so a delayed poll cannot treat it as a second press.
+      if (button === "B" && !Array.from(held.values()).includes("B")) {
+        taps.delete("B");
+      }
       loader.dispatchModalButton(button, false);
     }
     return;

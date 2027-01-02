@@ -485,7 +485,7 @@ class ShortcutManager {
       if (!previous.has(b)) newlyPressed.add(b);
     });
 
-    if (newlyPressed.has("B")) {
+    if (newlyPressed.has("B") && !this.shouldIgnoreModalCancel()) {
       this.pendingBRelease = true;
       return;
     }
