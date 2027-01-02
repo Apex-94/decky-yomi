@@ -281,17 +281,17 @@ const OverlayResultsCard: FC = () => {
       onKeyDownCapture={() => shortcutManager.resetAutoDismiss()}
       onFocusCapture={() => shortcutManager.resetAutoDismiss()}
       style={{
-        width: "min(880px, 92vw)",
-        maxWidth: "92vw",
+        width: "min(960px, 94vw)",
+        maxWidth: "94vw",
         maxHeight: "82vh",
         overflowY: "auto",
         backgroundColor: "rgba(16, 20, 28, 0.96)",
         color: "#FFFFFF",
-        borderRadius: "14px",
-        border: "1px solid rgba(255, 255, 255, 0.18)",
-        boxShadow: "0 16px 40px rgba(0, 0, 0, 0.85)",
+        borderRadius: "10px",
+        border: "1px solid rgba(255, 255, 255, 0.16)",
+        boxShadow: "0 14px 36px rgba(0, 0, 0, 0.82)",
         backdropFilter: "blur(14px)",
-        padding: "16px 20px",
+        padding: "10px 14px",
         fontFamily: "'Segoe UI', 'Noto Sans CJK JP', sans-serif",
         boxSizing: "border-box",
       }}
@@ -461,10 +461,10 @@ const OverlayResultsCard: FC = () => {
               display: "flex",
               justifyContent: "space-between",
               alignItems: "flex-start",
-              gap: "12px",
+              gap: "8px",
               borderBottom: "1px solid rgba(255, 255, 255, 0.12)",
-              paddingBottom: "10px",
-              marginBottom: "12px",
+              paddingBottom: "6px",
+              marginBottom: "8px",
             }}
           >
             <div style={{ flex: 1, minWidth: 0 }}>
@@ -510,16 +510,17 @@ const OverlayResultsCard: FC = () => {
                 </div>
               )}
             </div>
-            <div style={{ display: "flex", gap: "8px", flexShrink: 0 }}>
-              {state.detailsOpen ? (
+            {state.detailsOpen && (
+              <div style={{ display: "flex", gap: "8px", flexShrink: 0 }}>
                 <button
                   onClick={() => shortcutManager.closeDetails()}
                   style={{
                     background: "rgba(88, 166, 255, 0.2)",
                     border: "1px solid rgba(88, 166, 255, 0.55)",
                     color: "#ffffff",
-                    padding: "5px 12px",
+                    padding: "4px 10px",
                     borderRadius: "6px",
+                    outline: "none",
                     cursor: "pointer",
                     fontSize: "12px",
                     fontWeight: "bold",
@@ -527,41 +528,8 @@ const OverlayResultsCard: FC = () => {
                 >
                   ◀ Back
                 </button>
-              ) : (
-                <>
-                  <button
-                    onClick={() => shortcutManager.triggerCapture()}
-                    style={{
-                      background: "rgba(88, 166, 255, 0.18)",
-                      border: "1px solid rgba(88, 166, 255, 0.45)",
-                      color: "#79c0ff",
-                      padding: "4px 10px",
-                      borderRadius: "6px",
-                      cursor: "pointer",
-                      fontSize: "12px",
-                      fontWeight: "bold",
-                    }}
-                  >
-                    🔄 Re-read
-                  </button>
-                  <button
-                    onClick={() => shortcutManager.dismiss()}
-                    style={{
-                      background: "rgba(255, 255, 255, 0.12)",
-                      border: "none",
-                      color: "#FFFFFF",
-                      padding: "4px 10px",
-                      borderRadius: "6px",
-                      cursor: "pointer",
-                      fontSize: "12px",
-                      fontWeight: "bold",
-                    }}
-                  >
-                    ✕ Close
-                  </button>
-                </>
-              )}
-            </div>
+              </div>
+            )}
           </div>
 
           {!state.detailsOpen && selectedWord && (() => {
@@ -970,32 +938,72 @@ const OverlayResultsCard: FC = () => {
 
           <div
             style={{
-              marginTop: "10px",
-              paddingTop: "8px",
+              marginTop: "6px",
+              paddingTop: "5px",
               borderTop: "1px solid rgba(255, 255, 255, 0.08)",
               display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
               flexWrap: "wrap",
-              gap: "12px",
-              fontSize: "11px",
-              color: "rgba(255, 255, 255, 0.7)",
+              gap: "8px 12px",
+              fontSize: "10.5px",
+              color: "rgba(255, 255, 255, 0.65)",
             }}
           >
-            {state.detailsOpen ? (
-              <>
-                <span>▲▼ Sense</span>
-                <span>Ⓐ Save</span>
-                <span>Ⓧ / Ⓑ Back</span>
-              </>
-            ) : (
-              <>
-                <span>◀▶ Word</span>
-                <span>L1/R1 Defined</span>
-                <span>▲▼ Sense</span>
-                <span>Ⓐ Save</span>
-                <span>Ⓧ Details</span>
-                <span>Ⓨ Re-read</span>
-                <span>Ⓑ Close</span>
-              </>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "10px" }}>
+              {state.detailsOpen ? (
+                <>
+                  {choices.length > 1 && <span>▲▼ Sense</span>}
+                  {Boolean(selectedChoice) && <span>Ⓐ Save</span>}
+                  <span>Ⓧ / Ⓑ Back</span>
+                </>
+              ) : (
+                <>
+                  <span>◀▶ Word</span>
+                  <span>L1/R1 Defined</span>
+                  <span>▲▼ Sense</span>
+                  <span>Ⓐ Save</span>
+                  <span>Ⓧ Details</span>
+                </>
+              )}
+            </div>
+            {!state.detailsOpen && (
+              <div style={{ display: "flex", gap: "6px", flexShrink: 0 }}>
+                <button
+                  type="button"
+                  onClick={() => shortcutManager.triggerCapture()}
+                  style={{
+                    background: "rgba(88, 166, 255, 0.18)",
+                    border: "1px solid rgba(121, 192, 255, 0.48)",
+                    color: "#a8d4ff",
+                    padding: "2px 8px",
+                    borderRadius: "4px",
+                    outline: "none",
+                    cursor: "pointer",
+                    fontSize: "11px",
+                    fontWeight: 600,
+                  }}
+                >
+                  ↻ Ⓨ Re-read
+                </button>
+                <button
+                  type="button"
+                  onClick={() => shortcutManager.dismiss()}
+                  style={{
+                    background: "rgba(255, 255, 255, 0.08)",
+                    border: "1px solid rgba(255, 255, 255, 0.14)",
+                    color: "#e6edf3",
+                    padding: "2px 8px",
+                    borderRadius: "4px",
+                    outline: "none",
+                    cursor: "pointer",
+                    fontSize: "11px",
+                    fontWeight: 600,
+                  }}
+                >
+                  ✕ Ⓑ Close
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -1116,97 +1124,66 @@ export const InGameOverlay: FC = () => {
             pointerEvents: "none",
           }}
         >
-          {/* Dimmed outer masks */}
-          <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: `${preview.y}%`, background: "rgba(0, 0, 0, 0.42)" }} />
-          <div style={{ position: "absolute", top: `${preview.y + preview.h}%`, left: 0, right: 0, bottom: 0, background: "rgba(0, 0, 0, 0.42)" }} />
-          <div style={{ position: "absolute", top: `${preview.y}%`, left: 0, width: `${preview.x}%`, height: `${preview.h}%`, background: "rgba(0, 0, 0, 0.42)" }} />
-          <div style={{ position: "absolute", top: `${preview.y}%`, left: `${preview.x + preview.w}%`, right: 0, height: `${preview.h}%`, background: "rgba(0, 0, 0, 0.42)" }} />
-
-          {/* Active capture box with dashed border, corner brackets & alignment helper lines */}
           <div
             style={{
-              position: "absolute",
-              left: `${preview.x}%`,
-              top: `${preview.y}%`,
-              width: `${preview.w}%`,
-              height: `${preview.h}%`,
-              border: "2px dashed #58a6ff",
-              boxShadow: "0 0 0 1px rgba(0, 0, 0, 0.7), inset 0 0 18px rgba(88, 166, 255, 0.14)",
+              position: "fixed",
+              left: `${preview.x}vw`,
+              top: `${preview.y}vh`,
+              width: `${preview.w}vw`,
+              height: `${preview.h}vh`,
+              border: "3px solid #66c0f4",
+              boxShadow: "0 0 0 9999px rgba(0, 0, 0, 0.32), inset 0 0 18px rgba(102, 192, 244, 0.35)",
+              borderRadius: "6px",
               boxSizing: "border-box",
             }}
           >
-            {/* Corner brackets */}
-            <div style={{ position: "absolute", top: -2, left: -2, width: 16, height: 16, borderTop: "3px solid #79c0ff", borderLeft: "3px solid #79c0ff" }} />
-            <div style={{ position: "absolute", top: -2, right: -2, width: 16, height: 16, borderTop: "3px solid #79c0ff", borderRight: "3px solid #79c0ff" }} />
-            <div style={{ position: "absolute", bottom: -2, left: -2, width: 16, height: 16, borderBottom: "3px solid #79c0ff", borderLeft: "3px solid #79c0ff" }} />
-            <div style={{ position: "absolute", bottom: -2, right: -2, width: 16, height: 16, borderBottom: "3px solid #79c0ff", borderRight: "3px solid #79c0ff" }} />
-
-            {/* Horizontal alignment helper lines (thirds + center baseline) */}
-            <div style={{ position: "absolute", left: 0, right: 0, top: "33.3%", borderTop: "1px dashed rgba(121, 192, 255, 0.45)" }} />
-            <div style={{ position: "absolute", left: 0, right: 0, top: "50%", borderTop: "1px solid rgba(255, 215, 0, 0.55)" }} />
-            <div style={{ position: "absolute", left: 0, right: 0, top: "66.6%", borderTop: "1px dashed rgba(121, 192, 255, 0.45)" }} />
-
-            {/* Vertical alignment helper lines (thirds + center) */}
-            <div style={{ position: "absolute", top: 0, bottom: 0, left: "33.3%", borderLeft: "1px dashed rgba(121, 192, 255, 0.35)" }} />
-            <div style={{ position: "absolute", top: 0, bottom: 0, left: "50%", borderLeft: "1px solid rgba(255, 215, 0, 0.45)" }} />
-            <div style={{ position: "absolute", top: 0, bottom: 0, left: "66.6%", borderLeft: "1px dashed rgba(121, 192, 255, 0.35)" }} />
-
-            {/* Coordinate label badge */}
             <div
               style={{
                 position: "absolute",
-                top: preview.y > 6 ? "-26px" : "6px",
-                left: "6px",
-                background: "rgba(16, 20, 28, 0.92)",
-                color: "#79c0ff",
-                border: "1px solid rgba(88, 166, 255, 0.6)",
-                borderRadius: "6px",
-                padding: "2px 8px",
+                top: preview.y > 10 ? "-28px" : "8px",
+                left: "8px",
+                background: "rgba(15, 22, 32, 0.92)",
+                color: "#66c0f4",
+                padding: "3px 10px",
+                borderRadius: "4px",
                 fontSize: "12px",
-                fontWeight: 600,
+                fontWeight: "bold",
                 whiteSpace: "nowrap",
               }}
             >
-              📐 OCR Box: X {preview.x}% · Y {preview.y}% · {preview.w}% × {preview.h}%
+              OCR Capture Box ({preview.w}%×{preview.h}%)
             </div>
           </div>
         </div>
       )}
 
+      {/* Holding indicator badge */}
       <div
         id="decky-yomi-overlay-container"
         style={{
           position: "fixed",
-          bottom: "36px",
-          left: "50%",
-          transform: "translateX(-50%)",
-          zIndex: 899999,
+          inset: 0,
+          zIndex: 900000,
           pointerEvents: "none",
-          opacity: state.holding && !state.visible ? 1 : 0,
-          transition: "opacity 0.15s ease",
-          boxSizing: "border-box",
         }}
       >
-        {/* Hold feedback badge */}
-        {state.holding && !state.visible && (
+        {!state.visible && state.holding && (
           <div
             style={{
-              background: "rgba(16, 20, 28, 0.95)",
+              position: "fixed",
+              bottom: "24px",
+              left: "50%",
+              transform: "translateX(-50%)",
+              background: "rgba(16, 20, 28, 0.92)",
               color: "#FFFFFF",
-              borderRadius: "24px",
-              padding: "10px 22px",
-              display: "flex",
-              alignItems: "center",
-              gap: "12px",
-              border: "1px solid rgba(88, 166, 255, 0.4)",
-              boxShadow: "0 10px 30px rgba(0, 0, 0, 0.8)",
-              fontSize: "14px",
-              fontWeight: 600,
-              letterSpacing: "0.2px",
+              padding: "8px 16px",
+              borderRadius: "999px",
+              border: "1px solid rgba(102, 192, 244, 0.55)",
+              fontSize: "13px",
+              fontWeight: "bold",
             }}
           >
-            <span style={{ fontSize: "16px" }}>📖</span>
-            <span>Holding <strong>{state.triggerButton || "L4"}</strong> to read dialogue...</span>
+            Holding {state.triggerButton}...
           </div>
         )}
       </div>
