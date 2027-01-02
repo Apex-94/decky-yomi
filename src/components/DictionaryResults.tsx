@@ -5,13 +5,20 @@ import {
   PanelSection,
   PanelSectionRow,
   ButtonItem,
+  DialogButton,
   Focusable,
 } from "@decky/ui";
 import { call } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { KanjiDetail } from "./KanjiDetail";
 import { GrammarDetail } from "./GrammarDetail";
-import type { AnalysisResult, EngineStatus, OcrHint, Settings } from "../utils/types";
+import {
+  compactPos,
+  formatHeadwordDisplay,
+  groupSentenceTokens,
+  rubySegments,
+} from "../utils/japaneseDisplay";
+import type { AnalysisResult, EngineStatus, OcrHint, Settings, WordResult } from "../utils/types";
 
 import {
   senseChoices,
@@ -30,6 +37,143 @@ interface DictionaryResultsProps {
   onOpenSetup?: () => void;
   engineStatus?: EngineStatus | null;
 }
+
+const renderRubySegments = (
+  surface: string,
+  reading: string,
+  rtStyle: React.CSSProperties
+) => {
+  const segments = rubySegments(surface, reading);
+  return segments.map((seg, i) =>
+    seg.rt ? (
+      <ruby key={i} style={{ rubyAlign: "center" }}>
+        {seg.text}
+        <rt style={rtStyle}>{seg.rt}</rt>
+      </ruby>
+    ) : (
+      <span key={i}>{seg.text}</span>
+    )
+  );
+};
+
+const RubySentence: FC<{
+  rawText: string;
+  words: WordResult[];
+  showReadings: boolean;
+  selectedIdx: number | null;
+  onSelectWord: (idx: number) => void;
+  fontSize?: number;
+}> = ({ rawText, words, showReadings, selectedIdx, onSelectWord, fontSize = 16 }) => {
+  if (!words.length) {
+    return (
+      <div style={{ fontSize: `${fontSize}px`, lineHeight: 1.65, lineBreak: "strict", overflowWrap: "anywhere" }}>
+        {rawText}
+      </div>
+    );
+  }
+
+  const { groups, trailingText } = groupSentenceTokens(rawText, words);
+  const rtStyle: React.CSSProperties = {
+    fontSize: "10px",
+    fontWeight: 500,
+    lineHeight: 1.15,
+    color: "#bdd1e5",
+  };
+
+  return (
+    <div
+      style={{
+        fontSize: `${fontSize}px`,
+        lineHeight: showReadings ? 2.0 : 1.65,
+        lineBreak: "strict",
+        wordBreak: "normal",
+        overflowWrap: "break-word",
+      }}
+    >
+      {groups.map((group, gIdx) => {
+        const content = group.items.map(({ idx, wordResult: w, gap, joinPrev, joinNext }) => {
+          if (w.skipped && !w.grammar) {
+            return (
+              <span key={idx} style={{ color: "rgba(237, 242, 246, 0.76)" }}>
+                {gap}
+                {w.word.surface}
+              </span>
+            );
+          }
+
+          const isSelected = selectedIdx === idx;
+          const hasEntry = Boolean(w.lookup?.entries?.length);
+          const reading = showReadings && !w.skipped ? surfaceReading(w.word) : "";
+          const isJoined = joinPrev || joinNext;
+          const radius =
+            joinPrev && joinNext
+              ? "0"
+              : joinPrev
+              ? "0 3px 3px 0"
+              : joinNext
+              ? "3px 0 0 3px"
+              : "3px";
+
+          return (
+            <span key={idx}>
+              {gap}
+              <button
+                type="button"
+                onClick={() => onSelectWord(idx)}
+                style={{
+                  display: "inline-block",
+                  verticalAlign: "baseline",
+                  appearance: "none",
+                  WebkitAppearance: "none",
+                  background: isSelected ? "rgba(26, 159, 255, 0.28)" : "transparent",
+                  border: "none",
+                  borderWidth: 0,
+                  borderStyle: "none",
+                  borderBottom: isSelected
+                    ? "1px solid transparent"
+                    : w.skipped && w.grammar
+                    ? "1px dotted rgba(210, 229, 255, 0.42)"
+                    : hasEntry
+                    ? "1px dotted rgba(158, 176, 192, 0.42)"
+                    : "1px solid transparent",
+                  borderRadius: radius,
+                  padding: isJoined ? "1px 0" : "1px 2px",
+                  margin: 0,
+                  outline: "none",
+                  boxShadow: isSelected ? "inset 0 -2px 0 #66c0f4" : "none",
+                  fontSize: "inherit",
+                  lineHeight: 1.25,
+                  fontFamily: "inherit",
+                  fontWeight: 500,
+                  color: isSelected ? "#ffffff" : hasEntry ? "#edf2f6" : "#a8b6c4",
+                  cursor: "pointer",
+                }}
+              >
+                {reading
+                  ? renderRubySegments(w.word.surface, reading, {
+                      ...rtStyle,
+                      color: isSelected ? "#d6ecff" : rtStyle.color,
+                    })
+                  : w.word.surface}
+              </button>
+            </span>
+          );
+        });
+
+        return group.nowrap ? (
+          <span key={gIdx} style={{ whiteSpace: "nowrap" }}>
+            {content}
+          </span>
+        ) : (
+          <span key={gIdx}>{content}</span>
+        );
+      })}
+      {trailingText && (
+        <span style={{ color: "rgba(237, 242, 246, 0.76)" }}>{trailingText}</span>
+      )}
+    </div>
+  );
+};
 
 export const DictionaryResults: FC<DictionaryResultsProps> = ({
   result,
@@ -56,27 +200,22 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
     setExpandedWord(null);
   }, [result]);
 
-  // ── Empty state ──
   if (!result) {
     return (
-      <PanelSection title="📖 Results">
-        <PanelSectionRow>
-          <div
-            style={{
-              opacity: 0.55,
-              textAlign: "center",
-              padding: "16px 8px",
-              fontSize: "12px",
-            }}
-          >
-            Capture a dialogue box or edit text above to look up words.
-          </div>
-        </PanelSectionRow>
-      </PanelSection>
+      <div
+        style={{
+          opacity: 0.6,
+          textAlign: "center",
+          padding: "18px 8px",
+          fontSize: "12px",
+          borderTop: "1px solid rgba(255,255,255,0.08)",
+        }}
+      >
+        Capture dialogue or enter Japanese text to read.
+      </div>
     );
   }
 
-  // ── Error state ──
   if (result.error) {
     const failureKind = classifyAnalysisError(result.error, engineStatus);
     return (
@@ -131,7 +270,6 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
     );
   }
 
-  // ── Save sense / unknown word handlers ──
   const handleSaveSense = async (choice: SenseChoice, key: string) => {
     setSavingKey(key);
     setSaveErrors((prev) => {
@@ -171,261 +309,317 @@ export const DictionaryResults: FC<DictionaryResultsProps> = ({
     }
   };
 
-  const visibleCount = result.words?.filter((w) => !w.skipped).length ?? 0;
-
-  return (
-    <PanelSection title={`📖 Words (${visibleCount})`}>
-      {result.raw_text && (
-        <PanelSectionRow>
-          <div
+  const renderSoftHints = () => {
+    if (!(result.soft_hints?.length ?? 0) || !onResultUpdate) return null;
+    return (
+      <div style={{ display: "flex", gap: "4px", flexWrap: "wrap", marginTop: "4px" }}>
+        {result.soft_hints!.map((hint: OcrHint, hIdx: number) => (
+          <button
+            key={hIdx}
+            type="button"
+            onClick={async () => {
+              try {
+                const updated = await flipOcrHint(result, hint);
+                if (updated) onResultUpdate(updated);
+              } catch {
+                // Keep existing results on transient error
+              }
+            }}
             style={{
-              fontSize: "13px",
-              lineHeight: "1.5",
-              padding: "6px 10px",
-              background: "rgba(255, 255, 255, 0.05)",
-              borderRadius: "6px",
-              wordBreak: "break-word",
-              overflowWrap: "anywhere",
+              fontSize: "10px",
+              background: "rgba(240, 180, 41, 0.16)",
+              border: "1px dotted #f0b429",
+              color: "#f0b429",
+              borderRadius: "4px",
+              padding: "1px 6px",
+              cursor: "pointer",
             }}
           >
-            {result.ocr_speaker && <div style={{ opacity: 0.75 }}>Possible speaker · {result.ocr_speaker}</div>}
-            {result.raw_text}
-            {(result.soft_hints?.length ?? 0) > 0 && onResultUpdate && (
-              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "6px" }}>
-                {result.soft_hints!.map((hint: OcrHint, hIdx: number) => (
-                  <button
-                    key={hIdx}
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        const updated = await flipOcrHint(result, hint);
-                        if (updated) onResultUpdate(updated);
-                      } catch {
-                        // Keep existing results on transient error
-                      }
-                    }}
-                    style={{
-                      fontSize: "11px",
-                      background: "rgba(240, 180, 41, 0.16)",
-                      border: "1px dotted #f0b429",
-                      color: "#f0b429",
-                      borderRadius: "6px",
-                      padding: "2px 8px",
-                      cursor: "pointer",
-                    }}
-                  >
-                    Change {hint.original} to {hint.replacement}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        </PanelSectionRow>
+            {hint.original} → {hint.replacement}
+          </button>
+        ))}
+      </div>
+    );
+  };
+
+  const renderCompactSaveButton = (choice: SenseChoice, key: string) => {
+    const senseSaved = savedKeys.has(key);
+    const isSavingThis = savingKey === key;
+    return (
+      <button
+        type="button"
+        disabled={senseSaved || savingKey !== null}
+        onClick={() => { void handleSaveSense(choice, key); }}
+        style={{
+          flexShrink: 0,
+          fontSize: "11px",
+          padding: "2px 8px",
+          borderRadius: "4px",
+          border: senseSaved ? "1px solid rgba(63,185,80,0.5)" : "1px solid rgba(102,192,244,0.45)",
+          background: senseSaved ? "rgba(63,185,80,0.18)" : "rgba(26,159,255,0.18)",
+          color: senseSaved ? "#7ee787" : "#cde8ff",
+          cursor: senseSaved ? "default" : "pointer",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {senseSaved ? "✓ Saved" : isSavingThis ? "…" : "+ Save"}
+      </button>
+    );
+  };
+
+  const visibleEntries = (result.words || [])
+    .map((wordResult, idx) => ({ wordResult, idx }))
+    .filter(({ wordResult }) => !wordResult.skipped);
+  const visibleCount = visibleEntries.length;
+  const showReadings = settings?.show_readings !== false;
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "6px", minWidth: 0 }}>
+      {result.raw_text && (
+        <div
+          style={{
+            padding: "8px 10px",
+            background: "rgba(255, 255, 255, 0.045)",
+            borderRadius: "6px",
+            border: "1px solid rgba(255,255,255,0.08)",
+          }}
+        >
+          {result.ocr_speaker && (
+            <div style={{ fontSize: "10px", color: "#9eb0c0", marginBottom: "2px" }}>
+              Speaker · {result.ocr_speaker}
+            </div>
+          )}
+          <RubySentence
+            rawText={result.raw_text}
+            words={result.words || []}
+            showReadings={showReadings}
+            selectedIdx={expandedWord}
+            onSelectWord={(idx) => {
+              setExpandedWord(idx);
+              const row = document.getElementById(`yomi-word-row-${idx}`);
+              row?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+            }}
+            fontSize={16}
+          />
+          {renderSoftHints()}
+        </div>
       )}
 
-      {result.words?.map((wordResult, idx) => {
-        if (wordResult.skipped) return null;
+      <div
+        style={{
+          fontSize: "10px",
+          fontWeight: 700,
+          letterSpacing: "0.05em",
+          textTransform: "uppercase",
+          color: "#9eb0c0",
+          padding: "0 2px",
+        }}
+      >
+        Words ({visibleCount})
+      </div>
 
-        const word = wordResult.word;
-        const lookup = wordResult.lookup;
-        const isExpanded = expandedWord === idx;
-        const choices = senseChoices(wordResult);
-        const firstChoice = choices[0];
-        const reading = settings?.show_readings !== false ? surfaceReading(word) : "";
+      <div style={{ display: "flex", flexDirection: "column", borderTop: "1px solid rgba(255,255,255,0.08)" }}>
+        {visibleEntries.map(({ wordResult, idx }) => {
+          const word = wordResult.word;
+          const lookup = wordResult.lookup;
+          const isExpanded = expandedWord === idx;
+          const choices = senseChoices(wordResult);
+          const firstChoice = choices[0];
+          const reading = showReadings ? surfaceReading(word) : "";
+          const rowGrammarCue = firstChoice && wordResult.grammar?.summary ? wordResult.grammar.summary : "";
 
-        return (
-          <Focusable key={idx}>
-            <PanelSectionRow>
-              <ButtonItem
-                layout="below"
+          return (
+            <Focusable key={idx} id={`yomi-word-row-${idx}`}>
+              <button
+                type="button"
                 onClick={() => setExpandedWord(isExpanded ? null : idx)}
+                style={{
+                  width: "100%",
+                  textAlign: "left",
+                  border: 0,
+                  borderBottom: isExpanded ? 0 : "1px solid rgba(255,255,255,0.08)",
+                  borderRadius: 0,
+                  outline: "none",
+                  boxShadow: isExpanded ? "inset 3px 0 0 #66c0f4" : "none",
+                  padding: "7px 5px",
+                  background: isExpanded ? "rgba(26, 159, 255, 0.12)" : "transparent",
+                  cursor: "pointer",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "2px",
+                }}
               >
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "baseline",
-                    gap: "8px",
-                  }}
-                >
-                  <span style={{ fontSize: "16px", fontWeight: "bold", overflowWrap: "anywhere" }}>
-                    {isExpanded ? "▾ " : "▸ "}
+                <div style={{ display: "flex", alignItems: "baseline", gap: "6px", width: "100%", minWidth: 0 }}>
+                  <span style={{ fontSize: "15px", fontWeight: 700, color: "#f4f7fb", overflowWrap: "anywhere" }}>
                     {word.surface}
                   </span>
                   {reading && (
-                    <span style={{ fontSize: "12px", opacity: 0.72, flexShrink: 0 }}>
+                    <span style={{ fontSize: "11.5px", color: "#bdd1e5", flexShrink: 0 }}>
                       {reading}
                     </span>
                   )}
+                  <span style={{ marginLeft: "auto", fontSize: "11px", color: "#8fa2b3", flexShrink: 0 }}>
+                    {isExpanded ? "▾" : "▸"}
+                  </span>
                 </div>
-
                 {firstChoice ? (
                   <div
                     style={{
-                      fontSize: "12px",
-                      opacity: 0.78,
-                      marginTop: "2px",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
+                      fontSize: "12.5px",
+                      lineHeight: 1.4,
+                      color: "#dce5ee",
+                      overflowWrap: "anywhere",
                     }}
                   >
                     {firstChoice.sense.glosses.slice(0, 3).join(", ")}
                   </div>
                 ) : (
-                  <div style={{ fontSize: "11px", opacity: 0.5, marginTop: "2px" }}>
-                    No dictionary entry found
-                  </div>
+                  <div style={{ fontSize: "11px", color: "#7f8f9e" }}>No dictionary entry</div>
                 )}
-              </ButtonItem>
-            </PanelSectionRow>
+              </button>
 
-            {isExpanded && (lookup || wordResult.grammar) && (
-              <div
-                style={{
-                  padding: "10px 12px",
-                  margin: "0 8px 8px 8px",
-                  background: "rgba(0, 0, 0, 0.28)",
-                  borderRadius: "6px",
-                  border: "1px solid rgba(255, 255, 255, 0.1)",
-                  fontSize: "13px",
-                }}
-              >
-                {settings?.show_pos !== false && word.pos && word.pos !== "unknown" && (
-                  <div
-                    style={{
-                      display: "inline-block",
-                      padding: "2px 6px",
-                      borderRadius: "3px",
-                      background: "rgba(100, 180, 255, 0.15)",
-                      color: "#8cc4ff",
-                      fontSize: "10px",
-                      marginBottom: "8px",
-                    }}
-                  >
-                    {word.pos}
-                  </div>
-                )}
+              {isExpanded && (lookup || wordResult.grammar) && (
+                <div
+                  style={{
+                    padding: "6px 6px 8px",
+                    background: "rgba(0, 0, 0, 0.25)",
+                    borderBottom: "1px solid rgba(255,255,255,0.1)",
+                    fontSize: "12.5px",
+                  }}
+                >
+                  {wordResult.components && wordResult.components.length > 0 && (
+                    <div style={{ marginBottom: "5px", fontSize: "11px", color: "#9eb0c0" }}>
+                      {wordResult.components.map((p) => p.word.surface).join(" + ")}
+                    </div>
+                  )}
 
-                {wordResult.components && wordResult.components.length > 0 && (
-                  <p style={{ margin: "0 0 8px", fontSize: "12px", opacity: 0.85 }}>
-                    {wordResult.components.map((p) => p.word.surface).join(" + ")}
-                  </p>
-                )}
-
-                {choices.map((choice) => {
-                  const key = senseSaveKey(choice, idx);
-                  const headword =
-                    choice.entry.headword ||
-                    choice.entry.kanji[0] ||
-                    choice.entry.kana[0] ||
-                    choice.word.surface;
-                  const entryReading = choice.entry.reading || choice.entry.kana[0] || "";
-                  const showEntryReading =
-                    settings?.show_readings !== false && entryReading && entryReading !== headword;
-                  const senseSaved = savedKeys.has(key);
-                  const senseErr = saveErrors[key];
-                  const isSavingThis = savingKey === key;
-
-                  return (
+                  {rowGrammarCue && (
                     <div
-                      key={key}
                       style={{
-                        marginBottom: "10px",
-                        paddingBottom: "8px",
-                        borderBottom: "1px solid rgba(255,255,255,0.08)",
+                        marginBottom: "6px",
+                        fontSize: "11px",
+                        color: "#9ecbff",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
                       }}
                     >
-                      <div style={{ fontWeight: "bold", fontSize: "14px", overflowWrap: "anywhere" }}>
-                        {choice.componentIndex >= 0 && <small>{choice.word.surface} → </small>}
-                        {headword}
-                        {showEntryReading && <span> 【{entryReading}】</span>}
-                      </div>
+                      {rowGrammarCue}
+                    </div>
+                  )}
 
+                  {choices.map((choice) => {
+                    const key = senseSaveKey(choice, idx);
+                    const chHw = formatHeadwordDisplay(
+                      choice.word,
+                      choice.entry.headword ||
+                        choice.entry.kanji[0] ||
+                        choice.entry.kana[0],
+                      choice.entry.reading || choice.entry.kana[0]
+                    );
+                    const sensePos = compactPos(
+                      choice.sense.pos?.length ? choice.sense.pos : choice.word.pos
+                    );
+                    const showInlineHeadword =
+                      choice.componentIndex >= 0 || chHw.showArrow;
+                    const showHeadwordReading =
+                      showReadings &&
+                      ((chHw.showArrow && chHw.arrowReading) ||
+                        (!chHw.showArrow && chHw.primaryReading && chHw.primaryReading !== reading));
+                    const senseErr = saveErrors[key];
+
+                    return (
                       <div
+                        key={key}
                         style={{
-                          marginLeft: "8px",
-                          marginTop: "4px",
-                          lineHeight: "1.4",
-                          overflowWrap: "anywhere",
-                          wordBreak: "break-word",
+                          marginBottom: "6px",
+                          paddingBottom: "6px",
+                          borderBottom: "1px solid rgba(255,255,255,0.06)",
                         }}
                       >
-                        <span style={{ color: "#888", fontSize: "11px" }}>
-                          {choice.senseIndex + 1}.{" "}
-                        </span>
-                        {settings?.show_pos !== false && choice.sense.pos?.length > 0 && (
-                          <span style={{ color: "#6ba3d6", fontSize: "10px", fontStyle: "italic" }}>
-                            [{choice.sense.pos.join(", ")}]{" "}
-                          </span>
-                        )}
-                        <span style={{ whiteSpace: "pre-line" }}>
-                          {choice.sense.glosses.join(", ")}
-                        </span>
-                      </div>
-
-                      {senseErr && (
-                        <div
-                          role="alert"
-                          style={{
-                            marginTop: "6px",
-                            fontSize: "11px",
-                            color: "#ff9b9b",
-                            overflowWrap: "anywhere",
-                          }}
-                        >
-                          {senseErr}
+                        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "6px" }}>
+                          <div style={{ minWidth: 0, flex: 1, overflowWrap: "anywhere" }}>
+                            {(showInlineHeadword || showHeadwordReading || (settings?.show_pos !== false && sensePos)) && (
+                              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: "5px", marginBottom: "2px" }}>
+                                {showInlineHeadword && (
+                                  <span style={{ fontWeight: 700, fontSize: "12.5px", color: "#79c0ff" }}>
+                                    {choice.componentIndex >= 0 && <small style={{ color: "#9eb0c0", fontWeight: 400 }}>{choice.word.surface} </small>}
+                                    → {chHw.headword}
+                                    {showReadings && chHw.arrowReading ? `(${chHw.arrowReading})` : ""}
+                                  </span>
+                                )}
+                                {!showInlineHeadword && showHeadwordReading && (
+                                  <span style={{ fontWeight: 600, fontSize: "12px", color: "#bdd1e5" }}>
+                                    {chHw.headword}({chHw.primaryReading})
+                                  </span>
+                                )}
+                                {settings?.show_pos !== false && sensePos && (
+                                  <span
+                                    style={{
+                                      fontSize: "10px",
+                                      color: "#9ecbff",
+                                      background: "rgba(100, 180, 255, 0.14)",
+                                      padding: "1px 5px",
+                                      borderRadius: "3px",
+                                    }}
+                                  >
+                                    {sensePos}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                            <div style={{ lineHeight: 1.4, color: "#e6edf3" }}>
+                              {choices.length > 1 && (
+                                <span style={{ color: "#8fa2b3", fontSize: "10.5px" }}>
+                                  {choice.senseIndex + 1}.{" "}
+                                </span>
+                              )}
+                              <span style={{ whiteSpace: "pre-line" }}>
+                                {choice.sense.glosses.join(", ")}
+                              </span>
+                            </div>
+                          </div>
+                          {renderCompactSaveButton(choice, key)}
                         </div>
+                        {senseErr && (
+                          <div role="alert" style={{ marginTop: "4px", fontSize: "11px", color: "#ff9b9b", overflowWrap: "anywhere" }}>
+                            {senseErr}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {wordResult.grammar && (
+                    <GrammarDetail wordResult={wordResult} sentence={result.raw_text || ""} variant="panel" />
+                  )}
+
+                  {lookup?.kanji && lookup.kanji.length > 0 && <KanjiDetail kanjiList={lookup.kanji} />}
+
+                  {choices.length === 0 && (
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
+                      {saveErrors[`unknown/${idx}`] ? (
+                        <div role="alert" style={{ fontSize: "11px", color: "#ff9b9b" }}>
+                          {saveErrors[`unknown/${idx}`]}
+                        </div>
+                      ) : (
+                        <span style={{ fontSize: "11px", color: "#9eb0c0" }}>No dictionary match</span>
                       )}
-
-                      <div style={{ marginTop: "6px" }}>
-                        <ButtonItem
-                          layout="below"
-                          onClick={() => { void handleSaveSense(choice, key); }}
-                          disabled={senseSaved || savingKey !== null}
-                        >
-                          {senseSaved ? "✓ Saved" : isSavingThis ? "Saving..." : "Save sense"}
-                        </ButtonItem>
-                      </div>
+                      <DialogButton
+                        disabled={savingKey !== null || savedKeys.has(`unknown/${idx}`)}
+                        onClick={() => { void handleSaveUnknown(idx); }}
+                        style={{ padding: "3px 8px", fontSize: "11px" }}
+                      >
+                        {savedKeys.has(`unknown/${idx}`) ? "✓ Saved" : "+ Save"}
+                      </DialogButton>
                     </div>
-                  );
-                })}
-
-                {wordResult.grammar && (
-                  <GrammarDetail
-                    wordResult={wordResult}
-                    sentence={result.raw_text || ""}
-                    variant="panel"
-                  />
-                )}
-
-                {lookup?.kanji && lookup.kanji.length > 0 && <KanjiDetail kanjiList={lookup.kanji} />}
-
-                {choices.length === 0 && (
-                  <>
-                    {saveErrors[`unknown/${idx}`] && (
-                      <div role="alert" style={{ marginBottom: "6px", fontSize: "11px", color: "#ff9b9b" }}>
-                        {saveErrors[`unknown/${idx}`]}
-                      </div>
-                    )}
-                    <ButtonItem
-                      layout="below"
-                      disabled={savingKey !== null || savedKeys.has(`unknown/${idx}`)}
-                      onClick={() => { void handleSaveUnknown(idx); }}
-                    >
-                      {savedKeys.has(`unknown/${idx}`)
-                        ? "✓ Saved"
-                        : savingKey === `unknown/${idx}`
-                        ? "Saving..."
-                        : "Save word without definition"}
-                    </ButtonItem>
-                  </>
-                )}
-              </div>
-            )}
-          </Focusable>
-        );
-      })}
-    </PanelSection>
+                  )}
+                </div>
+              )}
+            </Focusable>
+          );
+        })}
+      </div>
+    </div>
   );
 };
