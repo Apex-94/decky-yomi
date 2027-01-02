@@ -74,7 +74,13 @@ export interface BackendRPC {
   };
   get_hidraw_button_state: {
     args: [];
-    returns: { success: boolean; buttons: string[]; evdev_fallback?: boolean };
+    returns: {
+      success: boolean;
+      buttons: string[];
+      evdev_fallback?: boolean;
+      sample_ms?: number;
+      changes?: { at: number; buttons: string[] }[];
+    };
   };
   get_controller_status: {
     args: [];

@@ -993,6 +993,27 @@ for line in sys.stdin:
 
         asyncio.run(run())
 
+    def test_controller_buffers_short_taps(self):
+        from backend.controller_monitor import ControllerButtonMonitor
+        from unittest.mock import patch
+
+        mon = ControllerButtonMonitor()
+        mon.running = True
+        self.plugin.controller_monitor = mon
+        packet = bytearray(64)
+        with patch("backend.controller_monitor.time.monotonic_ns", side_effect=[
+            10_000_000, 30_000_000, 80_000_000, 90_000_000, 500_000_000,
+        ]):
+            packet[9] = 2
+            mon._process_packet(packet)
+            packet[9] = 0
+            mon._process_packet(packet)
+            sample = asyncio.run(self.plugin.get_hidraw_button_state())
+            self.assertEqual(sample["buttons"], [])
+            self.assertEqual([c["buttons"] for c in sample["changes"]], [["DPAD_RIGHT"], []])
+            self.assertEqual(mon.get_button_sample()["changes"], sample["changes"])
+            self.assertEqual(mon.get_button_sample()["changes"], [])
+
     def test_controller_button_state_and_latest_result(self):
         """Test button state RPC and latest result storage."""
         loop = asyncio.new_event_loop()
