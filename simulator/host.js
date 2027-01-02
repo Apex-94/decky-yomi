@@ -83,6 +83,7 @@ window.loadDroppedFiles = files => loadFiles(Array.from(files));
 window.addEventListener("dragover", e => e.preventDefault());
 window.addEventListener("drop", e => { e.preventDefault(); window.loadDroppedFiles(e.dataTransfer.files); });
 byId("scene").onchange = event => void choose(Number(event.target.value));
+byId("qam-width").onchange = event => session()?.setQamWidth(event.target.value);
 byId("prev").onclick = () => window.stepScene(-1);
 byId("next").onclick = () => window.stepScene(1);
 for (const [button, method] of [["qam", "toggleQam"], ["read", "read"], ["reload", "reload"]]) {

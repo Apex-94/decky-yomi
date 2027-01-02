@@ -134,7 +134,46 @@ async function main() {
   assert.equal(sm.shouldIgnoreModalCancel(), true);
   assert.deepEqual(actions.splice(0), ["back"]);
 
+  // Regression: if hidraw sees B down before ModalRoot onButtonUp closes Details,
+  // the subsequent B release must not dismiss the whole overlay.
+  pressed = ["X"];
+  await sm.pollButtons();
+  pressed = [];
+  await sm.pollButtons();
+  assert.equal(sm.getState().detailsOpen, true);
+  sm.beginModalCancel();
+  actions.splice(0);
+  pressed = ["B"];
+  await sm.pollButtons(); // tracks the held button
+  await sm.requestDismissAfterRelease(); // ModalRoot onButtonUp closes Details
+  assert.equal(sm.getState().detailsOpen, false);
+  assert.equal(sm.getState().visible, true);
+  pressed = [];
+  await sm.pollButtons(); // stale B release must be ignored
+  assert.equal(sm.getState().visible, true, "Closing Details via ModalRoot must not let a stale release dismiss overlay");
+  actions.splice(0);
+
+  // Regression: fast B tap (<80ms) while Details is open closes Details via ModalRoot
+  // before pollButtons() samples the tap. The delayed poll seeing ["B"] then [] must
+  // not dismiss the entire overlay.
+  pressed = ["X"];
+  await sm.pollButtons();
+  pressed = [];
+  await sm.pollButtons();
+  assert.equal(sm.getState().detailsOpen, true);
+  sm.beginModalCancel();
+  await sm.requestDismissAfterRelease(); // fast B up closes Details before poll sees B
+  assert.equal(sm.getState().detailsOpen, false);
+  assert.equal(sm.getState().visible, true);
+  pressed = ["B"];
+  await sm.pollButtons(); // delayed poll receives the already-consumed B tap
+  pressed = [];
+  await sm.pollButtons(); // subsequent empty poll must NOT dismiss the overlay
+  assert.equal(sm.getState().visible, true, "Fast B tap already consumed by ModalRoot must not dismiss overlay on delayed poll");
+  actions.splice(0);
+
   // B press-down on main overlay stays open while B is held, then dismisses on release
+  // The preceding neutral sample separates this fresh press from the consumed tap.
   pressed = ["B"];
   await sm.pollButtons();
   assert.equal(sm.getState().visible, true);
@@ -142,7 +181,29 @@ async function main() {
   assert.equal(sm.getState().visible, true);
   pressed = [];
   await sm.pollButtons();
-  assert.equal(sm.getState().visible, false);
+  assert.equal(sm.getState().visible, false, "A fresh B after a neutral poll must dismiss immediately");
+
+  // Two distinct modal presses can both fit between controller samples.
+  sm.updateState({ visible: true, detailsOpen: true });
+  sm.beginModalCancel();
+  await sm.requestDismissAfterRelease();
+  assert.equal(sm.getState().detailsOpen, false);
+  await sm.requestDismissAfterRelease(); // duplicate cancel callback with no new down
+  assert.equal(sm.getState().visible, true);
+  sm.beginModalCancel();
+  await sm.requestDismissAfterRelease();
+  assert.equal(sm.getState().visible, false, "A new modal down must re-arm Back before the next poll");
+
+  // Two polled press/release cycles also work without any ModalRoot callbacks.
+  sm.updateState({ visible: true, detailsOpen: true });
+  for (const expectedVisible of [true, false]) {
+    pressed = ["B"];
+    await sm.pollButtons();
+    assert.equal(sm.getState().visible, true);
+    pressed = [];
+    await sm.pollButtons();
+    assert.equal(sm.getState().visible, expectedVisible);
+  }
 
   // Auto-dismiss timer behavior: compact (30s), Details (120s), pause/resume, and interaction reset
   scheduledTimers.clear();

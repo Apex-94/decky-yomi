@@ -16,7 +16,7 @@ import { DictionaryResults } from "./DictionaryResults";
 import { VocabList } from "./VocabList";
 import { SettingsPanel } from "./SettingsPanel";
 import { DownloadManager } from "./DownloadManager";
-import type { AnalysisResult, EngineStatus, Settings } from "../utils/types";
+import type { AnalysisResult, EngineStatus } from "../utils/types";
 
 type Tab = "read" | "vocab" | "settings" | "setup";
 
@@ -199,6 +199,7 @@ export const MainPanel: FC = () => {
           </PanelSectionRow>
         </PanelSection>
       )}
+
       {/* First-run / missing engine status banner */}
       {missingRequired && activeTab !== "setup" && (
         <PanelSection>
@@ -228,6 +229,7 @@ export const MainPanel: FC = () => {
       {/* Tab Navigation */}
       <PanelSection>
         <Focusable
+          flow-children="horizontal"
           style={{
             display: "grid",
             gridTemplateColumns: `repeat(${visibleTabs.length}, minmax(0, 1fr))`,

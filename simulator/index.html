@@ -7,6 +7,7 @@
 <label class="file-button">Load screenshots<input id="files" type="file" multiple accept="image/png,image/jpeg,image/webp"></label>
 <button id="prev" aria-label="Previous scene">‹</button><select id="scene" aria-label="Current scene"></select><button id="next" aria-label="Next scene">›</button>
 <div class="spacer"></div>
+<label class="qam-size">QAM <select id="qam-width" aria-label="Quick Access width"><option value="300" selected>300px (Deck)</option><option value="360">360px</option><option value="420">420px</option></select></label>
 <button id="qam">Quick Access <kbd>Q</kbd></button><button id="read">Trigger <kbd>R</kbd></button>
 </div>
 <div id="viewport"><iframe src="/screen" title="Simulated Steam Deck display" id="screen"></iframe></div>
