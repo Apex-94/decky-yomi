@@ -67,6 +67,57 @@ assert.deepEqual(
   { surface: "ベル", primaryReading: "", showArrow: false, headword: "ベル", arrowReading: "" }
 );
 
+// 4. Compact POS labels + custom dictionary attribution (dict:*) preserved separately
+assert.equal(jp.compactPos(["noun (common) (futsuumeishi)"]), "noun");
+assert.equal(jp.compactPos(["Godan verb with 'ku' ending", "intransitive verb"]), "verb · intrans.");
+assert.equal(jp.compactPos(["adjectival nouns or quasi-adjectives (keiyodoshi)"]), "な-adj.");
+assert.equal(jp.compactPos("名詞, 固有名詞, 人名"), "name");
+assert.equal(jp.compactPos("unknown"), "");
+assert.deepEqual(
+  plain(jp.splitPosAndSources(["dict:pixiv_full", "dict:other_dict", "noun (common) (futsuumeishi)"])),
+  { pos: "noun", sources: ["pixiv_full", "other_dict"] }
+);
+assert.deepEqual(
+  plain(jp.splitPosAndSources(["dict:pixiv_full"])),
+  { pos: "", sources: ["pixiv_full"] }
+);
+assert.deepEqual(
+  plain(jp.splitPosAndSources(["dict:other_dict", "noun", "dict:pixiv_full", "dict:other_dict"])),
+  { pos: "noun", sources: ["other_dict", "pixiv_full"] }
+);
+
+// 4b. Pure sense grouping preserves distinct readings & dictionary sources
+const seibutsuWord = { word: { surface: "生物", reading: "セイブツ", base: "生物", pos: "noun" } };
+const seibutsuChoices = [
+  {
+    word: seibutsuWord.word,
+    entry: { headword: "生物", reading: "せいぶつ", kanji: ["生物"], kana: ["せいぶつ"], senses: [] },
+    sense: { glosses: ["living thing"], pos: ["noun (common) (futsuumeishi)"] },
+    senseIndex: 0,
+    entryIndex: 0,
+    componentIndex: -1,
+  },
+  {
+    word: seibutsuWord.word,
+    entry: { headword: "生物", reading: "なまもの", kanji: ["生物"], kana: ["なまもの"], senses: [] },
+    sense: { glosses: ["raw food"], pos: ["dict:pixiv_full", "noun"] },
+    senseIndex: 0,
+    entryIndex: 1,
+    componentIndex: -1,
+  },
+];
+const grouped = plain(jp.groupSensesByEntry(seibutsuChoices, seibutsuWord));
+assert.equal(grouped.length, 2);
+assert.equal(grouped[0].headword, "生物");
+assert.equal(grouped[0].reading, "せいぶつ");
+assert.equal(grouped[0].showReading, false);
+assert.deepEqual(grouped[0].sources, []);
+assert.equal(grouped[1].headword, "生物");
+assert.equal(grouped[1].reading, "なまもの");
+assert.equal(grouped[1].showReading, true);
+assert.equal(grouped[1].dominantPos, "noun");
+assert.deepEqual(grouped[1].sources, ["pixiv_full"]);
+
 // 4c. Interactive token contract + particle context snippet
 assert.equal(jp.isInteractiveToken({ word: { surface: "を" }, skipped: true, grammar: { summary: "を — particle", notes: [] } }), true);
 assert.equal(jp.isInteractiveToken({ word: { surface: "。" }, skipped: true }), false);
