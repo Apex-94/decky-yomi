@@ -138,6 +138,7 @@ STATIC = {
     "/": SIM_DIR / "index.html",
     "/screen": SIM_DIR / "screen.html",
     "/host.js": SIM_DIR / "host.js",
+    "/ui-model.js": SIM_DIR / "ui-model.js",
     "/decky.js": SIM_DIR / "decky.js",
     "/screen.js": SIM_DIR / "screen.js",
     "/style.css": SIM_DIR / "style.css",
