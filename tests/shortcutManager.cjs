@@ -10,13 +10,14 @@ const { outputText } = ts.transpileModule(source, {
 });
 
 let pressed = [];
+let sample = {};
 let evdevFallback = false;
 const Router = {};
 const capturedApps = [];
 async function call(route, region, appId) {
   if (route === "capture_and_analyze") capturedApps.push(appId);
   if (route === "get_settings") return { hotkey_trigger: "L4" };
-  if (route === "get_hidraw_button_state") return { success: true, buttons: pressed, evdev_fallback: evdevFallback };
+  if (route === "get_hidraw_button_state") return { success: true, buttons: pressed, ...sample, evdev_fallback: evdevFallback };
   return {};
 }
 
@@ -329,6 +330,48 @@ async function main() {
   await capture;
   assert.equal(sm.getState().visible, false);
 
+  sm.setSettingsVisible(false);
+  sm.setModalMounted(true);
+  scheduledTimers.clear();
+  const slowCapture = sm.triggerCapture();
+  runCaptureDelay();
+  await Promise.resolve();
+  const badge = [...scheduledTimers.values()].find(timer => timer.ms === 1500);
+  assert.ok(badge);
+  badge.fn();
+  assert.equal(sm.getState().visible, false, "Loading must not open a Steam modal");
+  assert.ok(sm.getState().loadingMessage);
+  sm.handleModalClosed();
+  assert.equal(sm.getState().loading, true, "A closing modal cannot abort a re-read");
+  await slowCapture;
+  assert.equal(sm.getState().visible, true, "Show the finished result");
+  assert.equal(sm.getState().loading, false);
+
+  sm.setTrigger("L4");
+  pressed = [];
+  sm.updateState({ visible: true, loading: false, result: { words: [] } });
+  actions.length = 0;
+  sample = { sample_ms: 1000, changes: [] };
+  await sm.pollButtons();
+  sample = { sample_ms: 1080, changes: [
+    { at: 1010, buttons: ["DPAD_RIGHT"] }, { at: 1030, buttons: [] },
+    { at: 1040, buttons: ["DPAD_RIGHT"] }, { at: 1060, buttons: [] },
+  ] };
+  await sm.pollButtons();
+  sample.sample_ms = 1160;
+  await sm.pollButtons();
+  assert.deepEqual(actions.splice(0), ["next_word", "next_word"], "Each short tap fires once");
+  sm.dismiss();
+  sample = { sample_ms: 1240, changes: [{at: 1180, buttons: ["L4"]}] };
+  pressed = ["L4"];
+  await sm.pollButtons();
+  sample = { sample_ms: 1440, changes: [] };
+  await sm.pollButtons();
+  sample = { sample_ms: 1640, changes: [{at: 1570, buttons: []}] };
+  pressed = [];
+  await sm.pollButtons();
+  assert.equal(sm.getState().loading, true, "390 ms hold between polls must trigger");
+  sm.dismiss();
   unsub();
   sm.stop();
   console.log("ShortcutManager controller tests passed.");

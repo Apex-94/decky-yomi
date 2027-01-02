@@ -92,6 +92,8 @@ class ShortcutManager {
   private autoDismissPaused = false;
   private lastInteractionResetAt = 0;
   private previewTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastSampleMs: number | undefined;
+  private navigationReady = false;
   private prevButtons: Set<string> = new Set();
   private navRepeatState: { button: string; nextAt: number } | null = null;
   // A modal release can arrive before the poll that sampled the same press.
@@ -151,6 +153,8 @@ class ShortcutManager {
 
   private resetTriggerHold(): void {
     this.inputRevision++;
+    this.lastSampleMs = undefined;
+    this.navigationReady = false;
     this.waitForTriggerRelease = true;
     this.closeOnRelease = false;
     this.holdStartTime = null;
@@ -344,7 +348,13 @@ class ShortcutManager {
     return this.prevButtons.has(button);
   }
 
-  public async requestDismissAfterRelease(): Promise<void> {
+  public handleModalClosed(): void {
+    // A previous result modal can finish closing during a re-read.
+    if (!this.state.loading) this.dismiss();
+  }
+
+  public async requestDismissAfterRelease(explicitBack = false): Promise<void> {
+    if (this.state.loading && !explicitBack && this.backState !== "held") return;
     if (!this.state.visible || this.shouldIgnoreModalCancel()) return;
     const captureId = this.captureId;
     if (this.state.detailsOpen) {
@@ -399,6 +409,7 @@ class ShortcutManager {
   public async triggerCapture(region?: any): Promise<void> {
     if (this.state.loading) return;
     const captureId = ++this.captureId;
+    this.navigationReady = false;
 
     if (this.autoDismissTimer) {
       clearTimeout(this.autoDismissTimer);
@@ -415,7 +426,7 @@ class ShortcutManager {
       visible: false,
       holding: false,
       loading: true,
-      loadingMessage: "Capturing screen...",
+      loadingMessage: "",
       error: null,
       result: null,
       detailsOpen: false,
@@ -425,15 +436,13 @@ class ShortcutManager {
     await new Promise((r) => setTimeout(r, 90));
     if (captureId !== this.captureId) return;
 
-    // Show the loading indicator only after capture_screen (~230ms) has grabbed the clean frame
+    // Slow captures get a passive badge. Only a result or error opens a
+    // Steam modal, so the game keeps focus throughout capture and OCR.
     const loadingRevealTimer = setTimeout(() => {
       if (captureId === this.captureId && this.state.loading) {
-        this.updateState({
-          visible: true,
-          loadingMessage: "Reading Japanese dialogue...",
-        });
+        this.updateState({ loadingMessage: "Reading Japanese dialogue…" });
       }
-    }, 450);
+    }, 1500);
 
     try {
       const result = await call(
@@ -475,6 +484,7 @@ class ShortcutManager {
 
   public setModalMounted(mounted: boolean): void {
     this.modalMounted = mounted;
+    if (!mounted) this.navigationReady = false;
   }
 
   public handleModalButton(button: string, repeat = false): void {
@@ -584,55 +594,73 @@ class ShortcutManager {
       this.hidrawActive = true;
       this.evdevFallback = !!res.evdev_fallback;
 
-      const buttons = new Set(res.buttons || []);
-
-      if (this.modalMounted && this.state.visible && !this.state.loading) {
-        // Only a real controller sample can confirm release. Synthetic evdev
-        // navigation events omit B even when the physical button is held.
-        if (this.backState === "consumed" && !buttons.has("B")) this.backState = "idle";
-        // Steam may stop sending game-facing events while its modal owns focus.
-        // Keep polling the shortcut and B release, but dispatch each action only once.
-        if (this.evdevFallback) {
-          this.handleOverlayNavigation(buttons.has("B") ? new Set(["B"]) : new Set());
-        } else {
-          this.handleOverlayNavigation(buttons);
-        }
-      } else {
-        this.navRepeatState = null;
+      const previous = this.lastSampleMs;
+      const now = res.sample_ms ?? Date.now();
+      if (previous !== undefined && now <= previous) return;
+      this.lastSampleMs = res.sample_ms;
+      const ready = this.modalMounted && this.state.visible && !this.state.loading;
+      // Replay ordered transitions, including a complete press and release
+      // between two polls. Do not carry game inputs into a newly opened modal.
+      if (previous !== undefined && now - previous > 250) {
+        // A stalled poll cannot prove that a trigger was held through the gap.
+        this.holdStartTime = null;
       }
-
-      const isTargetPressed = this.currentTrigger !== "none" && this.isTriggerActive(buttons);
-
-      if (this.waitForTriggerRelease) {
-        this.waitForTriggerRelease = isTargetPressed;
-      } else if (isTargetPressed) {
-        const now = Date.now();
-        if (this.holdStartTime === null) {
-          this.holdStartTime = now;
-          this.isTriggered = false;
-          if (!this.state.visible) {
-            this.updateState({ holding: true, triggerButton: this.currentTrigger });
+      if (previous !== undefined && now - previous <= 250 && (!ready || this.navigationReady)) {
+        for (const change of res.changes ?? []) {
+          if (change.at > previous && change.at <= now) {
+            this.applyButtons(new Set(change.buttons), change.at, ready);
           }
-        } else if (!this.isTriggered && now - this.holdStartTime >= 380) {
-          // Held for >= 380ms
-          this.isTriggered = true;
-          this.updateState({ holding: false });
-          if (this.state.visible) this.closeOnRelease = true;
-          else void this.triggerCapture();
         }
+      }
+      this.navigationReady = ready;
+      this.applyButtons(new Set(res.buttons || []), now, ready);
+    } catch {
+      // Ignore polling errors
+    }
+  }
+
+  private applyButtons(buttons: Set<string>, now: number, navigate: boolean): void {
+    if (navigate && this.state.visible && !this.state.loading) {
+      // Only a real controller sample can confirm release. Synthetic evdev
+      // navigation events omit B even when the physical button is held.
+      if (this.backState === "consumed" && !buttons.has("B")) this.backState = "idle";
+      // Steam may stop sending game-facing events while its modal owns focus.
+      // Keep polling the shortcut and B release, but dispatch each action only once.
+      if (this.evdevFallback) {
+        this.handleOverlayNavigation(buttons.has("B") ? new Set(["B"]) : new Set());
       } else {
-        if (this.holdStartTime !== null) {
-          this.updateState({ holding: false });
+        this.handleOverlayNavigation(buttons);
+      }
+    } else {
+      this.navRepeatState = null;
+    }
+
+    const pressed = this.currentTrigger !== "none" && this.isTriggerActive(buttons);
+    if (this.waitForTriggerRelease) {
+      this.waitForTriggerRelease = pressed;
+    } else {
+      if (pressed && this.holdStartTime === null) {
+        this.holdStartTime = now;
+        if (!this.state.visible && !this.state.loading) {
+          this.updateState({ holding: true, triggerButton: this.currentTrigger });
         }
+      }
+      // With timestamped reports the release itself can cross the threshold.
+      if ((pressed || this.lastSampleMs !== undefined) && this.holdStartTime !== null &&
+          !this.isTriggered && now - this.holdStartTime >= 380) {
+        this.isTriggered = true;
+        this.updateState({ holding: false });
+        if (this.state.visible) this.closeOnRelease = true;
+        else void this.triggerCapture();
+      }
+      if (!pressed) {
+        if (this.holdStartTime !== null) this.updateState({ holding: false });
         this.holdStartTime = null;
         this.isTriggered = false;
         if (this.closeOnRelease) this.dismiss();
       }
-
-      this.prevButtons = buttons;
-    } catch {
-      // Ignore polling errors
     }
+    this.prevButtons = buttons;
   }
 
   private isTriggerActive(buttons: Set<string>): boolean {

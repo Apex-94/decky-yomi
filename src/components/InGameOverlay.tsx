@@ -3,7 +3,7 @@ import { surfaceReading } from "../utils/readings";
 import { FC, useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { findModuleChild, showModal, ModalRoot, Focusable, GamepadButton, findSP } from "@decky/ui";
 import { toaster } from "@decky/api";
-import { call } from "../utils/diagnostics";
+import { call, trace } from "../utils/diagnostics";
 import { classifyAnalysisError } from "../utils/errors";
 import { senseChoices, senseSaveKey, saveSenseChoice, type SenseChoice } from "../utils/vocabulary";
 import { shortcutManager, resolveRegionBox, OverlayState, OverlayAction } from "../utils/shortcutManager";
@@ -298,41 +298,6 @@ const OverlayResultsCard: FC = () => {
         boxSizing: "border-box",
       }}
     >
-      {state.loading && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            padding: "10px 4px",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-            <span style={{ fontSize: "22px" }}>🔍</span>
-            <div>
-              <div style={{ fontSize: "16px", fontWeight: "bold" }}>Decky Yomi</div>
-              <div style={{ fontSize: "13px", opacity: 0.7 }}>
-                {state.loadingMessage || "Reading Japanese dialogue..."}
-              </div>
-            </div>
-          </div>
-          <button
-            onClick={() => shortcutManager.dismiss()}
-            style={{
-              background: "rgba(255, 255, 255, 0.1)",
-              border: "none",
-              color: "#FFFFFF",
-              padding: "6px 14px",
-              borderRadius: "6px",
-              cursor: "pointer",
-              fontSize: "13px",
-            }}
-          >
-            Cancel
-          </button>
-        </div>
-      )}
-
       {!state.loading && state.error && (() => {
         const failureKind = classifyAnalysisError(state.error);
         const handleAdjustRegion = async () => {
@@ -1106,7 +1071,13 @@ const OverlayResultsCard: FC = () => {
   );
 };
 
-const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
+const OPEN_GUARD_MS = 250;
+
+const OverlayModalHost: FC<{
+  closeModal?: () => void;
+  onBackDown: () => void;
+  ignoreUnpairedCancel: () => boolean;
+}> = ({ closeModal, onBackDown, ignoreUnpairedCancel }) => {
   useLayoutEffect(() => {
     shortcutManager.setModalMounted(true);
     return () => shortcutManager.setModalMounted(false);
@@ -1114,7 +1085,12 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
 
   const cancelHeld = useRef(false);
   const handleCancel = () => {
-    if (!cancelHeld.current) void shortcutManager.requestDismissAfterRelease();
+    if (cancelHeld.current) return;
+    if (ignoreUnpairedCancel()) {
+      trace("overlay.unpaired_cancel");
+      return;
+    }
+    void shortcutManager.requestDismissAfterRelease();
   };
 
   return (
@@ -1125,6 +1101,7 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
         onButtonDown={(evt) => {
           if (evt.detail.button === GamepadButton.CANCEL && !cancelHeld.current && !evt.detail.is_repeat) {
             cancelHeld.current = true;
+            onBackDown();
             shortcutManager.beginModalCancel();
           }
           const buttonMap: Partial<Record<GamepadButton, string>> = {
@@ -1146,7 +1123,7 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
           if (evt.detail.button === GamepadButton.OPTIONS) shortcutManager.handleModalButton("Y");
           if (evt.detail.button === GamepadButton.CANCEL && cancelHeld.current) {
             cancelHeld.current = false;
-            handleCancel();
+            void shortcutManager.requestDismissAfterRelease(true);
           }
           shortcutManager.resetAutoDismiss();
           evt.stopPropagation();
@@ -1168,44 +1145,100 @@ export const InGameOverlay: FC = () => {
     });
   }, []);
 
-  // Inline rendering cannot transfer controller focus away from the game.
+  const showResults = state.visible && !state.loading;
+  // Reserve controller focus for the interactive result or error card.
   useEffect(() => {
-    if (!state.visible) return undefined;
+    if (!showResults) return undefined;
     let active = true;
-    const closed = () => {
-      if (!active) return;
-      active = false;
-      shortcutManager.dismiss();
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let closeCurrent: (() => void) | undefined;
+    const stillVisible = () => {
+      const current = shortcutManager.getState();
+      return active && current.visible && !current.loading;
     };
-    try {
-      const targetWin = typeof findSP === "function" ? findSP() || window : window;
-      const handle = showModal(<OverlayModalHost />, targetWin, {
-        strTitle: "Decky Yomi",
-        bHideActionIcons: true,
-        bNeverPopOut: true,
-        fnOnClose: closed,
-      });
-      if (!handle?.Close) throw new Error("Missing Steam modal handle");
-      handle.ClosedPromise?.then(closed);
-      return () => {
-        if (!active) return;
-        active = false;
-        handle.Close();
+
+    const open = (retry: boolean) => {
+      if (!stillVisible()) return;
+      const started = performance.now();
+      let backDown = false;
+      let finished = false;
+      const guarded = () => !backDown && performance.now() - started < OPEN_GUARD_MS;
+      const closed = () => {
+        // Steam can send both fnOnClose and ClosedPromise for the same modal.
+        if (finished || !stillVisible()) return;
+        finished = true;
+        closeCurrent = undefined;
+        const elapsed = performance.now() - started;
+        trace("overlay.closed", `${Math.round(elapsed)}ms backDown=${backDown}`);
+        if (retry || !guarded() || shortcutManager.isHidrawButtonPressed("B")) {
+          shortcutManager.handleModalClosed();
+          return;
+        }
+
+        // Steam may remove the modal even if we ignored the initial cancel.
+        // Check for a real B tap that occurred between controller polls.
+        let physicalBack = false;
+        void call("get_hidraw_button_state").then(sample => {
+          if (!stillVisible() || retryTimer === undefined) return;
+          const now = sample.sample_ms;
+          physicalBack = sample.buttons.includes("B") || (now !== undefined &&
+            !!sample.changes?.some(change =>
+              change.buttons.includes("B") && now - change.at <= performance.now() - started
+            ));
+        }).catch(() => { /* The regular polling path still tracks Back. */ });
+        retryTimer = setTimeout(() => {
+          retryTimer = undefined;
+          if (!stillVisible()) return;
+          if (physicalBack || backDown || shortcutManager.isHidrawButtonPressed("B")) {
+            shortcutManager.handleModalClosed();
+            return;
+          }
+          open(true);
+        }, Math.max(80, OPEN_GUARD_MS - elapsed));
       };
-    } catch (error) {
-      console.warn("Decky Yomi could not open the Steam modal", error);
-      closed();
-      toaster.toast({ title: "Decky Yomi", body: "Could not open the overlay. Use the Read tab in Quick Access." });
-      return undefined;
-    }
-  }, [state.visible]);
+
+      try {
+        const targetWin = typeof findSP === "function" ? findSP() || window : window;
+        trace("overlay.open", retry ? "retry" : "result");
+        const handle = showModal(
+          <OverlayModalHost
+            onBackDown={() => { backDown = true; }}
+            ignoreUnpairedCancel={guarded}
+          />,
+          targetWin,
+          {
+            strTitle: "Decky Yomi",
+            bHideActionIcons: true,
+            bNeverPopOut: true,
+            fnOnClose: closed,
+          }
+        );
+        if (!handle?.Close) throw new Error("Missing Steam modal handle");
+        if (!finished) closeCurrent = () => handle.Close();
+        handle.ClosedPromise?.then(closed);
+      } catch (error) {
+        console.warn("Decky Yomi could not open the Steam modal", error);
+        shortcutManager.handleModalClosed();
+        toaster.toast({ title: "Decky Yomi", body: "Could not open the overlay. Use the Read tab in Quick Access." });
+      }
+    };
+    open(false);
+    return () => {
+      active = false;
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+      closeCurrent?.();
+    };
+  }, [showResults]);
 
   const preview = state.regionPreview;
-  const isVisible = state.visible || state.holding || preview.visible;
+  const status = state.loading
+    ? state.loadingMessage
+    : state.holding ? `Holding ${state.triggerButton}...` : "";
+  const isVisible = showResults || Boolean(status) || preview.visible;
 
   return (
     <>
-      {useUIComposition && isVisible && <CompositionRequest level={state.visible ? UIComposition.Overlay : UIComposition.Notification} />}
+      {useUIComposition && isVisible && <CompositionRequest level={showResults ? UIComposition.Overlay : UIComposition.Notification} />}
 
       {/* Live OCR Region Helper Lines Overlay */}
       {preview.visible && (
@@ -1251,7 +1284,7 @@ export const InGameOverlay: FC = () => {
         </div>
       )}
 
-      {/* Holding indicator badge */}
+      {/* Passive status only. No modal or controller focus during OCR. */}
       <div
         id="decky-yomi-overlay-container"
         style={{
@@ -1261,7 +1294,7 @@ export const InGameOverlay: FC = () => {
           pointerEvents: "none",
         }}
       >
-        {!state.visible && state.holding && (
+        {!showResults && status && (
           <div
             style={{
               position: "fixed",
@@ -1277,7 +1310,7 @@ export const InGameOverlay: FC = () => {
               fontWeight: "bold",
             }}
           >
-            Holding {state.triggerButton}...
+            {status}
           </div>
         )}
       </div>
