@@ -134,6 +134,25 @@ async function main() {
   assert.equal(sm.shouldIgnoreModalCancel(), true);
   assert.deepEqual(actions.splice(0), ["back"]);
 
+  // Regression: if hidraw sees B down before ModalRoot onButtonUp closes Details,
+  // the subsequent B release must not dismiss the whole overlay.
+  pressed = ["X"];
+  await sm.pollButtons();
+  pressed = [];
+  await sm.pollButtons();
+  assert.equal(sm.getState().detailsOpen, true);
+  sm.ignoreCancelUntil = 0; // simulate >300ms since previous B release
+  actions.splice(0);
+  pressed = ["B"];
+  await sm.pollButtons(); // sets pendingBRelease
+  await sm.requestDismissAfterRelease(); // ModalRoot onButtonUp closes Details
+  assert.equal(sm.getState().detailsOpen, false);
+  assert.equal(sm.getState().visible, true);
+  pressed = [];
+  await sm.pollButtons(); // stale B release must be ignored
+  assert.equal(sm.getState().visible, true, "Closing Details via ModalRoot must not let stale pendingBRelease dismiss overlay");
+  actions.splice(0);
+
   // B press-down on main overlay stays open while B is held, then dismisses on release
   pressed = ["B"];
   await sm.pollButtons();

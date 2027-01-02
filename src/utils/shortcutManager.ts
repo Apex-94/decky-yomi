@@ -319,6 +319,11 @@ class ShortcutManager {
   public closeDetails(): void {
     if (this.state.detailsOpen) {
       this.ignoreCancelUntil = Date.now() + 300;
+      this.pendingBRelease = false;
+      if (this.releaseFallbackTimer) {
+        clearTimeout(this.releaseFallbackTimer);
+        this.releaseFallbackTimer = null;
+      }
       this.setDetailsOpen(false);
       this.emitAction("back");
     }
