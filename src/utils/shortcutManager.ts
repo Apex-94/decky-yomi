@@ -94,7 +94,8 @@ class ShortcutManager {
   private previewTimer: ReturnType<typeof setTimeout> | null = null;
   private prevButtons: Set<string> = new Set();
   private navRepeatState: { button: string; nextAt: number } | null = null;
-  private pendingBRelease = false;
+  // A modal release can arrive before the poll that sampled the same press.
+  private backState: "idle" | "held" | "consumed" = "idle";
   private pendingYRelease = false;
   private ignoreCancelUntil = 0;
   private hidrawActive = false;
@@ -316,10 +317,10 @@ class ShortcutManager {
     this.resetAutoDismiss();
   }
 
-  public closeDetails(): void {
+  public closeDetails(source: "modal" | "direct" = "direct"): void {
     if (this.state.detailsOpen) {
       this.ignoreCancelUntil = Date.now() + 300;
-      this.pendingBRelease = false;
+      this.backState = source === "modal" ? "consumed" : "idle";
       if (this.releaseFallbackTimer) {
         clearTimeout(this.releaseFallbackTimer);
         this.releaseFallbackTimer = null;
@@ -327,6 +328,12 @@ class ShortcutManager {
       this.setDetailsOpen(false);
       this.emitAction("back");
     }
+  }
+
+  public beginModalCancel(): void {
+    // A new down edge distinguishes a second tap even between two polls.
+    this.ignoreCancelUntil = 0;
+    if (this.backState === "consumed") this.backState = "idle";
   }
 
   public shouldIgnoreModalCancel(): boolean {
@@ -341,7 +348,7 @@ class ShortcutManager {
     if (!this.state.visible || this.shouldIgnoreModalCancel()) return;
     const captureId = this.captureId;
     if (this.state.detailsOpen) {
-      this.closeDetails();
+      this.closeDetails("modal");
       return;
     }
     if (!this.hidrawActive) {
@@ -352,11 +359,11 @@ class ShortcutManager {
       const res = await call("get_hidraw_button_state");
       if (captureId !== this.captureId) return;
       if (res?.success && Array.isArray(res.buttons) && res.buttons.includes("B")) {
-        this.pendingBRelease = true;
+        this.backState = "held";
         if (this.releaseFallbackTimer) clearTimeout(this.releaseFallbackTimer);
         this.releaseFallbackTimer = setTimeout(() => {
           this.releaseFallbackTimer = null;
-          if (this.pendingBRelease) void this.requestDismissAfterRelease();
+          if (this.backState === "held") void this.requestDismissAfterRelease();
         }, 350);
         return;
       }
@@ -378,7 +385,8 @@ class ShortcutManager {
       this.releaseFallbackTimer = null;
     }
     this.autoDismissPaused = false;
-    this.pendingBRelease = false;
+    this.backState = "idle";
+    this.ignoreCancelUntil = 0;
     this.pendingYRelease = false;
     this.updateState({
       visible: false,
@@ -400,7 +408,8 @@ class ShortcutManager {
 
     // Ensure holding badge & region guide are hidden before taking screenshot
     this.hideRegionPreview();
-    this.pendingBRelease = false;
+    this.backState = "idle";
+    this.ignoreCancelUntil = 0;
     this.pendingYRelease = false;
     this.updateState({
       visible: false,
@@ -470,7 +479,7 @@ class ShortcutManager {
 
   public handleModalButton(button: string, repeat = false): void {
     if (!this.modalMounted || !this.evdevFallback || !this.state.visible || this.state.loading) return;
-    if (this.pendingBRelease || (repeat && !button.startsWith("DPAD_"))) return;
+    if (this.backState === "held" || (repeat && !button.startsWith("DPAD_"))) return;
     if (button === "Y") {
       this.emitAction("recapture");
       return;
@@ -485,15 +494,15 @@ class ShortcutManager {
       if (!previous.has(b)) newlyPressed.add(b);
     });
 
-    if (newlyPressed.has("B") && !this.shouldIgnoreModalCancel()) {
-      this.pendingBRelease = true;
+    if (newlyPressed.has("B") && this.backState !== "consumed") {
+      this.backState = "held";
       return;
     }
-    if (this.pendingBRelease) {
+    if (this.backState === "held") {
       if (buttons.has("B")) {
         return;
       }
-      this.pendingBRelease = false;
+      this.backState = "idle";
       if (this.releaseFallbackTimer) {
         clearTimeout(this.releaseFallbackTimer);
         this.releaseFallbackTimer = null;
@@ -578,6 +587,9 @@ class ShortcutManager {
       const buttons = new Set(res.buttons || []);
 
       if (this.modalMounted && this.state.visible && !this.state.loading) {
+        // Only a real controller sample can confirm release. Synthetic evdev
+        // navigation events omit B even when the physical button is held.
+        if (this.backState === "consumed" && !buttons.has("B")) this.backState = "idle";
         // Steam may stop sending game-facing events while its modal owns focus.
         // Keep polling the shortcut and B release, but dispatch each action only once.
         if (this.evdevFallback) {

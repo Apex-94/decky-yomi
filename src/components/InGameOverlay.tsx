@@ -1123,7 +1123,10 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
         preferredFocus
         onCancelButton={handleCancel}
         onButtonDown={(evt) => {
-          if (evt.detail.button === GamepadButton.CANCEL) cancelHeld.current = true;
+          if (evt.detail.button === GamepadButton.CANCEL && !cancelHeld.current && !evt.detail.is_repeat) {
+            cancelHeld.current = true;
+            shortcutManager.beginModalCancel();
+          }
           const buttonMap: Partial<Record<GamepadButton, string>> = {
             [GamepadButton.DIR_UP]: "DPAD_UP",
             [GamepadButton.DIR_DOWN]: "DPAD_DOWN",

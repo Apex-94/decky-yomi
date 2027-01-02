@@ -35,11 +35,11 @@ const dialogBaseText = () => {
 };
 const button = label => [...panel.querySelectorAll("button")].find(b => b.textContent.includes(label));
 const dropdownTrigger = label => panel.querySelector(`.deck-dropdown-trigger[data-dropdown-label="${label}"]`);
-async function tap(code) {
+async function tap(code, holdMs = 140, settleMs = 220) {
   frame.dispatchEvent(new frame.KeyboardEvent("keydown", { code }));
-  await sleep(140);
+  await sleep(holdMs);
   frame.dispatchEvent(new frame.KeyboardEvent("keyup", { code }));
-  await sleep(220);
+  await sleep(settleMs);
 }
 async function selectScene(index, expectedLabel) {
   host("scene").value = String(index);
@@ -229,10 +229,7 @@ if (dialogText().includes("PARTICLES IN SENTENCE") || dialogText().includes("Par
 }
 // Regression: a fast B tap (<80ms poll interval) inside Details must return to the
 // word view without also dismissing the entire overlay on delayed hidraw polls.
-frame.dispatchEvent(new frame.KeyboardEvent("keydown", { code: "KeyB" }));
-await sleep(20);
-frame.dispatchEvent(new frame.KeyboardEvent("keyup", { code: "KeyB" }));
-await sleep(360);
+await tap("KeyB", 20, 360);
 if (!deck.querySelector("dialog")) {
   throw new Error("Fast B tap inside Details dismissed the entire overlay");
 }
@@ -260,9 +257,10 @@ await until(() => dialogText().includes("そよ風"), "evdevFallback overlay did
 await tap("ArrowRight");
 await tap("KeyX");
 await until(() => dialogText().includes("Back"), "evdevFallback Details did not open via Focusable.onButtonDown");
-await tap("KeyB");
+// Two distinct taps inside the duplicate-cancel window must both count.
+await tap("KeyB", 20, 40);
 await until(() => dialogText().includes("風") && !dialogText().includes("Back"), "evdevFallback Back skipped word view");
-await tap("KeyB");
+await tap("KeyB", 20);
 await until(() => !deck.querySelector("dialog"), "evdevFallback Back did not dismiss overlay");
 frame.session.setEvdevFallback(false);
 
