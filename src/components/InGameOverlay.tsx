@@ -1,6 +1,6 @@
 import { flipOcrHint } from "../utils/ocrHints";
 import { surfaceReading } from "../utils/readings";
-import { FC, useState, useEffect, useRef, useCallback } from "react";
+import { FC, useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { findModuleChild, showModal, ModalRoot, Focusable, GamepadButton, findSP } from "@decky/ui";
 import { toaster } from "@decky/api";
 import { call } from "../utils/diagnostics";
@@ -1157,7 +1157,7 @@ const OverlayResultsCard: FC = () => {
 };
 
 const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
-  useEffect(() => {
+  useLayoutEffect(() => {
     shortcutManager.setModalMounted(true);
     return () => shortcutManager.setModalMounted(false);
   }, []);
@@ -1173,7 +1173,10 @@ const OverlayModalHost: FC<{ closeModal?: () => void }> = ({ closeModal }) => {
         preferredFocus
         onCancelButton={handleCancel}
         onButtonDown={(evt) => {
-          if (evt.detail.button === GamepadButton.CANCEL) cancelHeld.current = true;
+          if (evt.detail.button === GamepadButton.CANCEL && !cancelHeld.current && !evt.detail.is_repeat) {
+            cancelHeld.current = true;
+            shortcutManager.beginModalCancel();
+          }
           const buttonMap: Partial<Record<GamepadButton, string>> = {
             [GamepadButton.DIR_UP]: "DPAD_UP",
             [GamepadButton.DIR_DOWN]: "DPAD_DOWN",
