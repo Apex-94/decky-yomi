@@ -2651,11 +2651,10 @@ class Plugin:
     async def get_hidraw_button_state(self) -> dict:
         """Return currently pressed controller buttons (including L4/R4/L5/R5)."""
         if getattr(self, "controller_monitor", None) and self.controller_monitor.running:
-            buttons = list(self.controller_monitor.get_pressed_buttons())
             monitor = self.controller_monitor
             return {
                 "success": True,
-                "buttons": buttons,
+                **monitor.get_button_sample(),
                 "evdev_fallback": monitor.evdev_thread is not None and not monitor.inputplumber_active,
             }
         return {"success": False, "buttons": []}

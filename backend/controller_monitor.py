@@ -8,6 +8,7 @@ import select
 import struct
 import threading
 import time
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Dict, Optional, Set, Tuple
@@ -245,6 +246,7 @@ class ControllerButtonMonitor:
         self.evdev_thread: Optional[threading.Thread] = None
         self.lock = threading.Lock()
         self.current_buttons: Set[str] = set()
+        self._button_changes = deque(maxlen=32)
         self.last_buttons_l: int = 0
         self.last_buttons_h: int = 0
         self.last_ring_buttons: Set[str] = set()
@@ -799,6 +801,7 @@ class ControllerButtonMonitor:
             self.evdev_buttons.clear()
             self.ring_buttons.clear()
             self._merge_buttons_locked()
+            self._button_changes.clear()
         self._log("info", "Stopped controller monitor")
 
     @staticmethod
@@ -912,7 +915,22 @@ class ControllerButtonMonitor:
         merged = set(self.hidraw_buttons) | set(self.evdev_buttons) | set(self.ring_buttons)
         for slot in self._sc_slots.values():
             merged.update(slot.buttons)
+        if merged != self.current_buttons:
+            self._button_changes.append((time.monotonic_ns() / 1_000_000, sorted(merged)))
         self.current_buttons = merged
+
+    def get_button_sample(self) -> dict:
+        """Keep recent edges for polling clients. A modal's own read must not drain them."""
+        with self.lock:
+            now = time.monotonic_ns() / 1_000_000
+            return {
+                "sample_ms": now,
+                "buttons": sorted(self.current_buttons),
+                "changes": [
+                    {"at": at, "buttons": buttons}
+                    for at, buttons in self._button_changes if now - at <= 250
+                ],
+            }
 
     def _merge_buttons(self):
         with self.lock:
