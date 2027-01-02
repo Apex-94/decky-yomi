@@ -8,7 +8,9 @@ import { classifyAnalysisError } from "../utils/errors";
 import { senseChoices, senseSaveKey, saveSenseChoice, type SenseChoice } from "../utils/vocabulary";
 import { shortcutManager, resolveRegionBox, OverlayState, OverlayAction } from "../utils/shortcutManager";
 import {
+  compactPos,
   formatHeadwordDisplay,
+  getParticleContext,
   groupSensesByEntry,
   splitPosAndSources,
 } from "../utils/japaneseDisplay";
@@ -761,63 +763,92 @@ const OverlayResultsCard: FC = () => {
             );
           })()}
 
-          {state.detailsOpen && selectedWord && (
-            <div
-              style={{
-                background: "rgba(0, 0, 0, 0.38)",
-                borderRadius: "8px",
-                padding: "12px 14px",
-                border: "1px solid rgba(255, 255, 255, 0.14)",
-                display: "flex",
-                flexDirection: "column",
-                gap: "12px",
-              }}
-            >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                <div style={{ fontSize: "14px", fontWeight: "bold", color: "#79c0ff", display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                  <span>
-                    Details — {selectedWord.word.surface}
-                    {surfaceReading(selectedWord.word) && (
-                      <span style={{ fontWeight: "normal", color: "#c9d1d9", marginLeft: "6px" }}>
-                        ({surfaceReading(selectedWord.word)})
+          {state.detailsOpen && selectedWord && (() => {
+            const detailHw = formatHeadwordDisplay(
+              selectedWord.word,
+              selectedChoice?.entry.headword ||
+                selectedChoice?.entry.kanji[0] ||
+                selectedChoice?.entry.kana[0],
+              selectedChoice?.entry.reading || selectedChoice?.entry.kana[0]
+            );
+            const isParticleDetail = Boolean(selectedWord.skipped && selectedWord.grammar);
+            const particleCtx = isParticleDetail ? getParticleContext(words, selectedWordIdx) : null;
+
+            return (
+              <div
+                style={{
+                  background: "rgba(0, 0, 0, 0.38)",
+                  borderRadius: "8px",
+                  padding: "10px 12px",
+                  border: "1px solid rgba(255, 255, 255, 0.14)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "8px",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <div style={{ fontSize: "14px", fontWeight: "bold", color: "#79c0ff", display: "flex", alignItems: "baseline", gap: "10px", flexWrap: "wrap" }}>
+                    <span>
+                      Details — {detailHw.surface}
+                      {detailHw.primaryReading && (
+                        <span style={{ fontWeight: "normal", color: "#c9d1d9" }}>
+                          ({detailHw.primaryReading})
+                        </span>
+                      )}
+                      {detailHw.showArrow && (
+                        <span style={{ fontWeight: 700, color: "#79c0ff" }}>
+                          {" → "}
+                          {detailHw.headword}
+                          {detailHw.arrowReading ? `(${detailHw.arrowReading})` : ""}
+                        </span>
+                      )}
+                    </span>
+                    {particleCtx && (
+                      <span style={{ fontSize: "12px", fontWeight: 400, color: "#9eb0c0" }}>
+                        {particleCtx.leadingEllipsis ? "…" : ""}
+                        {particleCtx.prev}
+                        <strong style={{ color: "#ffffff", margin: "0 2px" }}>
+                          {particleCtx.surface}
+                        </strong>
+                        {particleCtx.next}
+                        {particleCtx.trailingEllipsis ? "…" : ""}
                       </span>
                     )}
-                  </span>
+                  </div>
+                  {selectedChoice && (
+                    <button
+                      disabled={savingWord || isSaved}
+                      onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
+                      style={{
+                        background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
+                        border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
+                        color: "#FFFFFF",
+                        padding: "6px 12px",
+                        borderRadius: "6px",
+                        fontSize: "12px",
+                        fontWeight: "bold",
+                        cursor: isSaved ? "default" : "pointer",
+                      }}
+                    >
+                      {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save Selected Sense"}
+                    </button>
+                  )}
                 </div>
-                {selectedChoice && (
-                  <button
-                    disabled={savingWord || isSaved}
-                    onClick={() => handleSaveCurrentChoice(selectedChoice, selectedWordIdx)}
+
+                {saveError && (
+                  <div
+                    role="alert"
                     style={{
-                      background: isSaved ? "rgba(46, 160, 67, 0.35)" : "#238636",
-                      border: isSaved ? "2px solid #3fb950" : "1px solid rgba(255, 255, 255, 0.2)",
-                      color: "#FFFFFF",
-                      padding: "6px 12px",
-                      borderRadius: "6px",
                       fontSize: "12px",
-                      fontWeight: "bold",
-                      cursor: isSaved ? "default" : "pointer",
+                      color: "#ff9b9b",
+                      background: "rgba(255, 107, 107, 0.14)",
+                      padding: "6px 8px",
+                      borderRadius: "4px",
                     }}
                   >
-                    {isSaved ? "✓ Saved" : savingWord ? "Saving..." : "💾 Save Selected Sense"}
-                  </button>
+                    {saveError}
+                  </div>
                 )}
-              </div>
-
-              {saveError && (
-                <div
-                  role="alert"
-                  style={{
-                    fontSize: "12px",
-                    color: "#ff9b9b",
-                    background: "rgba(255, 107, 107, 0.14)",
-                    padding: "6px 8px",
-                    borderRadius: "4px",
-                  }}
-                >
-                  {saveError}
-                </div>
-              )}
 
                 {/* Alternate senses (hidden when a grammar-only particle has 0 senses) */}
                 {(choices.length > 0 || !selectedWord.grammar) && (
@@ -943,97 +974,61 @@ const OverlayResultsCard: FC = () => {
                   </div>
                 )}
 
-              {/* Word Components */}
-              {selectedWord.components && selectedWord.components.length > 0 && (
-                <div style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)", paddingTop: "8px" }}>
-                  <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "6px" }}>
-                    Word Components
+                {/* Word Components */}
+                {selectedWord.components && selectedWord.components.length > 0 && (
+                  <div style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)", paddingTop: "8px" }}>
+                    <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "6px" }}>
+                      Word Components
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                      {selectedWord.components.map((part, pIdx) => {
+                        const partReading = surfaceReading(part.word);
+                        const partGloss = part.lookup?.entries?.[0]?.senses?.[0]?.glosses?.slice(0, 2).join(", ");
+                        return (
+                          <div
+                            key={pIdx}
+                            style={{
+                              background: "rgba(255, 255, 255, 0.05)",
+                              border: "1px solid rgba(255, 255, 255, 0.12)",
+                              borderRadius: "6px",
+                              padding: "4px 8px",
+                              fontSize: "12px",
+                              maxWidth: "100%",
+                              overflowWrap: "anywhere",
+                            }}
+                          >
+                            <strong>{part.word.surface}</strong>
+                            {partReading ? ` (${partReading})` : ""}
+                            {part.word.pos
+                              ? ` · ${compactPos(part.word.pos) || part.word.pos.split(",")[0]}`
+                              : ""}
+                            {partGloss ? `: ${partGloss}` : ""}
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                    {selectedWord.components.map((part, pIdx) => {
-                      const partReading = surfaceReading(part.word);
-                      const partGloss = part.lookup?.entries?.[0]?.senses?.[0]?.glosses?.slice(0, 2).join(", ");
-                      return (
-                        <div
-                          key={pIdx}
-                          style={{
-                            background: "rgba(255, 255, 255, 0.05)",
-                            border: "1px solid rgba(255, 255, 255, 0.12)",
-                            borderRadius: "6px",
-                            padding: "4px 8px",
-                            fontSize: "12px",
-                            maxWidth: "100%",
-                            overflowWrap: "anywhere",
-                          }}
-                        >
-                          <strong>{part.word.surface}</strong>
-                          {partReading ? ` (${partReading})` : ""}
-                          {part.word.pos ? ` · ${part.word.pos.split(",")[0]}` : ""}
-                          {partGloss ? `: ${partGloss}` : ""}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
+                )}
 
-              {/* Grammar & Form Breakdown */}
-              {(selectedWord.grammar || state.result.raw_text) && (
-                <GrammarDetail
-                  wordResult={selectedWord}
-                  sentence={state.result.raw_text}
-                  headword={headword}
-                  glosses={selectedChoice?.sense.glosses}
-                  variant="overlay"
-                  onInteraction={() => shortcutManager.resetAutoDismiss()}
-                  onBusyChange={handleGrammarBusyChange}
-                />
-              )}
+                {/* Grammar & Form Breakdown */}
+                {(selectedWord.grammar || state.result.raw_text) && (
+                  <GrammarDetail
+                    wordResult={selectedWord}
+                    sentence={state.result.raw_text}
+                    headword={headword}
+                    glosses={selectedChoice?.sense.glosses}
+                    variant="overlay"
+                    hideRedundantSummary={isParticleDetail}
+                    onInteraction={() => shortcutManager.resetAutoDismiss()}
+                    onBusyChange={handleGrammarBusyChange}
+                  />
+                )}
 
-              {/* Particles in Sentence (selectable even when skipped in Left/Right) */}
-              {words.some((w) => w.skipped && w.grammar) && (
-                <div style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)", paddingTop: "8px" }}>
-                  <div style={{ fontSize: "11px", fontWeight: "bold", opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "6px" }}>
-                    Particles in Sentence
-                  </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                    {words.map((pw, pIdx) => {
-                      if (!pw.skipped || !pw.grammar) return null;
-                      const isActiveParticle = pIdx === selectedWordIdx;
-                      return (
-                        <button
-                          key={pIdx}
-                          type="button"
-                          aria-pressed={isActiveParticle}
-                          onClick={() => {
-                            shortcutManager.resetAutoDismiss();
-                            setSelectedWordIdx(pIdx);
-                          }}
-                          style={{
-                            background: isActiveParticle ? "rgba(88, 166, 255, 0.25)" : "rgba(255, 255, 255, 0.05)",
-                            border: isActiveParticle ? "1.5px solid #ffffff" : "1px solid rgba(255, 255, 255, 0.14)",
-                            borderRadius: "6px",
-                            padding: "4px 8px",
-                            color: "#ffffff",
-                            fontSize: "12px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <strong>{pw.word.surface}</strong>
-                          <span style={{ opacity: 0.78, marginLeft: "4px" }}>
-                            ({pw.grammar.summary})
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {/* Kanji Breakdown */}
-              {kanjiList.length > 0 && <KanjiDetail kanjiList={kanjiList} />}
-            </div>
-          )}
+                {/* Kanji Breakdown */}
+                {kanjiList.length > 0 && <KanjiDetail kanjiList={kanjiList} />}
+              </div>
+            );
+          })()}
 
           <div
             style={{

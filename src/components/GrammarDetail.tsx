@@ -9,6 +9,7 @@ interface GrammarDetailProps {
   headword?: string;
   glosses?: string[];
   variant?: "overlay" | "panel";
+  hideRedundantSummary?: boolean;
   onInteraction?: () => void;
   onBusyChange?: (busy: boolean) => void;
 }
@@ -26,6 +27,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
   headword,
   glosses,
   variant = "overlay",
+  hideRedundantSummary = false,
   onInteraction,
   onBusyChange,
 }) => {
@@ -110,11 +112,11 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
       <div
         style={{
           display: "flex",
-          justifyContent: "space-between",
+          justifyContent: isOverlay ? "flex-start" : "space-between",
           alignItems: "center",
-          gap: "8px",
+          gap: isOverlay ? "10px" : "8px",
           flexWrap: "wrap",
-          marginBottom: "6px",
+          marginBottom: !isOverlay || grammar || explanation ? "6px" : 0,
         }}
       >
         <div
@@ -126,7 +128,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
             letterSpacing: "0.5px",
           }}
         >
-          📘 Grammar & Nuance
+          {!isOverlay && "📘 "}Grammar & Nuance
         </div>
         <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
           <button
@@ -182,7 +184,7 @@ export const GrammarDetail: FC<GrammarDetailProps> = ({
             color: "#e6edf3",
           }}
         >
-          {grammar.summary && (
+          {grammar.summary && !hideRedundantSummary && (
             <div style={{ fontWeight: "bold", color: "#79c0ff", marginBottom: "4px", overflowWrap: "anywhere" }}>
               {grammar.summary}
             </div>
